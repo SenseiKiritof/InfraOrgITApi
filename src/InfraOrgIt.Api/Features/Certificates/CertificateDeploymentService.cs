@@ -1,10 +1,14 @@
 using System.Security.Claims;
+using System.Text;
+using System.Text.RegularExpressions;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Features.Haproxy;
+using InfraOrgIt.Api.Infrastructure.Files;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using InfraOrgIt.Api.Infrastructure.Ssh;
 using Microsoft.EntityFrameworkCore;
 
 namespace InfraOrgIt.Api.Features.Certificates;
@@ -20,16 +24,22 @@ public interface ICertificateDeploymentExecutor
 /// <summary>
 /// Runs a certificate deploy. HaproxyStorage uploads the combined PEM (leaf,
 /// private key, chain) to the HAProxy Data Plane API storage with replace
-/// semantics. Key material is decrypted only in memory and never logged.
+/// semantics; HaproxyPath and NginxPath write the PEM files over SFTP and reload
+/// the local service, restoring the previous files when the reload fails. Key
+/// material is decrypted only in memory and never logged.
 /// </summary>
-public sealed class CertificateDeploymentService(
+public sealed partial class CertificateDeploymentService(
     InfraOrgItDbContext db,
     CertificateKeyCipher cipher,
     HaproxyClientFactory factory,
     HaproxyClientCache cache,
     ICertificateProbe probe,
+    ISshConnector ssh,
+    ServerCredentialResolver credentials,
     IAuditService audit) : ICertificateDeploymentExecutor
 {
+    private static readonly TimeSpan ReloadTimeout = TimeSpan.FromSeconds(60);
+
     public async Task<CertificateDeployment> ExecuteAsync(
         CertificateDeployment deployment,
         ClaimsPrincipal user,
@@ -39,13 +49,25 @@ public sealed class CertificateDeploymentService(
             .FirstOrDefaultAsync(x => x.Id == deployment.CertificateId, ct)
             ?? throw Guard.NotFound("Certificato", deployment.CertificateId);
 
-        var instance = await db.HaproxyInstances
-            .Include(x => x.Server)
-            .FirstOrDefaultAsync(x => x.Id == deployment.HaproxyInstanceId, ct)
-            ?? throw Guard.NotFound("Istanza HAProxy", deployment.HaproxyInstanceId ?? 0);
-        var server = instance.Server
-            ?? throw Guard.Unprocessable(
-                "Il server dell'istanza HAProxy non è disponibile.");
+        var instance = deployment.HaproxyInstanceId is int instanceId
+            ? await db.HaproxyInstances
+                .Include(x => x.Server).ThenInclude(x => x!.Credential)
+                .FirstOrDefaultAsync(x => x.Id == instanceId, ct)
+                ?? throw Guard.NotFound("Istanza HAProxy", instanceId)
+            : null;
+
+        Server? server = instance?.Server;
+        if (server is null && deployment.ServerId is int serverId)
+        {
+            server = await db.Servers
+                .Include(x => x.Credential)
+                .FirstOrDefaultAsync(x => x.Id == serverId, ct)
+                ?? throw Guard.NotFound("Server", serverId);
+        }
+
+        if (server is null)
+            throw Guard.Unprocessable(
+                "Il deploy non ha un server di destinazione.");
 
         var now = DateTime.UtcNow;
         var version = await db.CertificateVersions
@@ -76,38 +98,28 @@ public sealed class CertificateDeploymentService(
         var privateKeyPem = cipher.Decrypt(key.Ciphertext, key.KeyVersion);
         key.LastAccessedAt = now;
 
-        var combinedPem = BuildCombinedPem(version.Pem, privateKeyPem);
-        var storageName = string.IsNullOrWhiteSpace(deployment.StorageName)
-            ? certificate.Name
-            : deployment.StorageName;
-
         try
         {
-            await using var client = await factory.CreateAsync(instance, server, ct);
-            await client.UploadOrReplaceCertificateAsync(storageName, combinedPem, ct);
-            await cache.InvalidateAsync(instance.Id);
+            (string Status, string? Warning) result;
+            if (deployment.Kind == "HaproxyStorage")
+            {
+                result = await DeployStorageAsync(
+                    certificate, deployment, instance!, server, version.Pem,
+                    privateKeyPem, ct);
+            }
+            else
+            {
+                result = await DeployFilesAsync(
+                    certificate, deployment, instance, server, version.Pem,
+                    privateKeyPem, ct);
+            }
 
             deployment.CertificateVersionId = version.Id;
-            var (verification, warning) = await VerifyServedAsync(
-                certificate, instance.Id, ct);
-            deployment.Status = verification;
-            deployment.LastError = warning;
-
+            deployment.Status = result.Status;
+            deployment.LastError = result.Warning;
             deployment.LastDeployedAt = DateTime.UtcNow;
             deployment.LastDeployedBy = user.Identity?.Name;
             await db.SaveChangesAsync(ct);
-
-            await audit.RecordAsync(AuditEntries.Change(
-                user, "certificate.deploy", "Certificate", certificate.Id,
-                serverId: instance.ServerId,
-                detail: new
-                {
-                    kind = "HaproxyStorage",
-                    instance = instance.Name,
-                    storageName,
-                    result = deployment.Status,
-                    warning = deployment.LastError
-                }), ct);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -115,29 +127,222 @@ public sealed class CertificateDeploymentService(
             deployment.LastError = CertificateProbe.Clip(exception.Message, 500);
             await db.SaveChangesAsync(ct);
 
-            await audit.RecordAsync(AuditEntries.Change(
-                user, "certificate.deploy", "Certificate", certificate.Id,
-                serverId: instance.ServerId,
-                detail: new
-                {
-                    kind = "HaproxyStorage",
-                    instance = instance.Name,
-                    storageName,
-                    result = "Error",
-                    error = deployment.LastError
-                }), ct);
+            await RecordAuditAsync(user, certificate, deployment, server.Id, ct);
 
             throw new ApiException(
                 StatusCodes.Status502BadGateway, "deploy_failed",
-                $"Deploy su HAProxy non riuscito: {exception.Message}", exception);
+                $"Deploy {deployment.Kind} non riuscito: {exception.Message}",
+                exception);
         }
 
+        await RecordAuditAsync(user, certificate, deployment, server.Id, ct);
         return deployment;
+    }
+
+    private async Task<(string Status, string? Warning)> DeployStorageAsync(
+        Certificate certificate,
+        CertificateDeployment deployment,
+        HaproxyInstance instance,
+        Server server,
+        string publicPem,
+        string privateKeyPem,
+        CancellationToken ct)
+    {
+        var combinedPem = BuildHaproxyPem(publicPem, privateKeyPem);
+        var storageName = string.IsNullOrWhiteSpace(deployment.StorageName)
+            ? certificate.Name
+            : deployment.StorageName;
+
+        await using var client = await factory.CreateAsync(instance, server, ct);
+        await client.UploadOrReplaceCertificateAsync(storageName, combinedPem, ct);
+        await cache.InvalidateAsync(instance.Id);
+
+        return await VerifyServedAsync(certificate, deployment, ct);
+    }
+
+    private async Task<(string Status, string? Warning)> DeployFilesAsync(
+        Certificate certificate,
+        CertificateDeployment deployment,
+        HaproxyInstance? instance,
+        Server server,
+        string publicPem,
+        string privateKeyPem,
+        CancellationToken ct)
+    {
+        var isHaproxy = deployment.Kind == "HaproxyPath";
+        var path = deployment.Path
+            ?? throw Guard.Unprocessable("Il campo path è obbligatorio.");
+
+        var certificateContent = isHaproxy
+            ? BuildHaproxyPem(publicPem, privateKeyPem)
+            : BuildNginxCertPem(publicPem);
+
+        string? keyPath = null;
+        string? keyContent = null;
+        if (!isHaproxy)
+        {
+            keyPath = deployment.KeyPath
+                ?? throw Guard.Unprocessable(
+                    "Il campo keyPath è obbligatorio per NginxPath.");
+            keyContent = CertificateKeyMaterial.ExtractPrivateKeyPem(privateKeyPem)
+                ?? throw Guard.Unprocessable(
+                    "Chiave privata non disponibile per il deploy.");
+        }
+
+        var configPath = isHaproxy ? HaproxyConfigPath(deployment, instance) : null;
+        var credential = server.Credential
+            ?? throw Guard.Unprocessable(
+                "Serve una credenziale SSH per il deploy su file.");
+
+        var uploads = new List<(string Path, byte[]? Previous)>();
+        await using var sftp = await ssh.OpenSftpAsync(
+            server, credential, server.SshPort, ct);
+        try
+        {
+            uploads.Add(await UploadWithBackupAsync(sftp, path, certificateContent, ct));
+            if (keyPath is not null && keyContent is not null)
+                uploads.Add(await UploadWithBackupAsync(
+                    sftp, keyPath, keyContent + "\n", ct));
+
+            await ReloadAsync(
+                deployment.Kind, configPath, server, credential, ct);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            var restored = await RollbackAsync(
+                sftp, uploads, deployment.Kind, configPath, server, credential, ct);
+            throw new DeployFailedException($"{exception.Message}{restored}");
+        }
+
+        return await VerifyServedAsync(certificate, deployment, ct);
+    }
+
+    /// <summary>
+    /// Uploads over SFTP: reads the previous content in memory, replaces the
+    /// file and leaves the old bytes in "{path}.bak" when the file existed.
+    /// </summary>
+    private static async Task<(string Path, byte[]? Previous)> UploadWithBackupAsync(
+        IFileTransferSession sftp,
+        string path,
+        string content,
+        CancellationToken ct)
+    {
+        byte[]? previous = null;
+        try
+        {
+            using var buffer = new MemoryStream();
+            await sftp.DownloadAsync(path, buffer, ct);
+            previous = buffer.ToArray();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // The file is missing: nothing to back up or restore.
+        }
+
+        await using (var source = new MemoryStream(Encoding.UTF8.GetBytes(content)))
+        {
+            await sftp.UploadAsync(path, source, ct);
+        }
+
+        if (previous is not null)
+        {
+            await using var backup = new MemoryStream(previous);
+            await sftp.UploadAsync(path + ".bak", backup, ct);
+        }
+
+        return (path, previous);
+    }
+
+    /// <summary>
+    /// Restores the previous files (or deletes the ones that did not exist) and
+    /// reloads the service again. Returns an empty string when the restore
+    /// completed, otherwise the problems found.
+    /// </summary>
+    private async Task<string> RollbackAsync(
+        IFileTransferSession sftp,
+        IReadOnlyList<(string Path, byte[]? Previous)> uploads,
+        string kind,
+        string? configPath,
+        Server server,
+        ServerCredential credential,
+        CancellationToken ct)
+    {
+        var problems = new List<string>();
+        foreach (var (path, previous) in Enumerable.Reverse(uploads))
+        {
+            try
+            {
+                if (previous is null)
+                {
+                    await sftp.DeleteAsync(path, isDirectory: false, ct);
+                }
+                else
+                {
+                    await using var source = new MemoryStream(previous);
+                    await sftp.UploadAsync(path, source, ct);
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                problems.Add($"{path}: {exception.Message}");
+            }
+        }
+
+        try
+        {
+            await ReloadAsync(kind, configPath, server, credential, ct);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            problems.Add($"reload di ripristino: {exception.Message}");
+        }
+
+        return problems.Count == 0
+            ? ""
+            : " Ripristino incompleto: " + string.Join("; ", problems);
+    }
+
+    private async Task ReloadAsync(
+        string kind,
+        string? configPath,
+        Server server,
+        ServerCredential credential,
+        CancellationToken ct)
+    {
+        var command = kind == "HaproxyPath"
+            ? $"haproxy -c -f {configPath} && systemctl reload haproxy"
+            : "nginx -t && systemctl reload nginx";
+
+        await using var session = await ssh.ConnectAsync(server, ct);
+        var sudo = credentials.ResolveSudo(credential);
+        var result = await session.RunSudoAsync(
+            command, sudo, ReloadTimeout, ct);
+
+        if (result.TimedOut)
+            throw new DeployFailedException("Timeout durante il reload del servizio.");
+        if (result.ExitCode is not 0)
+            throw new DeployFailedException(
+                CertificateProbe.Clip(
+                    $"Reload non riuscito (exit {result.ExitCode}): {result.Output}",
+                    500) ?? "Reload non riuscito.");
+    }
+
+    private static string HaproxyConfigPath(
+        CertificateDeployment deployment,
+        HaproxyInstance? instance)
+    {
+        var config = deployment.ConfigPath
+            ?? instance?.DetectedConfigPath
+            ?? "/etc/haproxy/haproxy.cfg";
+        if (!ConfigPathPattern().IsMatch(config))
+            throw Guard.Unprocessable(
+                $"Il percorso di configurazione HAProxy non è valido: {config}.");
+        return config;
     }
 
     private async Task<(string Status, string? Warning)> VerifyServedAsync(
         Certificate certificate,
-        int instanceId,
+        CertificateDeployment deployment,
         CancellationToken ct)
     {
         var hosts = (certificate.SubjectAlternativeNames ?? "")
@@ -147,8 +352,21 @@ public sealed class CertificateDeploymentService(
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (hosts.Count == 0) return ("Ok", null);
 
-        var target = await db.CertificateTargets.AsNoTracking()
-            .Where(x => x.IsActive && x.HaproxyInstanceId == instanceId)
+        IQueryable<CertificateTarget> targets =
+            db.CertificateTargets.AsNoTracking().Where(x => x.IsActive);
+        if (deployment.Kind == "NginxPath")
+        {
+            if (deployment.ServerId is not int serverId) return ("Ok", null);
+            targets = targets.Where(x => x.SourceServerId == serverId);
+        }
+        else
+        {
+            if (deployment.HaproxyInstanceId is not int instanceId)
+                return ("Ok", null);
+            targets = targets.Where(x => x.HaproxyInstanceId == instanceId);
+        }
+
+        var target = await targets
             .Where(x => hosts.Contains(x.Host))
             .OrderBy(x => x.Id)
             .FirstOrDefaultAsync(ct);
@@ -176,6 +394,51 @@ public sealed class CertificateDeploymentService(
         }
     }
 
+    private Task RecordAuditAsync(
+        ClaimsPrincipal user,
+        Certificate certificate,
+        CertificateDeployment deployment,
+        int serverId,
+        CancellationToken ct) =>
+        audit.RecordAsync(AuditEntries.Change(
+            user, "certificate.deploy", "Certificate", certificate.Id,
+            serverId: serverId,
+            detail: new
+            {
+                kind = deployment.Kind,
+                path = deployment.Path,
+                keyPath = deployment.KeyPath,
+                storageName = deployment.StorageName,
+                result = deployment.Status,
+                warning = deployment.LastError
+            }), ct);
+
+    /// <summary>Leaf and chain PEM blocks of a public certificate, in order.</summary>
+    public static (string LeafPem, string ChainPem) SplitPublicPem(string publicPem)
+    {
+        var blocks = CertificateProbe.ExtractPemBlocks(publicPem);
+        if (blocks.Count == 0)
+            throw Guard.Unprocessable("Il PEM del certificato non è leggibile.");
+
+        return (blocks[0], string.Join('\n', blocks.Skip(1)));
+    }
+
+    /// <summary>
+    /// Combined PEM for the HAProxy path deploy: leaf, private key and chain,
+    /// in the order HAProxy expects for a combined PEM storage file.
+    /// </summary>
+    public static string BuildHaproxyPem(string publicPem, string privateKeyPem) =>
+        BuildCombinedPem(publicPem, privateKeyPem);
+
+    /// <summary>Certificate file for nginx: leaf followed by the chain.</summary>
+    public static string BuildNginxCertPem(string publicPem)
+    {
+        var (leaf, chain) = SplitPublicPem(publicPem);
+        return string.IsNullOrEmpty(chain)
+            ? leaf + "\n"
+            : leaf + "\n" + chain + "\n";
+    }
+
     /// <summary>
     /// Combines leaf certificate, private key and chain in the order HAProxy
     /// expects for a combined PEM storage file.
@@ -194,4 +457,9 @@ public sealed class CertificateDeploymentService(
         parts.AddRange(blocks.Skip(1));
         return string.Join('\n', parts) + "\n";
     }
+
+    [GeneratedRegex("^/[A-Za-z0-9._/-]+$")]
+    private static partial Regex ConfigPathPattern();
+
+    private sealed class DeployFailedException(string message) : Exception(message);
 }

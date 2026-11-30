@@ -5,6 +5,7 @@ using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
+using InfraOrgIt.Api.Infrastructure.Files;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -697,40 +698,86 @@ public static class CertificateEndpoints
         await access.RequireSystemAdminAsync(user, ct);
 
         var kind = input.Kind?.Trim() ?? "";
-        if (kind != "HaproxyStorage")
+        if (kind is not ("HaproxyStorage" or "HaproxyPath" or "NginxPath"))
             throw Guard.Unprocessable(
-                "Il campo kind deve essere HaproxyStorage.");
+                "Il campo kind deve essere HaproxyStorage, HaproxyPath o NginxPath.");
 
         var certificate = await db.Certificates
             .FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Certificato", id);
 
-        if (input.HaproxyInstanceId is not int instanceId)
-            throw Guard.Unprocessable(
-                "Il campo haproxyInstanceId è obbligatorio per HaproxyStorage.");
-
-        var instance = await db.HaproxyInstances.AsNoTracking()
-            .Include(x => x.Server)
-            .FirstOrDefaultAsync(x => x.Id == instanceId, ct)
-            ?? throw Guard.NotFound("Istanza HAProxy", instanceId);
-
         var deployment = new CertificateDeployment
         {
             CertificateId = certificate.Id,
             Kind = kind,
-            HaproxyInstanceId = instance.Id,
-            ServerId = instance.ServerId,
-            Path = Guard.OptionalText(input.Path, "path", 500),
-            KeyPath = Guard.OptionalText(input.KeyPath, "keyPath", 500),
-            StorageName = Guard.OptionalText(input.StorageName, "storageName", 200)
-                ?? SafeFileName(certificate.Name),
-            ConfigPath = Guard.OptionalText(input.ConfigPath, "configPath", 500),
+            ConfigPath = kind == "HaproxyPath"
+                ? Guard.OptionalText(input.ConfigPath, "configPath", 500)
+                : null,
             Status = "Pending"
         };
+
+        string target;
+        if (kind == "NginxPath")
+        {
+            if (input.ServerId is not int serverId)
+                throw Guard.Unprocessable(
+                    "Il campo serverId è obbligatorio per NginxPath.");
+
+            var server = await db.Servers.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == serverId, ct)
+                ?? throw Guard.NotFound("Server", serverId);
+
+            deployment.ServerId = server.Id;
+            deployment.Path = DeployPath(input.Path, "path");
+            deployment.KeyPath = DeployPath(input.KeyPath, "keyPath");
+            target = server.Name;
+        }
+        else
+        {
+            if (input.HaproxyInstanceId is not int instanceId)
+                throw Guard.Unprocessable(
+                    $"Il campo haproxyInstanceId è obbligatorio per {kind}.");
+
+            var instance = await db.HaproxyInstances.AsNoTracking()
+                .Include(x => x.Server)
+                .FirstOrDefaultAsync(x => x.Id == instanceId, ct)
+                ?? throw Guard.NotFound("Istanza HAProxy", instanceId);
+
+            deployment.HaproxyInstanceId = instance.Id;
+            deployment.ServerId = instance.ServerId;
+            target = instance.Name;
+
+            if (kind == "HaproxyPath")
+            {
+                deployment.Path = DeployPath(input.Path, "path");
+            }
+            else
+            {
+                deployment.StorageName = Guard.OptionalText(
+                    input.StorageName, "storageName", 200)
+                    ?? SafeFileName(certificate.Name);
+            }
+        }
+
         db.CertificateDeployments.Add(deployment);
         await db.SaveChangesAsync(ct);
 
-        return Results.Ok(DeploymentDto(deployment, instance.Name));
+        return Results.Ok(DeploymentDto(deployment, target));
+    }
+
+    /// <summary>
+    /// Absolute remote path of a file deploy: bounded length, no traversal.
+    /// </summary>
+    public static string DeployPath(string? value, string field)
+    {
+        var raw = Guard.Text(value, field, 500);
+        if (raw.Contains("..", StringComparison.Ordinal))
+            throw Guard.Unprocessable(
+                $"Il campo {field} non può contenere \"..\".");
+        if (!raw.StartsWith('/'))
+            throw Guard.Unprocessable(
+                $"Il campo {field} deve essere un percorso assoluto.");
+        return RemotePath.Normalize(raw);
     }
 
     private static async Task<IResult> DeployAsync(
@@ -744,21 +791,21 @@ public static class CertificateEndpoints
     {
         var deployment = await db.CertificateDeployments
             .Include(x => x.HaproxyInstance).ThenInclude(x => x!.Server)
+            .Include(x => x.Server)
             .FirstOrDefaultAsync(x => x.Id == deploymentId && x.CertificateId == id, ct)
             ?? throw Guard.NotFound("Deploy del certificato", deploymentId);
 
-        var instance = deployment.HaproxyInstance
+        var instance = deployment.HaproxyInstance;
+        var server = instance?.Server ?? deployment.Server
             ?? throw Guard.Unprocessable(
-                "L'istanza HAProxy del deploy non è più disponibile.");
-        var server = instance.Server
-            ?? throw Guard.Unprocessable(
-                "Il server dell'istanza HAProxy non è più disponibile.");
+                "Il server di destinazione del deploy non è più disponibile.");
 
         await access.RequireAdminAsync(
             user, [server.ProviderEnvironmentId], ct);
 
         var executed = await executor.ExecuteAsync(deployment, user, ct);
-        return Results.Ok(DeploymentDto(executed, instance.Name));
+        return Results.Ok(DeploymentDto(executed,
+            instance?.Name ?? deployment.Server?.Name));
     }
 
     private static async Task<IResult> DeleteDeploymentAsync(
