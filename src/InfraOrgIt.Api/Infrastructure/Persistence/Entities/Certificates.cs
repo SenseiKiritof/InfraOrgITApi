@@ -46,6 +46,24 @@ public sealed class CertificateVersion : EntityBase
 }
 
 /// <summary>
+/// Private key retained (encrypted) for redeploy and rollback, with a bounded
+/// retention. The ciphertext is produced by the certificate key cipher.
+/// </summary>
+public sealed class CertificateKey : EntityBase
+{
+    public int CertificateId { get; set; }
+    public int CertificateVersionId { get; set; }
+    public string Ciphertext { get; set; } = "";
+    public int KeyVersion { get; set; }
+    public string Purpose { get; set; } = "Deploy";
+    public DateTime? RetainUntil { get; set; }
+    public string? CreatedBy { get; set; }
+    public DateTime? LastAccessedAt { get; set; }
+    public Certificate? Certificate { get; set; }
+    public CertificateVersion? CertificateVersion { get; set; }
+}
+
+/// <summary>
 /// Host and port whose served certificate is probed. The expected certificate
 /// and the observed one are both links, so an unmanaged host is still tracked.
 /// </summary>

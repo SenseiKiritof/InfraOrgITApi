@@ -99,6 +99,18 @@ public sealed class CertificateRefreshRunner(
                 semaphore.Release();
             }
         }));
+
+        using (var scope = scopes.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var now = DateTime.UtcNow;
+            var removed = await db.CertificateKeys
+                .Where(x => x.RetainUntil != null && x.RetainUntil < now)
+                .ExecuteDeleteAsync(ct);
+            if (removed > 0)
+                logger.LogInformation(
+                    "Rimosse {Count} chiavi private certificato scadute", removed);
+        }
     }
 
     private async Task RefreshTargetAsync(

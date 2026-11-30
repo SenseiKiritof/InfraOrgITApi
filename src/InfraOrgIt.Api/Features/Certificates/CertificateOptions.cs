@@ -28,4 +28,13 @@ public sealed class CertificateOptions
 
     /// <summary>Extra PEM roots and intermediates trusted by the chain check.</summary>
     public string? TrustedRootsPem { get; set; }
+
+    /// <summary>Key-ring version used to encrypt retained private keys.</summary>
+    public int CurrentKeyVersion { get; set; } = 1;
+
+    /// <summary>Base64 32-byte keys, keyed by version, kept outside versioned files.</summary>
+    public Dictionary<string, string> KeyEncryptionKeys { get; set; } = [];
+
+    /// <summary>Days a retained private key is kept before the cleanup removes it.</summary>
+    public int KeyRetentionDays { get; set; } = 30;
 }

@@ -31,6 +31,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<Certificate> Certificates => Set<Certificate>();
     public DbSet<CertificateVersion> CertificateVersions => Set<CertificateVersion>();
     public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
+    public DbSet<CertificateKey> CertificateKeys => Set<CertificateKey>();
     public DbSet<Application> Applications => Set<Application>();
     public DbSet<ApplicationType> ApplicationTypes => Set<ApplicationType>();
     public DbSet<ApplicationVersion> ApplicationVersions => Set<ApplicationVersion>();
@@ -438,6 +439,20 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 .HasForeignKey(x => x.ApplicationEnvironmentId).OnDelete(DeleteBehavior.SetNull);
             e.HasOne<HaproxyInstance>().WithMany()
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<CertificateKey>(e =>
+        {
+            e.Property(x => x.Ciphertext).HasColumnType("longtext");
+            e.Property(x => x.Purpose).HasMaxLength(20).HasDefaultValue("Deploy");
+            e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.HasIndex(x => new { x.CertificateVersionId, x.Purpose }).IsUnique();
+            e.HasIndex(x => x.CertificateId);
+            e.HasIndex(x => x.RetainUntil);
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.CertificateVersion).WithMany()
+                .HasForeignKey(x => x.CertificateVersionId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<ApplicationType>(e =>

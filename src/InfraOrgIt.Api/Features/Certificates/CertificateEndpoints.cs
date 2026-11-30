@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
+using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Infrastructure.Persistence;
@@ -32,6 +33,7 @@ public static class CertificateEndpoints
         group.MapPost("/refresh", RefreshAsync);
         group.MapPost("/targets/{id:int}/adopt", AdoptAsync);
         group.MapGet("/{id:int}/download", DownloadAsync);
+        group.MapPost("/{id:int}/private-key/export", ExportPrivateKeyAsync);
     }
 
     private static async Task<IResult> OverviewAsync(
@@ -179,6 +181,7 @@ public static class CertificateEndpoints
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
         IOptions<CertificateOptions> options,
+        CertificateKeyCipher cipher,
         CancellationToken ct)
     {
         await access.RequireSystemAdminAsync(user, ct);
@@ -188,23 +191,58 @@ public static class CertificateEndpoints
                 "La richiesta deve essere multipart/form-data.");
 
         var form = await request.ReadFormAsync(ct);
-        if (form.ContainsKey("privateKey"))
-            throw Guard.Unprocessable(
-                "Le chiavi private non sono accettate: importare solo certificato e catena.");
 
-        var pem = await ReadPemAsync(form, ct);
-        if (string.IsNullOrWhiteSpace(pem) ||
-            !pem.Contains("CERTIFICATE", StringComparison.Ordinal) ||
-            CertificateProbe.ExtractPemBlocks(pem).Count == 0)
+        var certificateParts = new List<string>();
+        var keyParts = new List<string>();
+        foreach (var file in form.Files)
+        {
+            var content = await ReadUploadAsync(file, ct);
+            if (IsKeyField(file.Name))
+                keyParts.Add(content);
+            else
+                certificateParts.Add(content);
+        }
+
+        var pemField = form["pem"].ToString();
+        if (!string.IsNullOrWhiteSpace(pemField)) certificateParts.Add(pemField);
+        var keyField = form["privateKey"].ToString();
+        if (!string.IsNullOrWhiteSpace(keyField)) keyParts.Add(keyField);
+
+        var allPem = string.Join('\n', certificateParts.Concat(keyParts));
+        if (string.IsNullOrWhiteSpace(allPem) ||
+            CertificateProbe.ExtractPemBlocks(allPem).Count == 0)
             throw Guard.Unprocessable("Il PEM non contiene un certificato.");
 
-        var certificates = CertificateProbe.ParsePem(pem);
+        var certificates = CertificateProbe.ParsePem(allPem);
         if (certificates.Count == 0)
             throw Guard.Unprocessable("Il PEM non è un certificato leggibile.");
-        if (pem.Contains("PRIVATE KEY", StringComparison.Ordinal))
-            throw Guard.Unprocessable(
-                "Le chiavi private non sono accettate: importare solo certificato e catena.");
 
+        var keyPem = keyParts
+            .Select(CertificateKeyMaterial.ExtractPrivateKeyPem)
+            .FirstOrDefault(x => x is not null)
+            ?? CertificateKeyMaterial.ExtractPrivateKeyPem(allPem);
+
+        string? storedKeyPem = null;
+        if (keyPem is not null)
+        {
+            if (!cipher.CanEncrypt)
+                throw Guard.Unprocessable(
+                    "Configurare Certificates:KeyEncryptionKeys per conservare la chiave privata.");
+            if (!CertificateKeyMaterial.TryCreateWithKey(
+                    CertificateKeyMaterial.PublicPem(certificates), keyPem,
+                    out var withKey, out var keyError))
+                throw Guard.Unprocessable(keyError ?? "Chiave privata non valida.");
+            try
+            {
+                storedKeyPem = CertificateKeyMaterial.ExportPrivateKeyPem(withKey!);
+            }
+            finally
+            {
+                withKey?.Dispose();
+            }
+        }
+
+        var hasKey = storedKeyPem is not null;
         var leaf = certificates[0];
         var thumbprint = CertificateProbe.ThumbprintOf(leaf);
         var now = DateTime.UtcNow;
@@ -242,7 +280,7 @@ public static class CertificateEndpoints
                 SubjectAlternativeNames =
                     CertificateProbe.Clip(CertificateProbe.DnsNames(leaf), 1000) ?? "",
                 KeyAlgorithm = CertificateProbe.KeyAlgorithmOf(leaf),
-                HasPrivateKey = false,
+                HasPrivateKey = hasKey,
                 EnvironmentLabel = environment,
                 RenewalDays = renewalDays ?? 30
             };
@@ -260,25 +298,51 @@ public static class CertificateEndpoints
             if (notes is not null) certificate.Notes = notes;
             if (autoRenew is not null) certificate.AutoRenew = autoRenew.Value;
             if (renewalDays is not null) certificate.RenewalDays = renewalDays.Value;
+            if (hasKey) certificate.HasPrivateKey = true;
             await db.SaveChangesAsync(ct);
         }
 
-        var versionExists = await db.CertificateVersions
-            .AnyAsync(x => x.CertificateId == certificate.Id &&
-                           x.Thumbprint == thumbprint, ct);
-        if (!versionExists)
+        var version = await db.CertificateVersions
+            .FirstOrDefaultAsync(x => x.CertificateId == certificate.Id &&
+                                      x.Thumbprint == thumbprint, ct);
+        if (version is null)
         {
-            db.CertificateVersions.Add(new CertificateVersion
+            version = new CertificateVersion
             {
                 CertificateId = certificate.Id,
-                Pem = string.Join('\n', certificates.Select(x => x.ExportCertificatePem())),
+                Pem = CertificateKeyMaterial.PublicPem(certificates),
                 Thumbprint = thumbprint,
                 NotBefore = leaf.NotBefore.ToUniversalTime(),
                 NotAfter = leaf.NotAfter.ToUniversalTime(),
                 Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
                 Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
                 Source = certificate.Source
-            });
+            };
+            db.CertificateVersions.Add(version);
+            await db.SaveChangesAsync(ct);
+        }
+
+        if (hasKey)
+        {
+            var (ciphertext, keyVersion) =
+                cipher.Encrypt(storedKeyPem!);
+            var stored = await db.CertificateKeys.FirstOrDefaultAsync(
+                x => x.CertificateVersionId == version.Id && x.Purpose == "Deploy", ct);
+            if (stored is null)
+            {
+                stored = new CertificateKey
+                {
+                    CertificateId = certificate.Id,
+                    CertificateVersionId = version.Id,
+                    Purpose = "Deploy"
+                };
+                db.CertificateKeys.Add(stored);
+            }
+
+            stored.Ciphertext = ciphertext;
+            stored.KeyVersion = keyVersion;
+            stored.RetainUntil = now.AddDays(Math.Max(options.Value.KeyRetentionDays, 1));
+            stored.CreatedBy = user.Identity?.Name;
             await db.SaveChangesAsync(ct);
         }
 
@@ -417,6 +481,54 @@ public static class CertificateEndpoints
             $"{SafeFileName(certificate.Name)}.pem");
     }
 
+    private static async Task<IResult> ExportPrivateKeyAsync(
+        int id,
+        CertificateKeyExportInput? input,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        CertificateKeyCipher cipher,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Certificato", id);
+
+        var now = DateTime.UtcNow;
+        var key = await db.CertificateKeys
+            .Where(x => x.CertificateId == id &&
+                        (x.RetainUntil == null || x.RetainUntil > now))
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenByDescending(x => x.CertificateVersion!.NotAfter)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct)
+            ?? throw Guard.Unprocessable(
+                "Nessuna chiave privata conservata per il certificato.");
+
+        var keyPem = cipher.Decrypt(key.Ciphertext, key.KeyVersion);
+        key.LastAccessedAt = now;
+        await db.SaveChangesAsync(ct);
+
+        await audit.RecordAsync(
+            AuditEntries.Change(user, "certificate.key.export", "Certificate", id,
+                detail: new
+                {
+                    thumbprint = certificate.Thumbprint,
+                    reason = input?.Reason
+                }),
+            ct);
+
+        http.Response.Headers.CacheControl = "no-store";
+        return Results.File(
+            Encoding.UTF8.GetBytes(keyPem),
+            "application/x-pem-file",
+            $"{SafeFileName(certificate.Name)}.key.pem");
+    }
+
     private static async Task<CertificateDetailDto?> BuildDetailAsync(
         InfraOrgItDbContext db,
         int id,
@@ -485,6 +597,10 @@ public static class CertificateEndpoints
                 x.Issuer, x.Subject, x.Source, x.CreatedAt))
             .ToListAsync(ct);
 
+        var hasStoredKey = await db.CertificateKeys.AsNoTracking()
+            .AnyAsync(x => x.CertificateId == id &&
+                           (x.RetainUntil == null || x.RetainUntil > now), ct);
+
         return new CertificateDetailDto(
             certificate.Id,
             certificate.Name,
@@ -507,7 +623,8 @@ public static class CertificateEndpoints
             certificate.CreatedAt,
             certificate.UpdatedAt,
             targetDtos,
-            versions);
+            versions,
+            hasStoredKey);
     }
 
     private static CertificateTargetDto TargetDto(
@@ -571,28 +688,23 @@ public static class CertificateEndpoints
         _ => 6
     };
 
-    private static async Task<string?> ReadPemAsync(
-        IFormCollection form,
+    private static async Task<string> ReadUploadAsync(
+        IFormFile file,
         CancellationToken ct)
     {
-        var file = form.Files.FirstOrDefault();
-        if (file is not null)
-        {
-            if (file.Length > MaxPemBytes)
-                throw Guard.Unprocessable("Il file supera i 64 KB.");
-            await using var stream = file.OpenReadStream();
-            using var memory = new MemoryStream();
-            await stream.CopyToAsync(memory, ct);
-            if (memory.Length > MaxPemBytes)
-                throw Guard.Unprocessable("Il file supera i 64 KB.");
-            return Encoding.UTF8.GetString(memory.ToArray());
-        }
-
-        var pem = form["pem"].ToString();
-        if (Encoding.UTF8.GetByteCount(pem) > MaxPemBytes)
-            throw Guard.Unprocessable("Il PEM supera i 64 KB.");
-        return pem;
+        if (file.Length > MaxPemBytes)
+            throw Guard.Unprocessable("Il file supera i 64 KB.");
+        await using var stream = file.OpenReadStream();
+        using var memory = new MemoryStream();
+        await stream.CopyToAsync(memory, ct);
+        if (memory.Length > MaxPemBytes)
+            throw Guard.Unprocessable("Il file supera i 64 KB.");
+        return Encoding.UTF8.GetString(memory.ToArray());
     }
+
+    private static bool IsKeyField(string name) =>
+        string.Equals(name, "privateKey", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "key", StringComparison.OrdinalIgnoreCase);
 
     private static string? CertificateName(X509Certificate2 leaf)
     {
@@ -706,7 +818,8 @@ public sealed record CertificateDetailDto(
     DateTime CreatedAt,
     DateTime UpdatedAt,
     IReadOnlyList<CertificateTargetDto> Targets,
-    IReadOnlyList<CertificateVersionDto> Versions);
+    IReadOnlyList<CertificateVersionDto> Versions,
+    bool HasStoredKey);
 
 public sealed record CertificateVersionDto(
     int Id,
@@ -723,5 +836,7 @@ public sealed record CertificateAdoptInput(
     string? Notes,
     bool? AutoRenew,
     int? RenewalDays);
+
+public sealed record CertificateKeyExportInput(string? Reason);
 
 public sealed record CertificateRefreshResult(bool Started);
