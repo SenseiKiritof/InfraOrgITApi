@@ -309,6 +309,8 @@ builder.Services.AddScoped<ICertificateDeploymentExecutor, CertificateDeployment
 builder.Services.AddSingleton<CertificateKeyCipher>();
 builder.Services.AddSingleton<CertificateRefreshRunner>();
 builder.Services.AddHostedService<CertificateProbeService>();
+builder.Services.AddSingleton<AcmeRenewalRunner>();
+builder.Services.AddHostedService<AcmeRenewalService>();
 builder.Services.AddHttpClient("application-api-insecure")
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
     {

@@ -31,4 +31,10 @@ public sealed class AcmeOptions
 
     /// <summary>Days before expiry that make a certificate eligible for renewal.</summary>
     public int RenewalDays { get; set; } = 30;
+
+    /// <summary>Automatic renewal of the eligible ACME certificates.</summary>
+    public bool RenewalEnabled { get; set; } = true;
+
+    /// <summary>Hours between two automatic renewal passes.</summary>
+    public int RenewalIntervalHours { get; set; } = 24;
 }
