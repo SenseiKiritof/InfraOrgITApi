@@ -214,6 +214,23 @@ public sealed class HaproxyClient : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Creates the storage file when it does not exist, replaces it otherwise.
+    /// </summary>
+    public async Task UploadOrReplaceCertificateAsync(
+        string name, string pem, CancellationToken ct)
+    {
+        try
+        {
+            await UploadCertificateAsync(name, pem, true, ct);
+        }
+        catch (HttpRequestException exception)
+            when (exception.Message.Contains("HTTP 404", StringComparison.OrdinalIgnoreCase))
+        {
+            await UploadCertificateAsync(name, pem, false, ct);
+        }
+    }
+
     public async Task DeleteCertificateAsync(string name, CancellationToken ct)
     {
         var version = await DetectVersionAsync(ct);

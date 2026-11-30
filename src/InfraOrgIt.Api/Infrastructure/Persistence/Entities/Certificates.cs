@@ -64,6 +64,34 @@ public sealed class CertificateKey : EntityBase
 }
 
 /// <summary>
+/// One target configuration for a certificate deploy. HaproxyStorage uploads
+/// the combined PEM to the Data Plane API; HaproxyPath and NginxPath are
+/// reserved for the file-based transports.
+/// </summary>
+public sealed class CertificateDeployment : EntityBase
+{
+    public int CertificateId { get; set; }
+    public int? CertificateVersionId { get; set; }
+    /// <summary>HaproxyStorage, HaproxyPath or NginxPath.</summary>
+    public string Kind { get; set; } = "HaproxyStorage";
+    public int? HaproxyInstanceId { get; set; }
+    public int? ServerId { get; set; }
+    public string? Path { get; set; }
+    public string? KeyPath { get; set; }
+    public string? StorageName { get; set; }
+    public string? ConfigPath { get; set; }
+    /// <summary>Pending, Ok or Error.</summary>
+    public string Status { get; set; } = "Pending";
+    public string? LastError { get; set; }
+    public DateTime? LastDeployedAt { get; set; }
+    public string? LastDeployedBy { get; set; }
+    public Certificate? Certificate { get; set; }
+    public CertificateVersion? CertificateVersion { get; set; }
+    public HaproxyInstance? HaproxyInstance { get; set; }
+    public Server? Server { get; set; }
+}
+
+/// <summary>
 /// Host and port whose served certificate is probed. The expected certificate
 /// and the observed one are both links, so an unmanaged host is still tracked.
 /// </summary>

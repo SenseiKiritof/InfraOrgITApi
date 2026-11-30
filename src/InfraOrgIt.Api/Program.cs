@@ -286,6 +286,7 @@ builder.Services.AddOptions<CertificateOptions>()
     .Bind(builder.Configuration.GetSection(CertificateOptions.SectionName));
 builder.Services.AddScoped<ICertificateProbe, CertificateProbe>();
 builder.Services.AddScoped<CertificateInventoryService>();
+builder.Services.AddScoped<ICertificateDeploymentExecutor, CertificateDeploymentService>();
 builder.Services.AddSingleton<CertificateKeyCipher>();
 builder.Services.AddSingleton<CertificateRefreshRunner>();
 builder.Services.AddHostedService<CertificateProbeService>();

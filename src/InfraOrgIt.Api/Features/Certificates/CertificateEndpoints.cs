@@ -35,6 +35,9 @@ public static class CertificateEndpoints
         group.MapPost("/targets/{id:int}/adopt", AdoptAsync);
         group.MapGet("/{id:int}/download", DownloadAsync);
         group.MapPost("/{id:int}/private-key/export", ExportPrivateKeyAsync);
+        group.MapPost("/{id:int}/deployments", CreateDeploymentAsync);
+        group.MapPost("/{id:int}/deployments/{deploymentId:int}/deploy", DeployAsync);
+        group.MapDelete("/{id:int}/deployments/{deploymentId:int}", DeleteDeploymentAsync);
     }
 
     private static async Task<IResult> OverviewAsync(
@@ -683,6 +686,108 @@ public static class CertificateEndpoints
             $"{SafeFileName(certificate.Name)}.key.pem");
     }
 
+    private static async Task<IResult> CreateDeploymentAsync(
+        int id,
+        CertificateDeploymentInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var kind = input.Kind?.Trim() ?? "";
+        if (kind != "HaproxyStorage")
+            throw Guard.Unprocessable(
+                "Il campo kind deve essere HaproxyStorage.");
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Certificato", id);
+
+        if (input.HaproxyInstanceId is not int instanceId)
+            throw Guard.Unprocessable(
+                "Il campo haproxyInstanceId è obbligatorio per HaproxyStorage.");
+
+        var instance = await db.HaproxyInstances.AsNoTracking()
+            .Include(x => x.Server)
+            .FirstOrDefaultAsync(x => x.Id == instanceId, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", instanceId);
+
+        var deployment = new CertificateDeployment
+        {
+            CertificateId = certificate.Id,
+            Kind = kind,
+            HaproxyInstanceId = instance.Id,
+            ServerId = instance.ServerId,
+            Path = Guard.OptionalText(input.Path, "path", 500),
+            KeyPath = Guard.OptionalText(input.KeyPath, "keyPath", 500),
+            StorageName = Guard.OptionalText(input.StorageName, "storageName", 200)
+                ?? SafeFileName(certificate.Name),
+            ConfigPath = Guard.OptionalText(input.ConfigPath, "configPath", 500),
+            Status = "Pending"
+        };
+        db.CertificateDeployments.Add(deployment);
+        await db.SaveChangesAsync(ct);
+
+        return Results.Ok(DeploymentDto(deployment, instance.Name));
+    }
+
+    private static async Task<IResult> DeployAsync(
+        int id,
+        int deploymentId,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        ICertificateDeploymentExecutor executor,
+        CancellationToken ct)
+    {
+        var deployment = await db.CertificateDeployments
+            .Include(x => x.HaproxyInstance).ThenInclude(x => x!.Server)
+            .FirstOrDefaultAsync(x => x.Id == deploymentId && x.CertificateId == id, ct)
+            ?? throw Guard.NotFound("Deploy del certificato", deploymentId);
+
+        var instance = deployment.HaproxyInstance
+            ?? throw Guard.Unprocessable(
+                "L'istanza HAProxy del deploy non è più disponibile.");
+        var server = instance.Server
+            ?? throw Guard.Unprocessable(
+                "Il server dell'istanza HAProxy non è più disponibile.");
+
+        await access.RequireAdminAsync(
+            user, [server.ProviderEnvironmentId], ct);
+
+        var executed = await executor.ExecuteAsync(deployment, user, ct);
+        return Results.Ok(DeploymentDto(executed, instance.Name));
+    }
+
+    private static async Task<IResult> DeleteDeploymentAsync(
+        int id,
+        int deploymentId,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var deployment = await db.CertificateDeployments
+            .FirstOrDefaultAsync(x => x.Id == deploymentId && x.CertificateId == id, ct)
+            ?? throw Guard.NotFound("Deploy del certificato", deploymentId);
+
+        db.CertificateDeployments.Remove(deployment);
+        await db.SaveChangesAsync(ct);
+        return Results.NoContent();
+    }
+
+    private static CertificateDeploymentDto DeploymentDto(
+        CertificateDeployment deployment,
+        string? target) =>
+        new(deployment.Id, deployment.Kind, deployment.HaproxyInstanceId,
+            deployment.ServerId, target, deployment.Path, deployment.KeyPath,
+            deployment.StorageName, deployment.Status, deployment.LastError,
+            deployment.LastDeployedAt, deployment.LastDeployedBy);
+
     private static async Task<CertificateDetailDto?> BuildDetailAsync(
         InfraOrgItDbContext db,
         int id,
@@ -755,6 +860,26 @@ public static class CertificateEndpoints
             .AnyAsync(x => x.CertificateId == id &&
                            (x.RetainUntil == null || x.RetainUntil > now), ct);
 
+        var deployments = await db.CertificateDeployments.AsNoTracking()
+            .Where(x => x.CertificateId == id)
+            .OrderByDescending(x => x.Id)
+            .Select(x => new CertificateDeploymentDto(
+                x.Id,
+                x.Kind,
+                x.HaproxyInstanceId,
+                x.ServerId,
+                x.HaproxyInstance != null ? x.HaproxyInstance.Name
+                    : x.Server != null ? x.Server.Name
+                    : null,
+                x.Path,
+                x.KeyPath,
+                x.StorageName,
+                x.Status,
+                x.LastError,
+                x.LastDeployedAt,
+                x.LastDeployedBy))
+            .ToListAsync(ct);
+
         return new CertificateDetailDto(
             certificate.Id,
             certificate.Name,
@@ -778,7 +903,8 @@ public static class CertificateEndpoints
             certificate.UpdatedAt,
             targetDtos,
             versions,
-            hasStoredKey);
+            hasStoredKey,
+            deployments);
     }
 
     private static CertificateTargetDto TargetDto(
@@ -973,7 +1099,8 @@ public sealed record CertificateDetailDto(
     DateTime UpdatedAt,
     IReadOnlyList<CertificateTargetDto> Targets,
     IReadOnlyList<CertificateVersionDto> Versions,
-    bool HasStoredKey);
+    bool HasStoredKey,
+    IReadOnlyList<CertificateDeploymentDto> Deployments);
 
 public sealed record CertificateVersionDto(
     int Id,
@@ -984,6 +1111,29 @@ public sealed record CertificateVersionDto(
     string Subject,
     string Source,
     DateTime CreatedAt);
+
+public sealed record CertificateDeploymentDto(
+    int Id,
+    string Kind,
+    int? HaproxyInstanceId,
+    int? ServerId,
+    string? Target,
+    string? Path,
+    string? KeyPath,
+    string? StorageName,
+    string Status,
+    string? LastError,
+    DateTime? LastDeployedAt,
+    string? LastDeployedBy);
+
+public sealed record CertificateDeploymentInput(
+    string Kind,
+    int? HaproxyInstanceId,
+    int? ServerId,
+    string? Path,
+    string? KeyPath,
+    string? StorageName,
+    string? ConfigPath);
 
 public sealed record CertificateGenerateInput(
     string? Name,

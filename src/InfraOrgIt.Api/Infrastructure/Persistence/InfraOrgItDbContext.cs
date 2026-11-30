@@ -32,6 +32,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<CertificateVersion> CertificateVersions => Set<CertificateVersion>();
     public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
     public DbSet<CertificateKey> CertificateKeys => Set<CertificateKey>();
+    public DbSet<CertificateDeployment> CertificateDeployments => Set<CertificateDeployment>();
     public DbSet<Application> Applications => Set<Application>();
     public DbSet<ApplicationType> ApplicationTypes => Set<ApplicationType>();
     public DbSet<ApplicationVersion> ApplicationVersions => Set<ApplicationVersion>();
@@ -453,6 +454,28 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
             e.HasOne(x => x.CertificateVersion).WithMany()
                 .HasForeignKey(x => x.CertificateVersionId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CertificateDeployment>(e =>
+        {
+            e.Property(x => x.Kind).HasMaxLength(20);
+            e.Property(x => x.Path).HasMaxLength(500);
+            e.Property(x => x.KeyPath).HasMaxLength(500);
+            e.Property(x => x.StorageName).HasMaxLength(200);
+            e.Property(x => x.ConfigPath).HasMaxLength(500);
+            e.Property(x => x.Status).HasMaxLength(20);
+            e.Property(x => x.LastError).HasMaxLength(500);
+            e.Property(x => x.LastDeployedBy).HasMaxLength(100);
+            e.HasIndex(x => x.CertificateId);
+            e.HasIndex(x => new { x.Kind, x.Status });
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.CertificateVersion).WithMany()
+                .HasForeignKey(x => x.CertificateVersionId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne(x => x.Server).WithMany()
+                .HasForeignKey(x => x.ServerId).OnDelete(DeleteBehavior.SetNull);
         });
 
         modelBuilder.Entity<ApplicationType>(e =>
