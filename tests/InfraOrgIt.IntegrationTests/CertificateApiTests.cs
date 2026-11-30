@@ -214,14 +214,14 @@ public sealed class CertificateApiTests : IAsyncLifetime
         {
             ProviderEnvironmentId = providerEnvironment.Id,
             Name = "cert-src-" + suffix,
-            IpAddress = "10.41.0.1",
+            IpAddress = "203.0.113.10",
             Hostname = "cert-src.local"
         };
         var destination = new Server
         {
             ProviderEnvironmentId = providerEnvironment.Id,
             Name = "cert-dst-" + suffix,
-            IpAddress = "10.41.0.2",
+            IpAddress = "203.0.113.11",
             Hostname = "cert-dst.local"
         };
         db.Servers.AddRange(source, destination);
