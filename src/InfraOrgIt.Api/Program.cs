@@ -8,6 +8,7 @@ using InfraOrgIt.Api.Features.Settings;
 using InfraOrgIt.Api.Features.Audit;
 using InfraOrgIt.Api.Features.Auth;
 using InfraOrgIt.Api.Features.Catalog;
+using InfraOrgIt.Api.Features.Certificates;
 using InfraOrgIt.Api.Features.Data;
 using InfraOrgIt.Api.Features.Devices;
 using InfraOrgIt.Api.Features.Haproxy;
@@ -281,6 +282,12 @@ builder.Services.AddHostedService<HaproxyMetricsService>();
 builder.Services.AddHostedService<HaproxyProtocolMetricsService>();
 builder.Services.AddSingleton<HaproxyRefreshRunner>();
 builder.Services.AddHostedService<HaproxyRefreshService>();
+builder.Services.AddOptions<CertificateOptions>()
+    .Bind(builder.Configuration.GetSection(CertificateOptions.SectionName));
+builder.Services.AddScoped<ICertificateProbe, CertificateProbe>();
+builder.Services.AddScoped<CertificateInventoryService>();
+builder.Services.AddSingleton<CertificateRefreshRunner>();
+builder.Services.AddHostedService<CertificateProbeService>();
 builder.Services.AddHttpClient("application-api-insecure")
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
     {
@@ -636,6 +643,7 @@ EnvironmentDefinitionsEndpoints.Map(app);
 ProviderEnvironmentsEndpoints.Map(app);
 ServersEndpoints.Map(app);
 HaproxyEndpoints.Map(app);
+CertificateEndpoints.Map(app);
 ServerUpdatePolicyEndpoints.Map(app);
 TunnelServiceEndpoints.Map(app);
 ServerApplicationsEndpoints.Map(app);

@@ -1,0 +1,727 @@
+using System.Security.Claims;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using InfraOrgIt.Api.BuildingBlocks.Authorization;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
+using InfraOrgIt.Api.BuildingBlocks.Validation;
+using InfraOrgIt.Api.Infrastructure.Persistence;
+using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace InfraOrgIt.Api.Features.Certificates;
+
+/// <summary>
+/// Certificate inventory API: overview, list, detail, manual import, adoption
+/// of a discovered certificate and a PEM download. Reads are open to every
+/// signed-in client (D7); mutations stay with SystemAdmin. Private keys are
+/// never accepted nor returned.
+/// </summary>
+public static class CertificateEndpoints
+{
+    private const long MaxPemBytes = 64 * 1024;
+
+    public static void Map(WebApplication app)
+    {
+        var group = app.MapGroup("/api/certificates").RequireAuthorization();
+
+        group.MapGet("/overview", OverviewAsync);
+        group.MapGet("", ListAsync);
+        group.MapGet("/{id:int}", DetailAsync);
+        group.MapPost("/import", ImportAsync);
+        group.MapPost("/refresh", RefreshAsync);
+        group.MapPost("/targets/{id:int}/adopt", AdoptAsync);
+        group.MapGet("/{id:int}/download", DownloadAsync);
+    }
+
+    private static async Task<IResult> OverviewAsync(
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var rows = await db.CertificateTargets.AsNoTracking()
+            .Where(x => x.IsActive)
+            .Select(x => new
+            {
+                x.Id,
+                x.Host,
+                x.Port,
+                Environment = x.EnvironmentLabel,
+                x.Source,
+                x.MatchStatus,
+                x.CheckStatus,
+                x.CertificateId,
+                x.ServedCertificateId,
+                x.ServedNotAfter,
+                x.LastCheckedAt,
+                x.LastError,
+                x.HaproxyInstanceId,
+                Expected = x.Certificate == null ? null : new CertificateLink(
+                    x.Certificate.Subject, x.Certificate.Issuer,
+                    x.Certificate.NotBefore, x.Certificate.NotAfter,
+                    x.Certificate.Thumbprint,
+                    x.Certificate.SubjectAlternativeNames),
+                Served = x.ServedCertificate == null ? null : new CertificateLink(
+                    x.ServedCertificate.Subject, x.ServedCertificate.Issuer,
+                    x.ServedCertificate.NotBefore, x.ServedCertificate.NotAfter,
+                    x.ServedCertificate.Thumbprint,
+                    x.ServedCertificate.SubjectAlternativeNames)
+            })
+            .ToListAsync(ct);
+
+        var targets = rows
+            .Select(x => new CertificateTargetDto(
+                x.Id, x.Host, x.Port, x.Environment, x.Source,
+                x.MatchStatus, x.CheckStatus, x.CertificateId,
+                x.ServedCertificateId,
+                (x.Expected ?? x.Served)?.Subject,
+                (x.Expected ?? x.Served)?.Issuer,
+                (x.Expected ?? x.Served)?.NotBefore,
+                (x.Expected ?? x.Served)?.NotAfter,
+                x.ServedNotAfter,
+                DaysRemaining(x.Expected ?? x.Served, now),
+                (x.Expected ?? x.Served)?.Thumbprint,
+                (x.Expected ?? x.Served)?.Sans,
+                x.LastCheckedAt,
+                x.LastError,
+                x.HaproxyInstanceId))
+            .OrderBy(x => Severity(x.CheckStatus))
+            .ThenBy(x => x.Host, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var totals = new CertificateTotalsDto(
+            Targets: targets.Count,
+            Ok: targets.Count(x => x.CheckStatus == "Ok"),
+            Expiring: targets.Count(x => x.CheckStatus == "Expiring"),
+            Expired: targets.Count(x => x.CheckStatus == "Expired"),
+            Untrusted: targets.Count(x => x.CheckStatus == "Untrusted"),
+            HostnameMismatch: targets.Count(x => x.CheckStatus == "HostnameMismatch"),
+            Unreachable: targets.Count(x => x.CheckStatus == "Unreachable"),
+            NoCertificate: targets.Count(x => x.CheckStatus == "NoCertificate"),
+            Unknown: targets.Count(x => x.CheckStatus == "Unknown"),
+            Managed: targets.Count(x => x.MatchStatus == "Managed"),
+            Unmanaged: targets.Count(x => x.MatchStatus is "Unmanaged" or "Unknown"),
+            Mismatch: targets.Count(x => x.MatchStatus == "Mismatch"),
+            Expiring7: ExpiringWithin(targets, now, 7),
+            Expiring30: ExpiringWithin(targets, now, 30));
+
+        var capturedAtUtc = rows
+            .Select(x => x.LastCheckedAt)
+            .Where(x => x is not null)
+            .Max();
+
+        return Results.Ok(new CertificateOverviewDto(capturedAtUtc, totals, targets));
+    }
+
+    private static async Task<IResult> ListAsync(
+        HttpContext http,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var search = http.Request.Query["search"].ToString().Trim();
+        var source = http.Request.Query["source"].ToString().Trim();
+        var status = http.Request.Query["status"].ToString().Trim();
+
+        var query = db.Certificates.AsNoTracking();
+        if (search.Length > 0)
+        {
+            var term = search.ToLowerInvariant();
+            query = query.Where(x =>
+                x.Name.ToLower().Contains(term) ||
+                x.Subject.ToLower().Contains(term) ||
+                x.Issuer.ToLower().Contains(term) ||
+                x.SubjectAlternativeNames.ToLower().Contains(term));
+        }
+
+        if (source.Length > 0)
+            query = query.Where(x => x.Source == source);
+        if (status.Length > 0)
+            query = query.Where(x => x.Status == status);
+
+        var items = await query
+            .OrderBy(x => x.NotAfter == null ? 1 : 0)
+            .ThenBy(x => x.NotAfter)
+            .ThenBy(x => x.Name)
+            .Select(x => new CertificateSummaryDto(
+                x.Id,
+                x.Name,
+                x.Source,
+                x.Status,
+                x.Subject,
+                x.Issuer,
+                x.NotBefore,
+                x.NotAfter,
+                x.SubjectAlternativeNames,
+                x.HasPrivateKey,
+                x.Owner,
+                x.AutoRenew,
+                x.RenewalDays,
+                x.EnvironmentLabel,
+                db.CertificateTargets.Count(t => t.CertificateId == x.Id),
+                x.UpdatedAt))
+            .ToListAsync(ct);
+
+        return Results.Ok(items);
+    }
+
+    private static async Task<IResult> DetailAsync(
+        int id,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var detail = await BuildDetailAsync(db, id, ct);
+        return detail is null ? throw Guard.NotFound("Certificato", id) : Results.Ok(detail);
+    }
+
+    private static async Task<IResult> ImportAsync(
+        HttpRequest request,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IOptions<CertificateOptions> options,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        if (!request.HasFormContentType)
+            throw new ApiException(StatusCodes.Status400BadRequest, "bad_request",
+                "La richiesta deve essere multipart/form-data.");
+
+        var form = await request.ReadFormAsync(ct);
+        if (form.ContainsKey("privateKey"))
+            throw Guard.Unprocessable(
+                "Le chiavi private non sono accettate: importare solo certificato e catena.");
+
+        var pem = await ReadPemAsync(form, ct);
+        if (string.IsNullOrWhiteSpace(pem) ||
+            !pem.Contains("CERTIFICATE", StringComparison.Ordinal) ||
+            CertificateProbe.ExtractPemBlocks(pem).Count == 0)
+            throw Guard.Unprocessable("Il PEM non contiene un certificato.");
+
+        var certificates = CertificateProbe.ParsePem(pem);
+        if (certificates.Count == 0)
+            throw Guard.Unprocessable("Il PEM non è un certificato leggibile.");
+        if (pem.Contains("PRIVATE KEY", StringComparison.Ordinal))
+            throw Guard.Unprocessable(
+                "Le chiavi private non sono accettate: importare solo certificato e catena.");
+
+        var leaf = certificates[0];
+        var thumbprint = CertificateProbe.ThumbprintOf(leaf);
+        var now = DateTime.UtcNow;
+        var warningDays = options.Value.ExpiryWarningDays;
+
+        var name = Guard.OptionalText(form["name"].ToString(), "name", 200);
+        var host = CertificateProbe.NormalizeHost(form["host"].ToString());
+        var port = int.TryParse(form["port"].ToString(), out var parsedPort)
+            ? Guard.Port(parsedPort, "port")
+            : 443;
+        var environment = Guard.OptionalText(
+            form["environment"].ToString(), "environment", 200);
+        var owner = Guard.OptionalText(form["owner"].ToString(), "owner", 200);
+        var notes = Guard.OptionalText(form["notes"].ToString(), "notes", 1000);
+        var autoRenew = ParseBool(form["autoRenew"].ToString());
+        var renewalDays = ParseInt(form["renewalDays"].ToString());
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Thumbprint == thumbprint, ct);
+
+        if (certificate is null)
+        {
+            certificate = new Certificate
+            {
+                Name = name ?? CertificateName(leaf) ?? host ?? "Certificato",
+                Source = "Imported",
+                Status = CertificateProbe.CertificateStatus(
+                    leaf.NotAfter.ToUniversalTime(), now, warningDays),
+                Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
+                Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
+                SerialNumber = CertificateProbe.Clip(leaf.SerialNumber, 100) ?? "",
+                Thumbprint = thumbprint,
+                NotBefore = leaf.NotBefore.ToUniversalTime(),
+                NotAfter = leaf.NotAfter.ToUniversalTime(),
+                SubjectAlternativeNames =
+                    CertificateProbe.Clip(CertificateProbe.DnsNames(leaf), 1000) ?? "",
+                KeyAlgorithm = CertificateProbe.KeyAlgorithmOf(leaf),
+                HasPrivateKey = false,
+                EnvironmentLabel = environment,
+                RenewalDays = renewalDays ?? 30
+            };
+            if (owner is not null) certificate.Owner = owner;
+            if (notes is not null) certificate.Notes = notes;
+            if (autoRenew is not null) certificate.AutoRenew = autoRenew.Value;
+            db.Certificates.Add(certificate);
+            await db.SaveChangesAsync(ct);
+        }
+        else
+        {
+            if (certificate.Source == "Discovered")
+                certificate.Source = "Imported";
+            if (owner is not null) certificate.Owner = owner;
+            if (notes is not null) certificate.Notes = notes;
+            if (autoRenew is not null) certificate.AutoRenew = autoRenew.Value;
+            if (renewalDays is not null) certificate.RenewalDays = renewalDays.Value;
+            await db.SaveChangesAsync(ct);
+        }
+
+        var versionExists = await db.CertificateVersions
+            .AnyAsync(x => x.CertificateId == certificate.Id &&
+                           x.Thumbprint == thumbprint, ct);
+        if (!versionExists)
+        {
+            db.CertificateVersions.Add(new CertificateVersion
+            {
+                CertificateId = certificate.Id,
+                Pem = string.Join('\n', certificates.Select(x => x.ExportCertificatePem())),
+                Thumbprint = thumbprint,
+                NotBefore = leaf.NotBefore.ToUniversalTime(),
+                NotAfter = leaf.NotAfter.ToUniversalTime(),
+                Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
+                Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
+                Source = certificate.Source
+            });
+            await db.SaveChangesAsync(ct);
+        }
+
+        if (host is not null)
+        {
+            var target = await db.CertificateTargets
+                .FirstOrDefaultAsync(x => x.Host == host && x.Port == port, ct);
+            if (target is null)
+            {
+                target = new CertificateTarget
+                {
+                    Host = host,
+                    Port = port,
+                    Source = "Manual",
+                    EnvironmentLabel = environment
+                };
+                db.CertificateTargets.Add(target);
+            }
+
+            target.CertificateId = certificate.Id;
+            target.MatchStatus = MatchStatusFor(target);
+            await db.SaveChangesAsync(ct);
+        }
+        else
+        {
+            var names = CertificateProbe.DnsNames(leaf)?
+                .Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(CertificateProbe.NormalizeHost)
+                .OfType<string>()
+                .ToList() ?? [];
+            List<CertificateTarget> targets = names.Count == 0
+                ? []
+                : await db.CertificateTargets
+                    .Where(x => x.IsActive && names.Contains(x.Host))
+                    .ToListAsync(ct);
+            if (targets.Count == 0 && names.Count > 0)
+            {
+                var created = new CertificateTarget
+                {
+                    Host = names[0],
+                    Port = 443,
+                    Source = "Manual",
+                    EnvironmentLabel = environment
+                };
+                db.CertificateTargets.Add(created);
+                targets = [created];
+            }
+
+            foreach (var target in targets)
+            {
+                target.CertificateId = certificate.Id;
+                target.MatchStatus = MatchStatusFor(target);
+            }
+
+            await db.SaveChangesAsync(ct);
+        }
+
+        var detail = await BuildDetailAsync(db, certificate.Id, ct);
+        return Results.Ok(detail);
+    }
+
+    private static async Task<IResult> AdoptAsync(
+        int id,
+        CertificateAdoptInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var target = await db.CertificateTargets
+            .FirstOrDefaultAsync(x => x.Id == id && x.IsActive, ct)
+            ?? throw Guard.NotFound("Target", id);
+        var certificateId = target.ServedCertificateId
+            ?? throw Guard.Unprocessable(
+                "Il target non ha un certificato osservato da adottare.");
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Id == certificateId, ct)
+            ?? throw Guard.Unprocessable(
+                "Il certificato osservato non è più disponibile.");
+
+        if (certificate.Source == "Discovered")
+            certificate.Source = "Imported";
+        if (input.Owner is not null)
+            certificate.Owner = Guard.OptionalText(input.Owner, "owner", 200);
+        if (input.Notes is not null)
+            certificate.Notes = Guard.OptionalText(input.Notes, "notes", 1000);
+        if (input.AutoRenew is not null)
+            certificate.AutoRenew = input.AutoRenew.Value;
+        if (input.RenewalDays is not null)
+            certificate.RenewalDays = Guard.OptionalPositive(
+                input.RenewalDays, "renewalDays") ?? certificate.RenewalDays;
+
+        target.CertificateId = target.ServedCertificateId;
+        target.MatchStatus = "Managed";
+        await db.SaveChangesAsync(ct);
+
+        var now = DateTime.UtcNow;
+        return Results.Ok(TargetDto(
+            target.Id, target.Host, target.Port, target.EnvironmentLabel,
+            target.Source, target.MatchStatus, target.CheckStatus,
+            target.CertificateId, target.ServedCertificateId,
+            certificate, target.ServedNotAfter, target.LastCheckedAt,
+            target.LastError, target.HaproxyInstanceId, now));
+    }
+
+    private static IResult RefreshAsync(CertificateRefreshRunner runner) =>
+        Results.Json(
+            new CertificateRefreshResult(runner.Start()),
+            statusCode: StatusCodes.Status202Accepted);
+
+    private static async Task<IResult> DownloadAsync(
+        int id,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var certificate = await db.Certificates.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Certificato", id);
+
+        var versions = await db.CertificateVersions.AsNoTracking()
+            .Where(x => x.CertificateId == id)
+            .ToListAsync(ct);
+        var version = versions
+            .OrderBy(x => x.NotAfter is null ? 1 : 0)
+            .ThenByDescending(x => x.NotAfter)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefault()
+            ?? throw Guard.NotFound("Versione del certificato", id);
+
+        return Results.File(
+            Encoding.UTF8.GetBytes(version.Pem),
+            "application/x-pem-file",
+            $"{SafeFileName(certificate.Name)}.pem");
+    }
+
+    private static async Task<CertificateDetailDto?> BuildDetailAsync(
+        InfraOrgItDbContext db,
+        int id,
+        CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var certificate = await db.Certificates.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (certificate is null) return null;
+
+        var targets = await db.CertificateTargets.AsNoTracking()
+            .Where(x => x.CertificateId == id)
+            .Select(x => new
+            {
+                x.Id,
+                x.Host,
+                x.Port,
+                Environment = x.EnvironmentLabel,
+                x.Source,
+                x.MatchStatus,
+                x.CheckStatus,
+                x.CertificateId,
+                x.ServedCertificateId,
+                x.ServedNotAfter,
+                x.LastCheckedAt,
+                x.LastError,
+                x.HaproxyInstanceId,
+                Expected = x.Certificate == null ? null : new CertificateLink(
+                    x.Certificate.Subject, x.Certificate.Issuer,
+                    x.Certificate.NotBefore, x.Certificate.NotAfter,
+                    x.Certificate.Thumbprint,
+                    x.Certificate.SubjectAlternativeNames),
+                Served = x.ServedCertificate == null ? null : new CertificateLink(
+                    x.ServedCertificate.Subject, x.ServedCertificate.Issuer,
+                    x.ServedCertificate.NotBefore, x.ServedCertificate.NotAfter,
+                    x.ServedCertificate.Thumbprint,
+                    x.ServedCertificate.SubjectAlternativeNames)
+            })
+            .ToListAsync(ct);
+
+        var targetDtos = targets
+            .Select(x => new CertificateTargetDto(
+                x.Id, x.Host, x.Port, x.Environment, x.Source,
+                x.MatchStatus, x.CheckStatus, x.CertificateId,
+                x.ServedCertificateId,
+                (x.Expected ?? x.Served)?.Subject,
+                (x.Expected ?? x.Served)?.Issuer,
+                (x.Expected ?? x.Served)?.NotBefore,
+                (x.Expected ?? x.Served)?.NotAfter,
+                x.ServedNotAfter,
+                DaysRemaining(x.Expected ?? x.Served, now),
+                (x.Expected ?? x.Served)?.Thumbprint,
+                (x.Expected ?? x.Served)?.Sans,
+                x.LastCheckedAt,
+                x.LastError,
+                x.HaproxyInstanceId))
+            .OrderBy(x => Severity(x.CheckStatus))
+            .ThenBy(x => x.Host, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var versions = await db.CertificateVersions.AsNoTracking()
+            .Where(x => x.CertificateId == id)
+            .OrderByDescending(x => x.Id)
+            .Select(x => new CertificateVersionDto(
+                x.Id, x.Thumbprint, x.NotBefore, x.NotAfter,
+                x.Issuer, x.Subject, x.Source, x.CreatedAt))
+            .ToListAsync(ct);
+
+        return new CertificateDetailDto(
+            certificate.Id,
+            certificate.Name,
+            certificate.Source,
+            certificate.Status,
+            certificate.Subject,
+            certificate.Issuer,
+            certificate.SerialNumber,
+            certificate.Thumbprint,
+            certificate.NotBefore,
+            certificate.NotAfter,
+            certificate.SubjectAlternativeNames,
+            certificate.KeyAlgorithm,
+            certificate.HasPrivateKey,
+            certificate.Owner,
+            certificate.Notes,
+            certificate.AutoRenew,
+            certificate.RenewalDays,
+            certificate.EnvironmentLabel,
+            certificate.CreatedAt,
+            certificate.UpdatedAt,
+            targetDtos,
+            versions);
+    }
+
+    private static CertificateTargetDto TargetDto(
+        int id,
+        string host,
+        int port,
+        string? environment,
+        string source,
+        string matchStatus,
+        string checkStatus,
+        int? certificateId,
+        int? servedCertificateId,
+        Certificate? certificate,
+        DateTime? servedNotAfter,
+        DateTime? lastCheckedAt,
+        string? lastError,
+        int? haproxyInstanceId,
+        DateTime now) =>
+        new(id, host, port, environment, source, matchStatus, checkStatus,
+            certificateId, servedCertificateId, certificate?.Subject,
+            certificate?.Issuer, certificate?.NotBefore, certificate?.NotAfter,
+            servedNotAfter, DaysRemaining(certificate, now),
+            certificate?.Thumbprint, certificate?.SubjectAlternativeNames,
+            lastCheckedAt, lastError, haproxyInstanceId);
+
+    private static string MatchStatusFor(CertificateTarget target)
+    {
+        if (target.ServedCertificateId is null) return "Unknown";
+        return target.ServedCertificateId == target.CertificateId
+            ? "Managed"
+            : "Mismatch";
+    }
+
+    private static int? DaysRemaining(CertificateLink? certificate, DateTime now) =>
+        certificate?.NotAfter is DateTime notAfter
+            ? (int)Math.Floor((notAfter - now).TotalDays)
+            : null;
+
+    private static int? DaysRemaining(Certificate? certificate, DateTime now) =>
+        certificate?.NotAfter is DateTime notAfter
+            ? (int)Math.Floor((notAfter - now).TotalDays)
+            : null;
+
+    private static int ExpiringWithin(
+        IReadOnlyList<CertificateTargetDto> targets,
+        DateTime now,
+        int days) =>
+        targets.Count(x => x.NotAfter is DateTime notAfter &&
+                           notAfter > now &&
+                           notAfter <= now.AddDays(days));
+
+    private static int Severity(string checkStatus) => checkStatus switch
+    {
+        "Expired" => 0,
+        "HostnameMismatch" => 1,
+        "Untrusted" => 2,
+        "Unreachable" => 3,
+        "Expiring" => 4,
+        "NoCertificate" => 5,
+        "Ok" => 7,
+        _ => 6
+    };
+
+    private static async Task<string?> ReadPemAsync(
+        IFormCollection form,
+        CancellationToken ct)
+    {
+        var file = form.Files.FirstOrDefault();
+        if (file is not null)
+        {
+            if (file.Length > MaxPemBytes)
+                throw Guard.Unprocessable("Il file supera i 64 KB.");
+            await using var stream = file.OpenReadStream();
+            using var memory = new MemoryStream();
+            await stream.CopyToAsync(memory, ct);
+            if (memory.Length > MaxPemBytes)
+                throw Guard.Unprocessable("Il file supera i 64 KB.");
+            return Encoding.UTF8.GetString(memory.ToArray());
+        }
+
+        var pem = form["pem"].ToString();
+        if (Encoding.UTF8.GetByteCount(pem) > MaxPemBytes)
+            throw Guard.Unprocessable("Il PEM supera i 64 KB.");
+        return pem;
+    }
+
+    private static string? CertificateName(X509Certificate2 leaf)
+    {
+        var commonName = leaf.GetNameInfo(X509NameType.SimpleName, false);
+        return string.IsNullOrWhiteSpace(commonName) ? null : commonName.Trim();
+    }
+
+    private static bool? ParseBool(string? value) =>
+        bool.TryParse(value, out var parsed) ? parsed : null;
+
+    private static int? ParseInt(string? value) =>
+        int.TryParse(value, out var parsed) ? parsed : null;
+
+    private static string SafeFileName(string name)
+    {
+        var filtered = new string(name
+            .Where(x => char.IsAsciiLetterOrDigit(x) || x is '.' or '_' or '-')
+            .ToArray());
+        return filtered.Length == 0 ? "certificate" : filtered;
+    }
+
+    private sealed record CertificateLink(
+        string Subject,
+        string Issuer,
+        DateTime? NotBefore,
+        DateTime? NotAfter,
+        string Thumbprint,
+        string Sans);
+}
+
+public sealed record CertificateOverviewDto(
+    DateTime? CapturedAtUtc,
+    CertificateTotalsDto Totals,
+    IReadOnlyList<CertificateTargetDto> Targets);
+
+public sealed record CertificateTotalsDto(
+    int Targets,
+    int Ok,
+    int Expiring,
+    int Expired,
+    int Untrusted,
+    int HostnameMismatch,
+    int Unreachable,
+    int NoCertificate,
+    int Unknown,
+    int Managed,
+    int Unmanaged,
+    int Mismatch,
+    int Expiring7,
+    int Expiring30);
+
+public sealed record CertificateTargetDto(
+    int Id,
+    string Host,
+    int Port,
+    string? Environment,
+    string Source,
+    string MatchStatus,
+    string CheckStatus,
+    int? CertificateId,
+    int? ServedCertificateId,
+    string? Subject,
+    string? Issuer,
+    DateTime? NotBefore,
+    DateTime? NotAfter,
+    DateTime? ServedNotAfter,
+    int? DaysRemaining,
+    string? Thumbprint,
+    string? Sans,
+    DateTime? LastCheckedAt,
+    string? LastError,
+    int? HaproxyInstanceId);
+
+public sealed record CertificateSummaryDto(
+    int Id,
+    string Name,
+    string Source,
+    string Status,
+    string Subject,
+    string Issuer,
+    DateTime? NotBefore,
+    DateTime? NotAfter,
+    string SubjectAlternativeNames,
+    bool HasPrivateKey,
+    string? Owner,
+    bool AutoRenew,
+    int RenewalDays,
+    string? Environment,
+    int TargetCount,
+    DateTime UpdatedAt);
+
+public sealed record CertificateDetailDto(
+    int Id,
+    string Name,
+    string Source,
+    string Status,
+    string Subject,
+    string Issuer,
+    string SerialNumber,
+    string Thumbprint,
+    DateTime? NotBefore,
+    DateTime? NotAfter,
+    string SubjectAlternativeNames,
+    string KeyAlgorithm,
+    bool HasPrivateKey,
+    string? Owner,
+    string? Notes,
+    bool AutoRenew,
+    int RenewalDays,
+    string? Environment,
+    DateTime CreatedAt,
+    DateTime UpdatedAt,
+    IReadOnlyList<CertificateTargetDto> Targets,
+    IReadOnlyList<CertificateVersionDto> Versions);
+
+public sealed record CertificateVersionDto(
+    int Id,
+    string Thumbprint,
+    DateTime? NotBefore,
+    DateTime? NotAfter,
+    string Issuer,
+    string Subject,
+    string Source,
+    DateTime CreatedAt);
+
+public sealed record CertificateAdoptInput(
+    string? Owner,
+    string? Notes,
+    bool? AutoRenew,
+    int? RenewalDays);
+
+public sealed record CertificateRefreshResult(bool Started);
