@@ -288,12 +288,13 @@ public sealed class CertificateRefreshRunner(
 public sealed class CertificateProbeService(
     CertificateRefreshRunner runner,
     IOptions<CertificateOptions> options,
+    IHostEnvironment environment,
     ILogger<CertificateProbeService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var settings = options.Value;
-        if (!settings.ProbeEnabled) return;
+        if (!settings.ProbeEnabled || environment.IsEnvironment("Testing")) return;
 
         var interval = TimeSpan.FromMinutes(
             Math.Clamp(settings.ProbeIntervalMinutes, 15, 10080));
