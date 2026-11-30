@@ -428,7 +428,7 @@ public static class CertificateEndpoints
         if (certificate is null) return null;
 
         var targets = await db.CertificateTargets.AsNoTracking()
-            .Where(x => x.CertificateId == id)
+            .Where(x => x.CertificateId == id || x.ServedCertificateId == id)
             .Select(x => new
             {
                 x.Id,
