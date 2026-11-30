@@ -30,6 +30,7 @@ public static class CertificateEndpoints
         group.MapGet("", ListAsync);
         group.MapGet("/{id:int}", DetailAsync);
         group.MapPost("/import", ImportAsync);
+        group.MapPost("/generate", GenerateAsync);
         group.MapPost("/refresh", RefreshAsync);
         group.MapPost("/targets/{id:int}/adopt", AdoptAsync);
         group.MapGet("/{id:int}/download", DownloadAsync);
@@ -399,6 +400,159 @@ public static class CertificateEndpoints
 
             await db.SaveChangesAsync(ct);
         }
+
+        var detail = await BuildDetailAsync(db, certificate.Id, ct);
+        return Results.Ok(detail);
+    }
+
+    private static async Task<IResult> GenerateAsync(
+        CertificateGenerateInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IOptions<CertificateOptions> options,
+        CertificateKeyCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        if (!cipher.CanEncrypt)
+            throw Guard.Unprocessable(
+                "Configurare Certificates:KeyEncryptionKeys per generare un certificato con chiave privata.");
+
+        var commonName = Guard.Text(input.CommonName, "commonName", 200);
+        var keyAlgorithm = input.KeyAlgorithm?.Trim().ToUpperInvariant() ?? "";
+        if (keyAlgorithm is not ("RSA" or "ECDSA"))
+            throw Guard.Unprocessable(
+                "Il campo keyAlgorithm deve essere RSA o ECDSA.");
+        if (keyAlgorithm == "RSA" && input.KeySize is not (2048 or 3072 or 4096))
+            throw Guard.Unprocessable(
+                "Per RSA il campo keySize deve essere 2048, 3072 o 4096.");
+        if (keyAlgorithm == "ECDSA" && input.KeySize is not (256 or 384))
+            throw Guard.Unprocessable(
+                "Per ECDSA il campo keySize deve essere 256 o 384.");
+        if (input.ValidityDays is < 1 or > 3650)
+            throw Guard.Unprocessable(
+                "Il campo validityDays deve essere tra 1 e 3650.");
+        var port = input.Port is int value ? Guard.Port(value, "port") : 443;
+
+        var name = Guard.OptionalText(input.Name, "name", 200);
+        var environment = Guard.OptionalText(input.Environment, "environment", 200);
+        var owner = Guard.OptionalText(input.Owner, "owner", 200);
+        var notes = Guard.OptionalText(input.Notes, "notes", 1000);
+        var host = input.Host is null
+            ? null
+            : CertificateProbe.NormalizeHost(input.Host)
+              ?? throw Guard.Unprocessable("Il campo host non è valido.");
+
+        GeneratedCertificate generated;
+        try
+        {
+            generated = CertificateFactory.Generate(
+                commonName, input.Sans ?? [], keyAlgorithm,
+                input.KeySize, input.ValidityDays);
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(exception.Message);
+        }
+
+        var now = DateTime.UtcNow;
+        var publicPem = generated.PublicPem;
+        var privateKeyPem = generated.PrivateKeyPem;
+        var thumbprint = generated.Thumbprint;
+        var leafSubject = generated.Subject;
+        var leafIssuer = generated.Issuer;
+        var leafSerial = generated.SerialNumber;
+        var leafSans = generated.SubjectAlternativeNames;
+        var leafAlgorithm = generated.KeyAlgorithm;
+        var notBefore = generated.NotBefore;
+        var notAfter = generated.NotAfter;
+        generated.Certificate.Dispose();
+
+        var certificate = new Certificate
+        {
+            Name = name ?? commonName,
+            Source = "Generated",
+            Status = CertificateProbe.CertificateStatus(
+                notAfter, now, options.Value.ExpiryWarningDays),
+            Subject = leafSubject,
+            Issuer = leafIssuer,
+            SerialNumber = leafSerial,
+            Thumbprint = thumbprint,
+            NotBefore = notBefore,
+            NotAfter = notAfter,
+            SubjectAlternativeNames = leafSans,
+            KeyAlgorithm = leafAlgorithm,
+            HasPrivateKey = true,
+            EnvironmentLabel = environment,
+            RenewalDays = input.RenewalDays ?? 30
+        };
+        if (owner is not null) certificate.Owner = owner;
+        if (notes is not null) certificate.Notes = notes;
+        certificate.AutoRenew = input.AutoRenew;
+        db.Certificates.Add(certificate);
+        await db.SaveChangesAsync(ct);
+
+        var version = new CertificateVersion
+        {
+            CertificateId = certificate.Id,
+            Pem = publicPem,
+            Thumbprint = thumbprint,
+            NotBefore = notBefore,
+            NotAfter = notAfter,
+            Issuer = leafIssuer,
+            Subject = leafSubject,
+            Source = "Generated"
+        };
+        db.CertificateVersions.Add(version);
+        await db.SaveChangesAsync(ct);
+
+        var (ciphertext, keyVersion) = cipher.Encrypt(privateKeyPem);
+        db.CertificateKeys.Add(new CertificateKey
+        {
+            CertificateId = certificate.Id,
+            CertificateVersionId = version.Id,
+            Ciphertext = ciphertext,
+            KeyVersion = keyVersion,
+            Purpose = "Deploy",
+            RetainUntil = now.AddDays(Math.Max(options.Value.KeyRetentionDays, 1)),
+            CreatedBy = user.Identity?.Name
+        });
+        await db.SaveChangesAsync(ct);
+
+        if (host is not null)
+        {
+            var target = await db.CertificateTargets
+                .FirstOrDefaultAsync(x => x.Host == host && x.Port == port, ct);
+            if (target is null)
+            {
+                target = new CertificateTarget
+                {
+                    Host = host,
+                    Port = port,
+                    Source = "Manual",
+                    EnvironmentLabel = environment
+                };
+                db.CertificateTargets.Add(target);
+            }
+
+            target.CertificateId = certificate.Id;
+            target.MatchStatus = "Unknown";
+            await db.SaveChangesAsync(ct);
+        }
+
+        await audit.RecordAsync(
+            AuditEntries.Change(user, "certificate.generate", "Certificate",
+                certificate.Id,
+                detail: new
+                {
+                    thumbprint,
+                    commonName,
+                    source = "Generated"
+                }),
+            ct);
 
         var detail = await BuildDetailAsync(db, certificate.Id, ct);
         return Results.Ok(detail);
@@ -830,6 +984,21 @@ public sealed record CertificateVersionDto(
     string Subject,
     string Source,
     DateTime CreatedAt);
+
+public sealed record CertificateGenerateInput(
+    string? Name,
+    string CommonName,
+    IReadOnlyList<string>? Sans,
+    string KeyAlgorithm,
+    int KeySize,
+    int ValidityDays,
+    string? Host,
+    int? Port,
+    string? Environment,
+    string? Owner,
+    string? Notes,
+    bool AutoRenew,
+    int? RenewalDays);
 
 public sealed record CertificateAdoptInput(
     string? Owner,
