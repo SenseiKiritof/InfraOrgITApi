@@ -1,0 +1,34 @@
+namespace InfraOrgIt.Api.Features.Certificates;
+
+/// <summary>
+/// ACME issuance settings. Defaults point at Let's Encrypt production; the
+/// section is optional in appsettings.
+/// </summary>
+public sealed class AcmeOptions
+{
+    public const string SectionName = "Certificates:Acme";
+
+    public string DirectoryUrl { get; set; } =
+        "https://acme-v02.api.letsencrypt.org/directory";
+
+    public string? Email { get; set; }
+
+    /// <summary>Dns01 only for now.</summary>
+    public string ChallengeType { get; set; } = "Dns01";
+
+    /// <summary>Manual or Webhook.</summary>
+    public string Publisher { get; set; } = "Manual";
+
+    public string? WebhookUrl { get; set; }
+
+    public string? WebhookToken { get; set; }
+
+    /// <summary>Trigger challenge validation as soon as the TXT record is published.</summary>
+    public bool AutoValidate { get; set; }
+
+    /// <summary>Seconds to wait for the ACME order to leave the pending state.</summary>
+    public int ValidationTimeoutSeconds { get; set; } = 60;
+
+    /// <summary>Days before expiry that make a certificate eligible for renewal.</summary>
+    public int RenewalDays { get; set; } = 30;
+}

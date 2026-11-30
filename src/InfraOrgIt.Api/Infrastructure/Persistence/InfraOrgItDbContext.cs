@@ -33,6 +33,9 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
     public DbSet<CertificateKey> CertificateKeys => Set<CertificateKey>();
     public DbSet<CertificateDeployment> CertificateDeployments => Set<CertificateDeployment>();
+    public DbSet<AcmeAccount> AcmeAccounts => Set<AcmeAccount>();
+    public DbSet<AcmeOrder> AcmeOrders => Set<AcmeOrder>();
+    public DbSet<AcmeChallenge> AcmeChallenges => Set<AcmeChallenge>();
     public DbSet<Application> Applications => Set<Application>();
     public DbSet<ApplicationType> ApplicationTypes => Set<ApplicationType>();
     public DbSet<ApplicationVersion> ApplicationVersions => Set<ApplicationVersion>();
@@ -476,6 +479,49 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.SetNull);
             e.HasOne(x => x.Server).WithMany()
                 .HasForeignKey(x => x.ServerId).OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<AcmeAccount>(e =>
+        {
+            e.Property(x => x.DirectoryUrl).HasMaxLength(500);
+            e.Property(x => x.Email).HasMaxLength(200);
+            e.Property(x => x.EncryptedAccountKey).HasColumnType("longtext");
+            e.HasIndex(x => new { x.DirectoryUrl, x.Email }).IsUnique();
+        });
+
+        modelBuilder.Entity<AcmeOrder>(e =>
+        {
+            e.Property(x => x.DirectoryUrl).HasMaxLength(500);
+            e.Property(x => x.Email).HasMaxLength(200);
+            e.Property(x => x.Domains).HasMaxLength(1000);
+            e.Property(x => x.ChallengeType).HasMaxLength(20).HasDefaultValue("Dns01");
+            e.Property(x => x.Status).HasMaxLength(20).HasDefaultValue("Pending");
+            e.Property(x => x.OrderUrl).HasMaxLength(500);
+            e.Property(x => x.EncryptedPrivateKey).HasColumnType("longtext");
+            e.Property(x => x.KeyAlgorithm).HasMaxLength(20);
+            e.Property(x => x.Error).HasMaxLength(500);
+            e.HasIndex(x => x.CertificateId);
+            e.HasIndex(x => x.Status);
+            e.HasIndex(x => new { x.Status, x.CreatedAt });
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.AcmeAccount).WithMany()
+                .HasForeignKey(x => x.AcmeAccountId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<AcmeChallenge>(e =>
+        {
+            e.Property(x => x.Domain).HasMaxLength(200);
+            e.Property(x => x.Type).HasMaxLength(20).HasDefaultValue("Dns01");
+            e.Property(x => x.Token).HasMaxLength(500);
+            e.Property(x => x.KeyAuthorization).HasMaxLength(500);
+            e.Property(x => x.TxtRecordName).HasMaxLength(300);
+            e.Property(x => x.TxtRecordValue).HasMaxLength(500);
+            e.Property(x => x.Status).HasMaxLength(20).HasDefaultValue("Pending");
+            e.Property(x => x.Error).HasMaxLength(500);
+            e.HasIndex(x => x.AcmeOrderId);
+            e.HasOne<AcmeOrder>().WithMany()
+                .HasForeignKey(x => x.AcmeOrderId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<ApplicationType>(e =>

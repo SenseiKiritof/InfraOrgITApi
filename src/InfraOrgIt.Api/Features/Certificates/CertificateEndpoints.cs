@@ -29,6 +29,10 @@ public static class CertificateEndpoints
 
         group.MapGet("/overview", OverviewAsync);
         group.MapGet("", ListAsync);
+        group.MapGet("/acme/orders", AcmeListAsync);
+        group.MapPost("/acme/orders", AcmeCreateAsync);
+        group.MapPost("/acme/orders/{id:int}/validate", AcmeValidateAsync);
+        group.MapPost("/acme/orders/{id:int}/cancel", AcmeCancelAsync);
         group.MapGet("/{id:int}", DetailAsync);
         group.MapPost("/import", ImportAsync);
         group.MapPost("/generate", GenerateAsync);
@@ -169,6 +173,52 @@ public static class CertificateEndpoints
             .ToListAsync(ct);
 
         return Results.Ok(items);
+    }
+
+    private static async Task<IResult> AcmeListAsync(
+        HttpContext http,
+        AcmeOrderService service,
+        CancellationToken ct)
+    {
+        var status = http.Request.Query["status"].ToString().Trim();
+        var orders = await service.ListAsync(status, ct);
+        return Results.Ok(orders);
+    }
+
+    private static async Task<IResult> AcmeCreateAsync(
+        AcmeOrderInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        AcmeOrderService service,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+        var order = await service.CreateAsync(input, user, ct);
+        return Results.Ok(order);
+    }
+
+    private static async Task<IResult> AcmeValidateAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        AcmeOrderService service,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+        var order = await service.ValidateAsync(id, user, ct);
+        return Results.Ok(order);
+    }
+
+    private static async Task<IResult> AcmeCancelAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        AcmeOrderService service,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+        var order = await service.CancelAsync(id, user, ct);
+        return Results.Ok(order);
     }
 
     private static async Task<IResult> DetailAsync(

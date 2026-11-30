@@ -284,6 +284,25 @@ builder.Services.AddSingleton<HaproxyRefreshRunner>();
 builder.Services.AddHostedService<HaproxyRefreshService>();
 builder.Services.AddOptions<CertificateOptions>()
     .Bind(builder.Configuration.GetSection(CertificateOptions.SectionName));
+builder.Services.AddOptions<AcmeOptions>()
+    .Bind(builder.Configuration.GetSection(AcmeOptions.SectionName));
+builder.Services.AddSingleton<IAcmeProvider, CertesAcmeProvider>();
+builder.Services.AddHttpClient("acme-challenge",
+    client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddScoped<IAcmeChallengePublisher>(sp =>
+{
+    var acme = sp.GetRequiredService<IOptions<AcmeOptions>>().Value;
+    if (string.Equals(acme.Publisher, "Webhook", StringComparison.OrdinalIgnoreCase) &&
+        !string.IsNullOrWhiteSpace(acme.WebhookUrl))
+        return new WebhookAcmeChallengePublisher(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("acme-challenge"),
+            sp.GetRequiredService<IOptions<AcmeOptions>>(),
+            sp.GetRequiredService<ILogger<WebhookAcmeChallengePublisher>>());
+
+    return new ManualAcmeChallengePublisher(
+        sp.GetRequiredService<ILogger<ManualAcmeChallengePublisher>>());
+});
+builder.Services.AddScoped<AcmeOrderService>();
 builder.Services.AddScoped<ICertificateProbe, CertificateProbe>();
 builder.Services.AddScoped<CertificateInventoryService>();
 builder.Services.AddScoped<ICertificateDeploymentExecutor, CertificateDeploymentService>();

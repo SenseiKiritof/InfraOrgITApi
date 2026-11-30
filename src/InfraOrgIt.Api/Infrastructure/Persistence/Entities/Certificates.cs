@@ -126,3 +126,47 @@ public sealed class CertificateTarget : EntityBase
     public Certificate? Certificate { get; set; }
     public Certificate? ServedCertificate { get; set; }
 }
+
+/// <summary>ACME account per directory and contact, with the encrypted account key.</summary>
+public sealed class AcmeAccount : EntityBase
+{
+    public string DirectoryUrl { get; set; } = "";
+    public string Email { get; set; } = "";
+    public string EncryptedAccountKey { get; set; } = "";
+    public int KeyVersion { get; set; }
+}
+
+/// <summary>One ACME order for a certificate, from creation to issuance.</summary>
+public sealed class AcmeOrder : EntityBase
+{
+    public int CertificateId { get; set; }
+    public int AcmeAccountId { get; set; }
+    public string DirectoryUrl { get; set; } = "";
+    public string Email { get; set; } = "";
+    public string Domains { get; set; } = "";
+    public string ChallengeType { get; set; } = "Dns01";
+    public string Status { get; set; } = "Pending";
+    public string? OrderUrl { get; set; }
+    public string? EncryptedPrivateKey { get; set; }
+    public int PrivateKeyKeyVersion { get; set; }
+    public string? KeyAlgorithm { get; set; }
+    public string? Error { get; set; }
+    public DateTime? CompletedAt { get; set; }
+    public DateTime? LastAttemptAt { get; set; }
+    public Certificate? Certificate { get; set; }
+    public AcmeAccount? AcmeAccount { get; set; }
+}
+
+/// <summary>DNS-01 challenge of an ACME order with the TXT record to publish.</summary>
+public sealed class AcmeChallenge : EntityBase
+{
+    public int AcmeOrderId { get; set; }
+    public string Domain { get; set; } = "";
+    public string Type { get; set; } = "Dns01";
+    public string Token { get; set; } = "";
+    public string KeyAuthorization { get; set; } = "";
+    public string TxtRecordName { get; set; } = "";
+    public string TxtRecordValue { get; set; } = "";
+    public string Status { get; set; } = "Pending";
+    public string? Error { get; set; }
+}
