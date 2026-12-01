@@ -11,6 +11,17 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
     {
         SecurityHeaders.Apply(context.Response, spa: false);
 
+        if (exception is BadHttpRequestException badRequest)
+        {
+            await WriteAsync(context, badRequest.StatusCode, "bad_request",
+                "Richiesta non valida.");
+            return true;
+        }
+
+        if (exception is OperationCanceledException &&
+            context.RequestAborted.IsCancellationRequested)
+            return true;
+
         if (exception is DbUpdateConcurrencyException)
         {
             await WriteAsync(context, StatusCodes.Status409Conflict, "concurrent_update",
