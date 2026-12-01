@@ -34,7 +34,11 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
         if (exception is not ApiException api)
             return false;
 
-        logger.LogWarning(api, "ApiException {Code} ({Status})", api.Code, api.StatusCode);
+        if (api.StatusCode >= 500)
+            logger.LogWarning(api, "ApiException {Code} ({Status})", api.Code, api.StatusCode);
+        else
+            logger.LogWarning("ApiException {Code} ({Status}): {Message}",
+                api.Code, api.StatusCode, api.Message);
         await WriteAsync(context, api.StatusCode, api.Code, api.Message);
         return true;
     }

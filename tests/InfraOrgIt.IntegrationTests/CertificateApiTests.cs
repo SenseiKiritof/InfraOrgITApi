@@ -163,6 +163,25 @@ public sealed class CertificateApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Import_with_a_scripted_name_is_rejected()
+    {
+        using var client = await ClientForAsync("cert.import.xss", systemAdmin: true);
+        using var certificate = CreateSelfSigned("xss-name.example");
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("<img src=x onerror=window.__xss=1>"), "name");
+        form.Add(new StringContent(certificate.Pem), "pem");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/import") { Content = form };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Adopt_target_with_served_certificate_sets_managed()
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];

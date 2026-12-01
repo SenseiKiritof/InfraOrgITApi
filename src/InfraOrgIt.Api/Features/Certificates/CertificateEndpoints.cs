@@ -54,6 +54,8 @@ public static class CertificateEndpoints
             .RequireRateLimiting("certificates");
         group.MapDelete("/{id:int}/deployments/{deploymentId:int}", DeleteDeploymentAsync)
             .RequireRateLimiting("certificates");
+        group.MapDelete("/{id:int}", DeleteCertificateAsync)
+            .RequireRateLimiting("certificates");
     }
 
     private static async Task<IResult> OverviewAsync(
@@ -333,7 +335,7 @@ public static class CertificateEndpoints
         var now = DateTime.UtcNow;
         var warningDays = options.Value.ExpiryWarningDays;
 
-        var name = Guard.OptionalText(form["name"].ToString(), "name", 200);
+        var name = CertificateNames.Optional(form["name"].ToString());
         var host = CertificateProbe.NormalizeHost(form["host"].ToString());
         var port = int.TryParse(form["port"].ToString(), out var parsedPort)
             ? Guard.Port(parsedPort, "port")
@@ -521,7 +523,7 @@ public static class CertificateEndpoints
                 "Il campo validityDays deve essere tra 1 e 3650.");
         var port = input.Port is int value ? Guard.Port(value, "port") : 443;
 
-        var name = Guard.OptionalText(input.Name, "name", 200);
+        var name = CertificateNames.Optional(input.Name);
         var environment = Guard.OptionalText(input.Environment, "environment", 200);
         var owner = Guard.OptionalText(input.Owner, "owner", 200);
         var notes = Guard.OptionalText(input.Notes, "notes", 1000);
@@ -909,13 +911,8 @@ public static class CertificateEndpoints
             }
             else
             {
-                var raw = Guard.OptionalText(input.StorageName, "storageName", 200)
-                    ?? certificate.Name;
-                var safe = SafeFileName(raw);
-                if (safe is "." or ".." ||
-                    safe.Contains("..", StringComparison.Ordinal))
-                    safe = "certificate";
-                deployment.StorageName = safe;
+                deployment.StorageName = StorageName(input.StorageName)
+                    ?? SafeFileName(certificate.Name);
             }
         }
 
@@ -976,6 +973,35 @@ public static class CertificateEndpoints
         var executed = await executor.ExecuteAsync(deployment, user, ct);
         return Results.Ok(DeploymentDto(executed,
             instance?.Name ?? deployment.Server?.Name));
+    }
+
+    private static async Task<IResult> DeleteCertificateAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Certificato", id);
+
+        await audit.RecordAsync(
+            AuditEntries.Change(user, "certificate.delete", "Certificate", id,
+                detail: new
+                {
+                    thumbprint = certificate.Thumbprint,
+                    name = certificate.Name,
+                    source = certificate.Source
+                }),
+            ct);
+
+        db.Certificates.Remove(certificate);
+        await db.SaveChangesAsync(ct);
+        return Results.NoContent();
     }
 
     private static async Task<IResult> DeleteDeploymentAsync(
@@ -1221,6 +1247,22 @@ public static class CertificateEndpoints
             .Where(x => char.IsAsciiLetterOrDigit(x) || x is '.' or '_' or '-')
             .ToArray());
         return filtered.Length == 0 ? "certificate" : filtered;
+    }
+
+    /// <summary>
+    /// Explicit HAProxy storage name: a plain file name, no directories and no
+    /// traversal. Absent value falls back to the certificate name.
+    /// </summary>
+    private static string? StorageName(string? value)
+    {
+        var text = Guard.OptionalText(value, "storageName", 200);
+        if (text is null)
+            return null;
+        if (!char.IsAsciiLetterOrDigit(text[0]) ||
+            !text.All(x => char.IsAsciiLetterOrDigit(x) || x is '.' or '_' or '-') ||
+            text.Contains("..", StringComparison.Ordinal))
+            throw Guard.Unprocessable("storageName contiene caratteri non consentiti.");
+        return text;
     }
 
     private static string ToBase64Url(byte[] bytes) =>

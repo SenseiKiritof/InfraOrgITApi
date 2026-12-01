@@ -361,6 +361,14 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("mcp", context => Partition(ActorKey(context), 120));
     options.AddPolicy("tunnels", context => Partition(ActorKey(context), 120));
     options.AddPolicy("tunnel-relay", context => Partition(ActorKey(context), 600));
+    options.OnRejected = (context, _) =>
+    {
+        var seconds = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
+            ? Math.Max((int)Math.Ceiling(retryAfter.TotalSeconds), 1)
+            : 60;
+        context.HttpContext.Response.Headers.RetryAfter = seconds.ToString();
+        return ValueTask.CompletedTask;
+    };
 });
 
 var forwardedNetworks = builder.Configuration["ForwardedHeaders:KnownNetworks"];
@@ -583,6 +591,8 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
     context.Response.Headers["Referrer-Policy"] = "no-referrer";
     context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Permissions-Policy"] =
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
     var spaRequest = servesLocalSpa &&
                      !context.Request.Path.StartsWithSegments("/api") &&
                      !context.Request.Path.StartsWithSegments("/auth") &&

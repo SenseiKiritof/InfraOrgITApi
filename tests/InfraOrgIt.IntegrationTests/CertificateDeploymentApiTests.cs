@@ -93,6 +93,44 @@ public sealed class CertificateDeploymentApiTests : IAsyncLifetime
             deployments[0].GetProperty("storageName").GetString());
     }
 
+    [Theory]
+    [InlineData("../../evil")]
+    [InlineData("/etc/passwd")]
+    [InlineData(".hidden")]
+    public async Task Storage_name_with_a_path_is_rejected(string storageName)
+    {
+        var seeded = await SeedAsync();
+        using var admin = await ClientForAsync(
+            "deploy.storage." + Guid.NewGuid().ToString("N")[..8], systemAdmin: true);
+
+        var response = await SendAsync(admin, HttpMethod.Post,
+            $"/api/certificates/{seeded.CertificateId}/deployments", new
+            {
+                kind = "HaproxyStorage",
+                haproxyInstanceId = seeded.HaproxyInstanceId,
+                storageName
+            });
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Plain_storage_name_is_kept_as_is()
+    {
+        var seeded = await SeedAsync();
+        using var admin = await ClientForAsync("deploy.storage.ok", systemAdmin: true);
+
+        var body = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+            $"/api/certificates/{seeded.CertificateId}/deployments", new
+            {
+                kind = "HaproxyStorage",
+                haproxyInstanceId = seeded.HaproxyInstanceId,
+                storageName = "ok.pem"
+            }));
+
+        Assert.Equal("ok.pem", body.GetProperty("storageName").GetString());
+    }
+
     [Fact]
     public async Task Deploy_is_allowed_for_a_server_admin_of_the_environment()
     {
