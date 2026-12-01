@@ -2,12 +2,14 @@ using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
+using InfraOrgIt.Api.BuildingBlocks.Http;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.Features.Admin;
 using InfraOrgIt.Api.Features.Settings;
 using InfraOrgIt.Api.Features.Audit;
 using InfraOrgIt.Api.Features.Auth;
 using InfraOrgIt.Api.Features.Catalog;
+using InfraOrgIt.Api.Features.Certificates;
 using InfraOrgIt.Api.Features.Data;
 using InfraOrgIt.Api.Features.Devices;
 using InfraOrgIt.Api.Features.Haproxy;
@@ -281,6 +283,45 @@ builder.Services.AddHostedService<HaproxyMetricsService>();
 builder.Services.AddHostedService<HaproxyProtocolMetricsService>();
 builder.Services.AddSingleton<HaproxyRefreshRunner>();
 builder.Services.AddHostedService<HaproxyRefreshService>();
+builder.Services.AddOptions<CertificateOptions>()
+    .Bind(builder.Configuration.GetSection(CertificateOptions.SectionName));
+builder.Services.AddOptions<AcmeOptions>()
+    .Bind(builder.Configuration.GetSection(AcmeOptions.SectionName));
+builder.Services.AddSingleton<IAcmeProvider, CertesAcmeProvider>();
+builder.Services.AddHttpClient("acme-challenge",
+        client => client.Timeout = TimeSpan.FromSeconds(15))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        // A challenge webhook must not follow redirects to an unvetted host.
+        AllowAutoRedirect = false,
+        UseProxy = false
+    });
+builder.Services.AddScoped<IAcmeChallengePublisher>(sp =>
+{
+    var acme = sp.GetRequiredService<IOptions<AcmeOptions>>().Value;
+    if (string.Equals(acme.Publisher, "Webhook", StringComparison.OrdinalIgnoreCase) &&
+        !string.IsNullOrWhiteSpace(acme.WebhookUrl))
+        return new WebhookAcmeChallengePublisher(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("acme-challenge"),
+            sp.GetRequiredService<IOptions<AcmeOptions>>(),
+            sp.GetRequiredService<ILogger<WebhookAcmeChallengePublisher>>());
+
+    return new ManualAcmeChallengePublisher(
+        sp.GetRequiredService<ILogger<ManualAcmeChallengePublisher>>());
+});
+builder.Services.AddScoped<AcmeOrderService>();
+builder.Services.AddScoped<ICertificateProbe, CertificateProbe>();
+builder.Services.AddScoped<CertificateInventoryService>();
+builder.Services.AddScoped<ICertificateDeploymentExecutor, CertificateDeploymentService>();
+builder.Services.AddSingleton<CertificateKeyCipher>();
+builder.Services.AddSingleton<CertificateRefreshRunner>();
+builder.Services.AddHostedService<CertificateProbeService>();
+builder.Services.AddSingleton<AcmeRenewalRunner>();
+builder.Services.AddHostedService<AcmeRenewalService>();
+builder.Services.AddSingleton<CertificateKeyCleanupRunner>();
+builder.Services.AddHostedService<CertificateKeyCleanupService>();
+builder.Services.AddSingleton<CertificateKeyRewrapRunner>();
+builder.Services.AddHostedService<CertificateKeyRewrapService>();
 builder.Services.AddHttpClient("application-api-insecure")
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
     {
@@ -316,10 +357,19 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("reachability", context => Partition(UserKey(context), 10));
     options.AddPolicy("console", context => Partition(UserKey(context), 5));
     options.AddPolicy("files", context => Partition(UserKey(context), 60));
+    options.AddPolicy("certificates", context => Partition(UserKey(context), 60));
     options.AddPolicy("desktop-download", context => Partition(ClientKey(context), 120));
     options.AddPolicy("mcp", context => Partition(ActorKey(context), 120));
     options.AddPolicy("tunnels", context => Partition(ActorKey(context), 120));
     options.AddPolicy("tunnel-relay", context => Partition(ActorKey(context), 600));
+    options.OnRejected = (context, _) =>
+    {
+        var seconds = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
+            ? Math.Max((int)Math.Ceiling(retryAfter.TotalSeconds), 1)
+            : 60;
+        context.HttpContext.Response.Headers.RetryAfter = seconds.ToString();
+        return ValueTask.CompletedTask;
+    };
 });
 
 var forwardedNetworks = builder.Configuration["ForwardedHeaders:KnownNetworks"];
@@ -482,6 +532,7 @@ builder.Services.AddAuthorization(options =>
 });
 builder.Services.AddMemoryCache();
 builder.Services.AddProblemDetails();
+builder.Services.Configure<RouteHandlerOptions>(options => options.ThrowOnBadRequest = true);
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 
 var app = builder.Build();
@@ -539,20 +590,12 @@ var localWebRoot = localMode ? builder.Configuration["Local:WebRoot"] : null;
 var servesLocalSpa = !string.IsNullOrWhiteSpace(localWebRoot);
 app.Use(async (context, next) =>
 {
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    context.Response.Headers["Referrer-Policy"] = "no-referrer";
-    context.Response.Headers["X-Frame-Options"] = "DENY";
     var spaRequest = servesLocalSpa &&
                      !context.Request.Path.StartsWithSegments("/api") &&
                      !context.Request.Path.StartsWithSegments("/auth") &&
                      !context.Request.Path.StartsWithSegments("/mcp") &&
                      !context.Request.Path.StartsWithSegments("/health");
-    context.Response.Headers["Content-Security-Policy"] = spaRequest
-        ? "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-        : "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-    if (context.Request.IsHttps)
-        context.Response.Headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
-
+    SecurityHeaders.Apply(context.Response, spaRequest);
     await next(context);
 });
 
@@ -636,6 +679,7 @@ EnvironmentDefinitionsEndpoints.Map(app);
 ProviderEnvironmentsEndpoints.Map(app);
 ServersEndpoints.Map(app);
 HaproxyEndpoints.Map(app);
+CertificateEndpoints.Map(app);
 ServerUpdatePolicyEndpoints.Map(app);
 TunnelServiceEndpoints.Map(app);
 ServerApplicationsEndpoints.Map(app);

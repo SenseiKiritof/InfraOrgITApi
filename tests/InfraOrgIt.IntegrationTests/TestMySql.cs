@@ -22,6 +22,7 @@ public static class TestMySql
             .WithUsername("test")
             .WithPassword("test")
             .WithEnvironment("MYSQL_ROOT_PASSWORD", "test")
+            .WithCommand("--max-connections=500")
             .Build();
         await container.StartAsync();
         return container;
