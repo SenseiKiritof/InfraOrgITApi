@@ -100,6 +100,46 @@ public sealed class CertificateDeleteApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Delete_removes_the_manual_target_created_with_the_certificate()
+    {
+        var seeded = await SeedAsync();
+        using var admin = await ClientForAsync("delete.target", systemAdmin: true);
+        var host = $"manual-{seeded.Suffix}.example";
+
+        var generated = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+            "/api/certificates/generate", new
+            {
+                name = "Certificato target manuale",
+                commonName = host,
+                sans = new[] { host },
+                keyAlgorithm = "RSA",
+                keySize = 2048,
+                validityDays = 30,
+                host,
+                port = 443,
+                autoRenew = false
+            }));
+        var id = generated.GetProperty("id").GetInt32();
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var target = await db.CertificateTargets.SingleAsync(x => x.Host == host);
+            Assert.Equal(id, target.CertificateId);
+            Assert.Equal("Manual", target.Source);
+        }
+
+        var response = await SendAsync(admin, HttpMethod.Delete, $"/api/certificates/{id}");
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            Assert.False(await db.CertificateTargets.AnyAsync(x => x.Host == host));
+        }
+    }
+
+    [Fact]
     public async Task Delete_of_a_missing_certificate_is_not_found()
     {
         using var admin = await ClientForAsync("delete.missing", systemAdmin: true);
@@ -108,6 +148,10 @@ public sealed class CertificateDeleteApiTests : IAsyncLifetime
             "/api/certificates/999999");
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.True(response.Headers.Contains("Permissions-Policy"));
+        Assert.True(response.Headers.Contains("Content-Security-Policy"));
+        Assert.True(response.Headers.Contains("X-Content-Type-Options"));
+        Assert.True(response.Headers.Contains("X-Frame-Options"));
     }
 
     [Fact]
@@ -251,7 +295,7 @@ public sealed class CertificateDeleteApiTests : IAsyncLifetime
         {
             Host = $"delete-{suffix}.example",
             Port = 443,
-            Source = "Manual",
+            Source = "ProxyRoute",
             MatchStatus = "Unknown",
             CheckStatus = "Unknown"
         };

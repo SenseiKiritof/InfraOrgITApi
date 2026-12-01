@@ -132,6 +132,22 @@ public sealed class CertificateDeploymentApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Storage_name_falls_back_to_a_safe_file_name_for_a_traversal_name()
+    {
+        var seeded = await SeedAsync("..");
+        using var admin = await ClientForAsync("deploy.traversal", systemAdmin: true);
+
+        var body = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+            $"/api/certificates/{seeded.CertificateId}/deployments", new
+            {
+                kind = "HaproxyStorage",
+                haproxyInstanceId = seeded.HaproxyInstanceId
+            }));
+
+        Assert.Equal("certificate", body.GetProperty("storageName").GetString());
+    }
+
+    [Fact]
     public async Task Deploy_is_allowed_for_a_server_admin_of_the_environment()
     {
         var seeded = await SeedAsync();
@@ -192,7 +208,8 @@ public sealed class CertificateDeploymentApiTests : IAsyncLifetime
         Assert.Empty(detail.GetProperty("deployments").EnumerateArray());
     }
 
-    private async Task<SeededDeployment> SeedAsync()
+    private async Task<SeededDeployment> SeedAsync(
+        string certificateName = "Certificato host.example")
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
         using var scope = _factory.Services.CreateScope();
@@ -246,7 +263,7 @@ public sealed class CertificateDeploymentApiTests : IAsyncLifetime
         var now = DateTime.UtcNow;
         var certificate = new Certificate
         {
-            Name = "Certificato host.example",
+            Name = certificateName,
             Source = "Imported",
             Status = CertificateProbe.CertificateStatus(notAfter, now, 30),
             Subject = "CN=host.example",

@@ -17,4 +17,22 @@ public static class CertificateNames
             throw Guard.Unprocessable("Il nome contiene caratteri non consentiti.");
         return text;
     }
+
+    /// <summary>
+    /// Best-effort display name derived from the subject: control characters and
+    /// the characters that break an HTML attribute are stripped instead of
+    /// rejected. Bounded to 200 characters, null when nothing usable remains.
+    /// </summary>
+    public static string? Sanitized(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var text = new string(value.Trim()
+            .Where(x => !char.IsControl(x) && x is not ('<' or '>' or '"' or '\'' or '`' or '\\'))
+            .ToArray())
+            .Trim();
+        if (text.Length == 0)
+            return null;
+        return text.Length > 200 ? text[..200] : text;
+    }
 }

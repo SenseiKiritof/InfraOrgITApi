@@ -81,6 +81,9 @@ public sealed class AcmeOrderService(
         var domains = NormalizeDomains(input.Domains, challengeType);
 
         var directoryUrl = (input.DirectoryUrl ?? options.Value.DirectoryUrl ?? "").Trim();
+        if (directoryUrl.Length > 500)
+            throw Guard.Unprocessable(
+                "Il campo directoryUrl supera 500 caratteri.");
         if (!Uri.TryCreate(directoryUrl, UriKind.Absolute, out _))
             throw Guard.Unprocessable("Il campo directoryUrl non è un URI assoluto.");
         AcmeEndpointPolicy.EnsureDirectoryUrl(directoryUrl, options.Value);
@@ -89,7 +92,7 @@ public sealed class AcmeOrderService(
         if (email.Length == 0)
             throw Guard.Unprocessable(
                 "Indicare un indirizzo email di contatto per l'account ACME.");
-        if (!IsValidEmail(email))
+        if (email.Length > 200 || !IsValidEmail(email))
             throw Guard.Unprocessable(
                 "L'indirizzo email di contatto non è valido.");
 

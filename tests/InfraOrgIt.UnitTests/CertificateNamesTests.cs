@@ -51,4 +51,32 @@ public sealed class CertificateNamesTests
             () => CertificateNames.Optional(new string('a', 201)));
         Assert.Equal(StatusCodes.Status422UnprocessableEntity, exception.StatusCode);
     }
+
+    [Fact]
+    public void Sanitized_strips_the_forbidden_characters()
+    {
+        Assert.Equal("img src=x onerror=1host",
+            CertificateNames.Sanitized("<img src=x onerror=1>host"));
+    }
+
+    [Fact]
+    public void Sanitized_returns_null_when_only_forbidden_characters_remain()
+    {
+        Assert.Null(CertificateNames.Sanitized("< > \" ' ` \\"));
+        Assert.Null(CertificateNames.Sanitized("   "));
+        Assert.Null(CertificateNames.Sanitized(null));
+    }
+
+    [Fact]
+    public void Sanitized_truncates_to_two_hundred_characters()
+    {
+        Assert.Equal(200, CertificateNames.Sanitized(new string('a', 250))!.Length);
+    }
+
+    [Fact]
+    public void Sanitized_keeps_plain_text_unchanged()
+    {
+        Assert.Equal("Test wildcard *.example",
+            CertificateNames.Sanitized("Test wildcard *.example"));
+    }
 }

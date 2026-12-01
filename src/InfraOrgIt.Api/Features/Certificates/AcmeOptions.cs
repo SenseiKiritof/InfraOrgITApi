@@ -14,6 +14,9 @@ public sealed class AcmeOptions
     /// <summary>Accept a non-HTTPS directory URL; off against downgrade.</summary>
     public bool AllowInsecureDirectory { get; set; }
 
+    /// <summary>Accept a directory URL pointing at a local address (loopback or link-local).</summary>
+    public bool AllowLocalDirectory { get; set; }
+
     /// <summary>Hosts the directory URL may point to; empty means any HTTPS host.</summary>
     public string[] AllowedDirectoryHosts { get; set; } = [];
 

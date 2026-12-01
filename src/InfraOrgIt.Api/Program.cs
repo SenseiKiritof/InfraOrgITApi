@@ -2,6 +2,7 @@ using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
+using InfraOrgIt.Api.BuildingBlocks.Http;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.Features.Admin;
 using InfraOrgIt.Api.Features.Settings;
@@ -588,22 +589,12 @@ var localWebRoot = localMode ? builder.Configuration["Local:WebRoot"] : null;
 var servesLocalSpa = !string.IsNullOrWhiteSpace(localWebRoot);
 app.Use(async (context, next) =>
 {
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    context.Response.Headers["Referrer-Policy"] = "no-referrer";
-    context.Response.Headers["X-Frame-Options"] = "DENY";
-    context.Response.Headers["Permissions-Policy"] =
-        "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
     var spaRequest = servesLocalSpa &&
                      !context.Request.Path.StartsWithSegments("/api") &&
                      !context.Request.Path.StartsWithSegments("/auth") &&
                      !context.Request.Path.StartsWithSegments("/mcp") &&
                      !context.Request.Path.StartsWithSegments("/health");
-    context.Response.Headers["Content-Security-Policy"] = spaRequest
-        ? "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-        : "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-    if (context.Request.IsHttps)
-        context.Response.Headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
-
+    SecurityHeaders.Apply(context.Response, spaRequest);
     await next(context);
 });
 

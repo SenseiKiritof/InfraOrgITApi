@@ -53,8 +53,10 @@ public static class CertificateEndpoints
         group.MapPost("/{id:int}/deployments/{deploymentId:int}/deploy", DeployAsync)
             .RequireRateLimiting("certificates");
         group.MapDelete("/{id:int}/deployments/{deploymentId:int}", DeleteDeploymentAsync)
+            .Produces(StatusCodes.Status204NoContent)
             .RequireRateLimiting("certificates");
         group.MapDelete("/{id:int}", DeleteCertificateAsync)
+            .Produces(StatusCodes.Status204NoContent)
             .RequireRateLimiting("certificates");
     }
 
@@ -354,7 +356,7 @@ public static class CertificateEndpoints
         {
             certificate = new Certificate
             {
-                Name = name ?? CertificateName(leaf) ?? host ?? "Certificato",
+                Name = name ?? CertificateNames.Sanitized(CertificateName(leaf)) ?? host ?? "Certificato",
                 Source = "Imported",
                 Status = CertificateProbe.CertificateStatus(
                     leaf.NotAfter.ToUniversalTime(), now, warningDays),
@@ -508,6 +510,9 @@ public static class CertificateEndpoints
                 "Configurare Certificates:KeyEncryptionKeys per generare un certificato con chiave privata.");
 
         var commonName = Guard.Text(input.CommonName, "commonName", 200);
+        var sans = input.Sans ?? [];
+        if (sans.Count > 100)
+            throw Guard.Unprocessable("Il numero di SAN supera 100.");
         var keyAlgorithm = input.KeyAlgorithm?.Trim().ToUpperInvariant() ?? "";
         if (keyAlgorithm is not ("RSA" or "ECDSA"))
             throw Guard.Unprocessable(
@@ -536,7 +541,7 @@ public static class CertificateEndpoints
         try
         {
             generated = CertificateFactory.Generate(
-                commonName, input.Sans ?? [], keyAlgorithm,
+                commonName, sans, keyAlgorithm,
                 input.KeySize, input.ValidityDays);
         }
         catch (ArgumentException exception)
@@ -559,7 +564,7 @@ public static class CertificateEndpoints
 
         var certificate = new Certificate
         {
-            Name = name ?? commonName,
+            Name = name ?? CertificateNames.Sanitized(commonName) ?? "Certificato",
             Source = "Generated",
             Status = CertificateProbe.CertificateStatus(
                 notAfter, now, options.Value.ExpiryWarningDays),
@@ -787,6 +792,7 @@ public static class CertificateEndpoints
         var token = http.Request.Headers["X-Export-Token"].ToString().Trim();
         if (token.Length == 0)
             throw Guard.Forbidden("Token di export mancante.");
+        var reason = Guard.OptionalText(input?.Reason, "reason", 500);
 
         var now = DateTime.UtcNow;
         var userName = user.Identity?.Name ?? "";
@@ -825,7 +831,7 @@ public static class CertificateEndpoints
                 detail: new
                 {
                     thumbprint = certificate.Thumbprint,
-                    reason = input?.Reason
+                    reason
                 }),
             ct);
 
@@ -989,6 +995,12 @@ public static class CertificateEndpoints
             .FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Certificato", id);
 
+        // Manual targets are created together with the certificate and have no
+        // inventory value on their own; discovered targets stay and are unlinked.
+        var manualTargets = await db.CertificateTargets
+            .Where(x => x.CertificateId == id && x.Source == "Manual")
+            .ToListAsync(ct);
+
         await audit.RecordAsync(
             AuditEntries.Change(user, "certificate.delete", "Certificate", id,
                 detail: new
@@ -999,6 +1011,7 @@ public static class CertificateEndpoints
                 }),
             ct);
 
+        db.CertificateTargets.RemoveRange(manualTargets);
         db.Certificates.Remove(certificate);
         await db.SaveChangesAsync(ct);
         return Results.NoContent();
@@ -1246,7 +1259,10 @@ public static class CertificateEndpoints
         var filtered = new string(name
             .Where(x => char.IsAsciiLetterOrDigit(x) || x is '.' or '_' or '-')
             .ToArray());
-        return filtered.Length == 0 ? "certificate" : filtered;
+        if (filtered.Length == 0 || filtered is "." or ".." ||
+            filtered.Contains("..", StringComparison.Ordinal))
+            return "certificate";
+        return filtered;
     }
 
     /// <summary>
