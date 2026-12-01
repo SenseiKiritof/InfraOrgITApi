@@ -28,6 +28,15 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<HaproxyMetricSample> HaproxyMetricSamples => Set<HaproxyMetricSample>();
     public DbSet<HaproxyProcessMetricSample> HaproxyProcessMetricSamples => Set<HaproxyProcessMetricSample>();
     public DbSet<HaproxyProtocolMetricSample> HaproxyProtocolMetricSamples => Set<HaproxyProtocolMetricSample>();
+    public DbSet<Certificate> Certificates => Set<Certificate>();
+    public DbSet<CertificateVersion> CertificateVersions => Set<CertificateVersion>();
+    public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
+    public DbSet<CertificateKey> CertificateKeys => Set<CertificateKey>();
+    public DbSet<CertificateKeyExportToken> CertificateKeyExportTokens => Set<CertificateKeyExportToken>();
+    public DbSet<CertificateDeployment> CertificateDeployments => Set<CertificateDeployment>();
+    public DbSet<AcmeAccount> AcmeAccounts => Set<AcmeAccount>();
+    public DbSet<AcmeOrder> AcmeOrders => Set<AcmeOrder>();
+    public DbSet<AcmeChallenge> AcmeChallenges => Set<AcmeChallenge>();
     public DbSet<Application> Applications => Set<Application>();
     public DbSet<ApplicationType> ApplicationTypes => Set<ApplicationType>();
     public DbSet<ApplicationVersion> ApplicationVersions => Set<ApplicationVersion>();
@@ -355,6 +364,175 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             }).IsUnique();
             e.HasOne(x => x.HaproxyInstance).WithMany()
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<Certificate>(e =>
+        {
+            e.Property(x => x.Name).HasMaxLength(200);
+            e.Property(x => x.Source).HasMaxLength(20);
+            e.Property(x => x.Status).HasMaxLength(20);
+            e.Property(x => x.Subject).HasMaxLength(500);
+            e.Property(x => x.Issuer).HasMaxLength(500);
+            e.Property(x => x.SerialNumber).HasMaxLength(100);
+            e.Property(x => x.Thumbprint).HasMaxLength(64);
+            e.Property(x => x.SubjectAlternativeNames).HasMaxLength(1000);
+            e.Property(x => x.KeyAlgorithm).HasMaxLength(20);
+            e.Property(x => x.Owner).HasMaxLength(200);
+            e.Property(x => x.Notes).HasMaxLength(1000);
+            e.Property(x => x.RenewalDays).HasDefaultValue(30);
+            e.Property(x => x.EnvironmentLabel).HasMaxLength(200);
+            e.HasIndex(x => x.Thumbprint);
+            e.ToTable(t =>
+            {
+                t.HasCheckConstraint("CK_Certificates_Source",
+                    "`Source` IN ('Discovered','Imported','Acme','Generated')");
+                t.HasCheckConstraint("CK_Certificates_Status",
+                    "`Status` IN ('Valid','Expiring','Expired','Unknown')");
+            });
+        });
+
+        modelBuilder.Entity<CertificateVersion>(e =>
+        {
+            e.Property(x => x.Pem).HasColumnType("longtext");
+            e.Property(x => x.Thumbprint).HasMaxLength(64);
+            e.Property(x => x.Issuer).HasMaxLength(500);
+            e.Property(x => x.Subject).HasMaxLength(500);
+            e.Property(x => x.Source).HasMaxLength(20);
+            e.HasIndex(x => new { x.CertificateId, x.Thumbprint }).IsUnique();
+            e.ToTable(t => t.HasCheckConstraint("CK_CertificateVersions_Source",
+                "`Source` IN ('Discovered','Imported','Acme','Generated')"));
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CertificateTarget>(e =>
+        {
+            e.Property(x => x.Host).HasMaxLength(200);
+            e.Property(x => x.Source).HasMaxLength(30);
+            e.Property(x => x.EnvironmentLabel).HasMaxLength(200);
+            e.Property(x => x.MatchStatus).HasMaxLength(20);
+            e.Property(x => x.CheckStatus).HasMaxLength(20);
+            e.Property(x => x.LastError).HasMaxLength(500);
+            e.Property(x => x.ServedThumbprint).HasMaxLength(64);
+            e.Property(x => x.ServedIssuer).HasMaxLength(500);
+            e.Property(x => x.ServedSubjectAlternativeNames).HasMaxLength(1000);
+            e.Property(x => x.ServedPem).HasColumnType("longtext");
+            e.Property(x => x.IsActive).HasDefaultValue(true);
+            e.HasIndex(x => new { x.Host, x.Port }).IsUnique();
+            e.HasIndex(x => x.CheckStatus);
+            e.HasIndex(x => x.CertificateId);
+            e.ToTable(t =>
+            {
+                t.HasCheckConstraint("CK_CertificateTargets_Source",
+                    "`Source` IN ('ProxyRoute','ApplicationEnvironment','HaproxyRoute','Manual')");
+                t.HasCheckConstraint("CK_CertificateTargets_MatchStatus",
+                    "`MatchStatus` IN ('Managed','Unmanaged','Mismatch','Unknown')");
+                t.HasCheckConstraint("CK_CertificateTargets_CheckStatus",
+                    "`CheckStatus` IN ('Ok','Expiring','Expired','Untrusted','HostnameMismatch','Unreachable','NoCertificate','Unknown')");
+            });
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne(x => x.ServedCertificate).WithMany()
+                .HasForeignKey(x => x.ServedCertificateId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne<Server>().WithMany()
+                .HasForeignKey(x => x.SourceServerId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne<ProviderEnvironment>().WithMany()
+                .HasForeignKey(x => x.ProviderEnvironmentId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne<ProxyRoute>().WithMany()
+                .HasForeignKey(x => x.ProxyRouteId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne<ApplicationEnvironment>().WithMany()
+                .HasForeignKey(x => x.ApplicationEnvironmentId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne<HaproxyInstance>().WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<CertificateKey>(e =>
+        {
+            e.Property(x => x.Ciphertext).HasColumnType("longtext");
+            e.Property(x => x.Purpose).HasMaxLength(20).HasDefaultValue("Deploy");
+            e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.HasIndex(x => new { x.CertificateVersionId, x.Purpose }).IsUnique();
+            e.HasIndex(x => x.CertificateId);
+            e.HasIndex(x => x.RetainUntil);
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.CertificateVersion).WithMany()
+                .HasForeignKey(x => x.CertificateVersionId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CertificateKeyExportToken>(e =>
+        {
+            e.Property(x => x.UserName).HasMaxLength(200);
+            e.Property(x => x.TokenHash).HasMaxLength(64);
+            e.HasIndex(x => x.TokenHash).IsUnique();
+            e.HasIndex(x => x.ExpiresAt);
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CertificateDeployment>(e =>
+        {
+            e.Property(x => x.Kind).HasMaxLength(20);
+            e.Property(x => x.Path).HasMaxLength(500);
+            e.Property(x => x.KeyPath).HasMaxLength(500);
+            e.Property(x => x.StorageName).HasMaxLength(200);
+            e.Property(x => x.ConfigPath).HasMaxLength(500);
+            e.Property(x => x.Status).HasMaxLength(20);
+            e.Property(x => x.LastError).HasMaxLength(500);
+            e.Property(x => x.LastDeployedBy).HasMaxLength(100);
+            e.HasIndex(x => x.CertificateId);
+            e.HasIndex(x => new { x.Kind, x.Status });
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.CertificateVersion).WithMany()
+                .HasForeignKey(x => x.CertificateVersionId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne(x => x.Server).WithMany()
+                .HasForeignKey(x => x.ServerId).OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<AcmeAccount>(e =>
+        {
+            e.Property(x => x.DirectoryUrl).HasMaxLength(500);
+            e.Property(x => x.Email).HasMaxLength(200);
+            e.Property(x => x.EncryptedAccountKey).HasColumnType("longtext");
+            e.HasIndex(x => new { x.DirectoryUrl, x.Email }).IsUnique();
+        });
+
+        modelBuilder.Entity<AcmeOrder>(e =>
+        {
+            e.Property(x => x.DirectoryUrl).HasMaxLength(500);
+            e.Property(x => x.Email).HasMaxLength(200);
+            e.Property(x => x.Domains).HasMaxLength(1000);
+            e.Property(x => x.ChallengeType).HasMaxLength(20).HasDefaultValue("Dns01");
+            e.Property(x => x.Status).HasMaxLength(20).HasDefaultValue("Pending");
+            e.Property(x => x.OrderUrl).HasMaxLength(500);
+            e.Property(x => x.EncryptedPrivateKey).HasColumnType("longtext");
+            e.Property(x => x.KeyAlgorithm).HasMaxLength(20);
+            e.Property(x => x.Error).HasMaxLength(500);
+            e.HasIndex(x => x.CertificateId);
+            e.HasIndex(x => x.Status);
+            e.HasIndex(x => new { x.Status, x.CreatedAt });
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.AcmeAccount).WithMany()
+                .HasForeignKey(x => x.AcmeAccountId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<AcmeChallenge>(e =>
+        {
+            e.Property(x => x.Domain).HasMaxLength(200);
+            e.Property(x => x.Type).HasMaxLength(20).HasDefaultValue("Dns01");
+            e.Property(x => x.Token).HasMaxLength(500);
+            e.Property(x => x.KeyAuthorization).HasMaxLength(500);
+            e.Property(x => x.TxtRecordName).HasMaxLength(300);
+            e.Property(x => x.TxtRecordValue).HasMaxLength(500);
+            e.Property(x => x.Status).HasMaxLength(20).HasDefaultValue("Pending");
+            e.Property(x => x.Error).HasMaxLength(500);
+            e.HasIndex(x => x.AcmeOrderId);
+            e.HasOne<AcmeOrder>().WithMany()
+                .HasForeignKey(x => x.AcmeOrderId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<ApplicationType>(e =>

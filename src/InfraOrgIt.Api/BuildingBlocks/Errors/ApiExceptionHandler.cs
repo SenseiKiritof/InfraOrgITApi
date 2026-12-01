@@ -1,3 +1,4 @@
+using InfraOrgIt.Api.BuildingBlocks.Http;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using MySql.Data.MySqlClient;
@@ -8,6 +9,21 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
 {
     public async ValueTask<bool> TryHandleAsync(HttpContext context, Exception exception, CancellationToken cancellationToken)
     {
+        SecurityHeaders.Apply(context.Response, spa: false);
+
+        if (exception is BadHttpRequestException badRequest)
+        {
+            logger.LogWarning("ApiException {Code} ({Status})",
+                "bad_request", badRequest.StatusCode);
+            await WriteAsync(context, badRequest.StatusCode, "bad_request",
+                "Richiesta non valida.");
+            return true;
+        }
+
+        if (exception is OperationCanceledException &&
+            context.RequestAborted.IsCancellationRequested)
+            return true;
+
         if (exception is DbUpdateConcurrencyException)
         {
             await WriteAsync(context, StatusCodes.Status409Conflict, "concurrent_update",
@@ -17,7 +33,7 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
 
         if (exception is DbUpdateException dbUpdate && IsDuplicateEntry(dbUpdate))
         {
-            logger.LogWarning(dbUpdate, "Violazione di un vincolo di unicità");
+            logger.LogWarning("Violazione di un vincolo di unicità");
             await WriteAsync(context, StatusCodes.Status409Conflict, "conflict",
                 "Esiste già una risorsa con questi valori.");
             return true;
@@ -25,16 +41,25 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
 
         if (exception is DbUpdateException foreignKey && IsForeignKeyViolation(foreignKey))
         {
-            logger.LogWarning(foreignKey, "Violazione di un vincolo di chiave esterna");
+            logger.LogWarning("Violazione di un vincolo di chiave esterna");
             await WriteAsync(context, StatusCodes.Status409Conflict, "conflict",
                 "La risorsa è usata da altri dati: rimuoverli prima.");
             return true;
         }
 
         if (exception is not ApiException api)
-            return false;
+        {
+            logger.LogError(exception, "Eccezione non gestita");
+            await WriteAsync(context, StatusCodes.Status500InternalServerError,
+                "internal_error", "Errore interno del server.");
+            return true;
+        }
 
-        logger.LogWarning(api, "ApiException {Code} ({Status})", api.Code, api.StatusCode);
+        if (api.StatusCode >= 500)
+            logger.LogWarning(api, "ApiException {Code} ({Status})", api.Code, api.StatusCode);
+        else
+            logger.LogWarning("ApiException {Code} ({Status}): {Message}",
+                api.Code, api.StatusCode, api.Message);
         await WriteAsync(context, api.StatusCode, api.Code, api.Message);
         return true;
     }
@@ -42,7 +67,7 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
     private static Task WriteAsync(HttpContext context, int statusCode, string code, string detail) =>
         Results.Problem(
                 statusCode: statusCode,
-                title: "Richiesta non valida",
+                title: statusCode >= 500 ? "Errore interno" : "Richiesta non valida",
                 detail: detail,
                 extensions: new Dictionary<string, object?> { ["code"] = code })
             .ExecuteAsync(context);
