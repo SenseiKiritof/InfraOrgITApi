@@ -65,6 +65,7 @@ public sealed class CertificateKeyApiTests : IAsyncLifetime
     {
         using var client = await ClientForAsync(_factory, "key.exporter", systemAdmin: true);
         var id = (await ReadAsync(await ImportAsync(client))).GetProperty("id").GetInt32();
+        var token = await ExportTokenAsync(client, id);
 
         using var request = new HttpRequestMessage(
             HttpMethod.Post, $"/api/certificates/{id}/private-key/export")
@@ -73,16 +74,47 @@ public sealed class CertificateKeyApiTests : IAsyncLifetime
         };
         request.Headers.Add("X-CSRF-Token", "csrf");
         request.Headers.Add("Origin", "http://localhost:3000");
+        request.Headers.Add("X-Export-Token", token);
         var response = await client.SendAsync(request);
 
         var text = await response.Content.ReadAsStringAsync();
         Assert.True(response.IsSuccessStatusCode, text);
         Assert.Contains("PRIVATE KEY", text);
+        Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+
+        using var second = new HttpRequestMessage(
+            HttpMethod.Post, $"/api/certificates/{id}/private-key/export")
+        {
+            Content = JsonContent.Create(new { reason = "test" })
+        };
+        second.Headers.Add("X-CSRF-Token", "csrf");
+        second.Headers.Add("Origin", "http://localhost:3000");
+        second.Headers.Add("X-Export-Token", token);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.SendAsync(second)).StatusCode);
 
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
         Assert.True(await db.AuditEvents.AnyAsync(x =>
             x.Action == "certificate.key.export" && x.TargetId == id));
+    }
+
+    [Fact]
+    public async Task Export_without_a_token_is_forbidden()
+    {
+        using var client = await ClientForAsync(_factory, "key.notoken", systemAdmin: true);
+        var id = (await ReadAsync(await ImportAsync(client))).GetProperty("id").GetInt32();
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, $"/api/certificates/{id}/private-key/export")
+        {
+            Content = JsonContent.Create(new { reason = "test" })
+        };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.SendAsync(request)).StatusCode);
     }
 
     [Fact]
@@ -157,6 +189,20 @@ public sealed class CertificateKeyApiTests : IAsyncLifetime
         request.Headers.Add("X-CSRF-Token", "csrf");
         request.Headers.Add("Origin", "http://localhost:3000");
         return await client.SendAsync(request);
+    }
+
+    private static async Task<string> ExportTokenAsync(HttpClient client, int id)
+    {
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/certificates/{id}/private-key/export-token")
+        {
+            Content = JsonContent.Create(new { })
+        };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var body = await ReadAsync(await client.SendAsync(request));
+        return body.GetProperty("token").GetString()!;
     }
 
     private static async Task<HttpClient> ClientForAsync(

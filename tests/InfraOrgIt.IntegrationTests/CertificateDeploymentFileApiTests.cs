@@ -98,6 +98,10 @@ public sealed class CertificateDeploymentFileApiTests : IAsyncLifetime
         Assert.Contains("-----BEGIN CERTIFICATE-----", pem, StringComparison.Ordinal);        Assert.Contains("-----BEGIN PRIVATE KEY-----", pem, StringComparison.Ordinal);
         Assert.Contains(_ssh.SudoCommands,
             x => x == "haproxy -c -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy");
+        Assert.Contains(_ssh.SudoCommands, x =>
+            x.Contains("chmod 600 \"/etc/ssl/haproxy/host.example.pem\"", StringComparison.Ordinal));
+        Assert.Contains(_ssh.SudoCommands, x =>
+            x.Contains("chmod 600 \"/etc/ssl/haproxy/host.example.pem.bak\"", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -132,6 +136,10 @@ public sealed class CertificateDeploymentFileApiTests : IAsyncLifetime
             "La chiave nginx deve essere caricata sul server.");
         Assert.StartsWith("-----BEGIN PRIVATE KEY-----", key);
         Assert.Equal(1, _ssh.SudoCommands.Count(x => x == "nginx -t && systemctl reload nginx"));
+        Assert.Contains(_ssh.SudoCommands, x =>
+            x.Contains("chmod 644 \"/etc/nginx/certs/host.example.pem\"", StringComparison.Ordinal));
+        Assert.Contains(_ssh.SudoCommands, x =>
+            x.Contains("chmod 600 \"/etc/nginx/certs/host.example.key\"", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -383,7 +391,7 @@ public sealed class CertificateDeploymentFileApiTests : IAsyncLifetime
     {
         public Dictionary<string, string> Files { get; } = new(StringComparer.Ordinal);
         public List<string> SudoCommands { get; } = [];
-        /// <summary>Number of leading sudo calls that fail with exit code 1.</summary>
+        /// <summary>Number of leading reload commands that fail with exit code 1.</summary>
         public int SudoFailures { get; set; }
 
         public Task<ISshSession> ConnectAsync(Server server, CancellationToken ct) =>
@@ -403,7 +411,8 @@ public sealed class CertificateDeploymentFileApiTests : IAsyncLifetime
                 string script, string? password, TimeSpan timeout, CancellationToken ct)
             {
                 owner.SudoCommands.Add(script);
-                if (owner.SudoFailures > 0)
+                if (owner.SudoFailures > 0 &&
+                    script.Contains("systemctl reload", StringComparison.Ordinal))
                 {
                     owner.SudoFailures--;
                     return Task.FromResult(new SshCommandResult(1, "reload failed"));

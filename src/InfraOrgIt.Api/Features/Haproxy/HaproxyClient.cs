@@ -209,8 +209,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         {
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException(
-                    $"Data Plane API HTTP {(int)response.StatusCode} sul certificato {name}: " +
-                    await response.Content.ReadAsStringAsync(ct));
+                    $"Data Plane API HTTP {(int)response.StatusCode} sul certificato {name}.");
         }
     }
 

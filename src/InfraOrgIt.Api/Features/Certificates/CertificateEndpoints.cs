@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
@@ -22,6 +23,8 @@ namespace InfraOrgIt.Api.Features.Certificates;
 public static class CertificateEndpoints
 {
     private const long MaxPemBytes = 64 * 1024;
+    private const long MaxImportBytes = 128 * 1024;
+    private const int MaxImportFiles = 2;
 
     public static void Map(WebApplication app)
     {
@@ -30,19 +33,27 @@ public static class CertificateEndpoints
         group.MapGet("/overview", OverviewAsync);
         group.MapGet("", ListAsync);
         group.MapGet("/acme/orders", AcmeListAsync);
-        group.MapPost("/acme/orders", AcmeCreateAsync);
-        group.MapPost("/acme/orders/{id:int}/validate", AcmeValidateAsync);
-        group.MapPost("/acme/orders/{id:int}/cancel", AcmeCancelAsync);
+        group.MapPost("/acme/orders", AcmeCreateAsync).RequireRateLimiting("certificates");
+        group.MapPost("/acme/orders/{id:int}/validate", AcmeValidateAsync)
+            .RequireRateLimiting("certificates");
+        group.MapPost("/acme/orders/{id:int}/cancel", AcmeCancelAsync)
+            .RequireRateLimiting("certificates");
         group.MapGet("/{id:int}", DetailAsync);
-        group.MapPost("/import", ImportAsync);
-        group.MapPost("/generate", GenerateAsync);
-        group.MapPost("/refresh", RefreshAsync);
-        group.MapPost("/targets/{id:int}/adopt", AdoptAsync);
+        group.MapPost("/import", ImportAsync).RequireRateLimiting("certificates");
+        group.MapPost("/generate", GenerateAsync).RequireRateLimiting("certificates");
+        group.MapPost("/refresh", RefreshAsync).RequireRateLimiting("certificates");
+        group.MapPost("/targets/{id:int}/adopt", AdoptAsync).RequireRateLimiting("certificates");
         group.MapGet("/{id:int}/download", DownloadAsync);
-        group.MapPost("/{id:int}/private-key/export", ExportPrivateKeyAsync);
-        group.MapPost("/{id:int}/deployments", CreateDeploymentAsync);
-        group.MapPost("/{id:int}/deployments/{deploymentId:int}/deploy", DeployAsync);
-        group.MapDelete("/{id:int}/deployments/{deploymentId:int}", DeleteDeploymentAsync);
+        group.MapPost("/{id:int}/private-key/export-token", ExportTokenAsync)
+            .RequireRateLimiting("certificates");
+        group.MapPost("/{id:int}/private-key/export", ExportPrivateKeyAsync)
+            .RequireRateLimiting("certificates");
+        group.MapPost("/{id:int}/deployments", CreateDeploymentAsync)
+            .RequireRateLimiting("certificates");
+        group.MapPost("/{id:int}/deployments/{deploymentId:int}/deploy", DeployAsync)
+            .RequireRateLimiting("certificates");
+        group.MapDelete("/{id:int}/deployments/{deploymentId:int}", DeleteDeploymentAsync)
+            .RequireRateLimiting("certificates");
     }
 
     private static async Task<IResult> OverviewAsync(
@@ -176,10 +187,13 @@ public static class CertificateEndpoints
     }
 
     private static async Task<IResult> AcmeListAsync(
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
         HttpContext http,
         AcmeOrderService service,
         CancellationToken ct)
     {
+        await access.RequireSystemAdminAsync(user, ct);
         var status = http.Request.Query["status"].ToString().Trim();
         var orders = await service.ListAsync(status, ct);
         return Results.Ok(orders);
@@ -245,7 +259,23 @@ public static class CertificateEndpoints
             throw new ApiException(StatusCodes.Status400BadRequest, "bad_request",
                 "La richiesta deve essere multipart/form-data.");
 
+        if (request.ContentLength is > MaxImportBytes)
+            throw Guard.Unprocessable(
+                $"L'import supera il limite di {MaxImportBytes} byte.");
+
         var form = await request.ReadFormAsync(ct);
+
+        if (form.Files.Count > MaxImportFiles)
+            throw Guard.Unprocessable(
+                $"Un import può contenere al massimo {MaxImportFiles} file.");
+        if (form.Files.Sum(x => x.Length) > MaxImportBytes)
+            throw Guard.Unprocessable(
+                $"L'import supera il limite di {MaxImportBytes} byte.");
+        var textBytes = Encoding.UTF8.GetByteCount(form["pem"].ToString()) +
+                        Encoding.UTF8.GetByteCount(form["privateKey"].ToString());
+        if (textBytes > MaxImportBytes)
+            throw Guard.Unprocessable(
+                $"L'import supera il limite di {MaxImportBytes} byte.");
 
         var certificateParts = new List<string>();
         var keyParts = new List<string>();
@@ -689,6 +719,56 @@ public static class CertificateEndpoints
             $"{SafeFileName(certificate.Name)}.pem");
     }
 
+    private static async Task<IResult> ExportTokenAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IOptions<CertificateOptions> options,
+        IAuditService audit,
+        HttpContext http,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var certificate = await db.Certificates.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Certificato", id);
+
+        var now = DateTime.UtcNow;
+        var hasKey = await db.CertificateKeys.AsNoTracking()
+            .AnyAsync(x => x.CertificateId == id &&
+                           (x.RetainUntil == null || x.RetainUntil > now), ct);
+        if (!hasKey)
+            throw Guard.Unprocessable(
+                "Nessuna chiave privata conservata per il certificato.");
+
+        var token = ToBase64Url(RandomNumberGenerator.GetBytes(32));
+        var expiresAt = now.AddSeconds(
+            Math.Max(options.Value.KeyExportTokenSeconds, 1));
+
+        db.CertificateKeyExportTokens.Add(new CertificateKeyExportToken
+        {
+            CertificateId = id,
+            UserName = user.Identity?.Name ?? "",
+            TokenHash = HashToken(token),
+            ExpiresAt = expiresAt
+        });
+        await db.SaveChangesAsync(ct);
+
+        await audit.RecordAsync(
+            AuditEntries.Change(user, "certificate.key.export_token", "Certificate", id,
+                detail: new
+                {
+                    thumbprint = certificate.Thumbprint,
+                    expiresAtUtc = expiresAt
+                }),
+            ct);
+
+        http.Response.Headers.CacheControl = "no-store";
+        return Results.Ok(new CertificateKeyExportTokenDto(token, expiresAt));
+    }
+
     private static async Task<IResult> ExportPrivateKeyAsync(
         int id,
         CertificateKeyExportInput? input,
@@ -702,11 +782,28 @@ public static class CertificateEndpoints
     {
         await access.RequireSystemAdminAsync(user, ct);
 
+        var token = http.Request.Headers["X-Export-Token"].ToString().Trim();
+        if (token.Length == 0)
+            throw Guard.Forbidden("Token di export mancante.");
+
+        var now = DateTime.UtcNow;
+        var userName = user.Identity?.Name ?? "";
+        var tokenHash = HashToken(token);
+        var exportToken = await db.CertificateKeyExportTokens
+            .FirstOrDefaultAsync(x => x.CertificateId == id &&
+                                      x.TokenHash == tokenHash &&
+                                      x.UserName == userName &&
+                                      x.UsedAt == null &&
+                                      x.ExpiresAt > now, ct)
+            ?? throw Guard.Forbidden("Token di export non valido o scaduto.");
+
+        exportToken.UsedAt = now;
+        await db.SaveChangesAsync(ct);
+
         var certificate = await db.Certificates
             .FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Certificato", id);
 
-        var now = DateTime.UtcNow;
         var key = await db.CertificateKeys
             .Where(x => x.CertificateId == id &&
                         (x.RetainUntil == null || x.RetainUntil > now))
@@ -743,6 +840,7 @@ public static class CertificateEndpoints
         ClaimsPrincipal user,
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
+        IOptions<CertificateOptions> options,
         CancellationToken ct)
     {
         await access.RequireSystemAdminAsync(user, ct);
@@ -756,13 +854,18 @@ public static class CertificateEndpoints
             .FirstOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Certificato", id);
 
+        var roots = options.Value.AllowedDeploymentRoots;
+        var configPath = kind == "HaproxyPath"
+            ? Guard.OptionalText(input.ConfigPath, "configPath", 500)
+            : null;
+        if (configPath is not null)
+            configPath = CertificateDeploymentPaths.EnsureAllowed(configPath, roots);
+
         var deployment = new CertificateDeployment
         {
             CertificateId = certificate.Id,
             Kind = kind,
-            ConfigPath = kind == "HaproxyPath"
-                ? Guard.OptionalText(input.ConfigPath, "configPath", 500)
-                : null,
+            ConfigPath = configPath,
             Status = "Pending"
         };
 
@@ -778,8 +881,10 @@ public static class CertificateEndpoints
                 ?? throw Guard.NotFound("Server", serverId);
 
             deployment.ServerId = server.Id;
-            deployment.Path = DeployPath(input.Path, "path");
-            deployment.KeyPath = DeployPath(input.KeyPath, "keyPath");
+            deployment.Path = CertificateDeploymentPaths.EnsureAllowed(
+                DeployPath(input.Path, "path"), roots);
+            deployment.KeyPath = CertificateDeploymentPaths.EnsureAllowed(
+                DeployPath(input.KeyPath, "keyPath"), roots);
             target = server.Name;
         }
         else
@@ -799,13 +904,18 @@ public static class CertificateEndpoints
 
             if (kind == "HaproxyPath")
             {
-                deployment.Path = DeployPath(input.Path, "path");
+                deployment.Path = CertificateDeploymentPaths.EnsureAllowed(
+                    DeployPath(input.Path, "path"), roots);
             }
             else
             {
-                deployment.StorageName = Guard.OptionalText(
-                    input.StorageName, "storageName", 200)
-                    ?? SafeFileName(certificate.Name);
+                var raw = Guard.OptionalText(input.StorageName, "storageName", 200)
+                    ?? certificate.Name;
+                var safe = SafeFileName(raw);
+                if (safe is "." or ".." ||
+                    safe.Contains("..", StringComparison.Ordinal))
+                    safe = "certificate";
+                deployment.StorageName = safe;
             }
         }
 
@@ -852,6 +962,16 @@ public static class CertificateEndpoints
 
         await access.RequireAdminAsync(
             user, [server.ProviderEnvironmentId], ct);
+
+        var targetEnvironments = await db.CertificateTargets.AsNoTracking()
+            .Where(x => x.CertificateId == id && x.ProviderEnvironmentId != null)
+            .Select(x => x.ProviderEnvironmentId!.Value)
+            .Distinct()
+            .ToListAsync(ct);
+        if (targetEnvironments.Count > 0 &&
+            !targetEnvironments.Contains(server.ProviderEnvironmentId))
+            throw Guard.Forbidden(
+                "Il certificato è associato a un altro ambiente.");
 
         var executed = await executor.ExecuteAsync(deployment, user, ct);
         return Results.Ok(DeploymentDto(executed,
@@ -1103,6 +1223,13 @@ public static class CertificateEndpoints
         return filtered.Length == 0 ? "certificate" : filtered;
     }
 
+    private static string ToBase64Url(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static string HashToken(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)))
+            .ToLowerInvariant();
+
     private sealed record CertificateLink(
         string Subject,
         string Issuer,
@@ -1254,5 +1381,7 @@ public sealed record CertificateAdoptInput(
     int? RenewalDays);
 
 public sealed record CertificateKeyExportInput(string? Reason);
+
+public sealed record CertificateKeyExportTokenDto(string Token, DateTime ExpiresAtUtc);
 
 public sealed record CertificateRefreshResult(bool Started);

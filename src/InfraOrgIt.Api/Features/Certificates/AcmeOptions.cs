@@ -8,8 +8,14 @@ public sealed class AcmeOptions
 {
     public const string SectionName = "Certificates:Acme";
 
-    public string DirectoryUrl { get; set; } =
+    public string? DirectoryUrl { get; set; } =
         "https://acme-v02.api.letsencrypt.org/directory";
+
+    /// <summary>Accept a non-HTTPS directory URL; off against downgrade.</summary>
+    public bool AllowInsecureDirectory { get; set; }
+
+    /// <summary>Hosts the directory URL may point to; empty means any HTTPS host.</summary>
+    public string[] AllowedDirectoryHosts { get; set; } = [];
 
     public string? Email { get; set; }
 
@@ -20,6 +26,12 @@ public sealed class AcmeOptions
     public string Publisher { get; set; } = "Manual";
 
     public string? WebhookUrl { get; set; }
+
+    /// <summary>Accept a non-HTTPS webhook URL; off against downgrade.</summary>
+    public bool AllowInsecureWebhook { get; set; }
+
+    /// <summary>Hosts the webhook URL may point to; empty means any HTTPS host.</summary>
+    public string[] AllowedWebhookHosts { get; set; } = [];
 
     public string? WebhookToken { get; set; }
 

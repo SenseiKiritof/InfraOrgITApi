@@ -83,11 +83,15 @@ public sealed class AcmeOrderService(
         var directoryUrl = (input.DirectoryUrl ?? options.Value.DirectoryUrl ?? "").Trim();
         if (!Uri.TryCreate(directoryUrl, UriKind.Absolute, out _))
             throw Guard.Unprocessable("Il campo directoryUrl non è un URI assoluto.");
+        AcmeEndpointPolicy.EnsureDirectoryUrl(directoryUrl, options.Value);
 
         var email = (input.Email ?? options.Value.Email ?? "").Trim();
         if (email.Length == 0)
             throw Guard.Unprocessable(
                 "Indicare un indirizzo email di contatto per l'account ACME.");
+        if (!IsValidEmail(email))
+            throw Guard.Unprocessable(
+                "L'indirizzo email di contatto non è valido.");
 
         var environment = Guard.OptionalText(input.Environment, "environment", 200);
         var owner = Guard.OptionalText(input.Owner, "owner", 200);
@@ -102,6 +106,9 @@ public sealed class AcmeOrderService(
             certificate = await db.Certificates
                 .FirstOrDefaultAsync(x => x.Id == certificateId, ct)
                 ?? throw Guard.NotFound("Certificato", certificateId);
+            if (!string.Equals(certificate.Source, "Acme", StringComparison.Ordinal))
+                throw Guard.Unprocessable(
+                    "L'ordine ACME può essere creato solo per certificati ACME.");
 
             certificate.SubjectAlternativeNames = sans;
             if (environment is not null) certificate.EnvironmentLabel = environment;
@@ -143,7 +150,7 @@ public sealed class AcmeOrderService(
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 throw new ApiException(StatusCodes.Status502BadGateway, "acme_failed",
-                    CertificateProbe.Clip(exception.Message, 500)
+                    CertificateSecrets.Redact(exception.Message, 500)
                     ?? "Creazione account ACME fallita.", exception);
             }
             var (accountKey, accountKeyVersion) = cipher.Encrypt(accountKeyPem);
@@ -170,7 +177,7 @@ public sealed class AcmeOrderService(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             throw new ApiException(StatusCodes.Status502BadGateway, "acme_failed",
-                CertificateProbe.Clip(exception.Message, 500)
+                CertificateSecrets.Redact(exception.Message, 500)
                 ?? "Creazione ordine ACME fallita.", exception);
         }
 
@@ -282,6 +289,10 @@ public sealed class AcmeOrderService(
         if (order.Status != "Completed")
         {
             order.Status = "Cancelled";
+            // The order key is dropped on cancel: a cancelled order cannot be
+            // validated anymore, a new one is required.
+            order.EncryptedPrivateKey = null;
+            order.PrivateKeyKeyVersion = 0;
             await db.SaveChangesAsync(ct);
         }
 
@@ -338,11 +349,14 @@ public sealed class AcmeOrderService(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             var failedAt = DateTime.UtcNow;
-            var error = CertificateProbe.Clip(exception.Message, 500)
+            var error = CertificateSecrets.Redact(exception.Message, 500)
                         ?? "Validazione ACME fallita.";
             order.Status = "Error";
             order.Error = error;
             order.LastAttemptAt = failedAt;
+            // A failed order retires its key too: the retry needs a new order.
+            order.EncryptedPrivateKey = null;
+            order.PrivateKeyKeyVersion = 0;
             foreach (var challenge in challenges)
             {
                 challenge.Error = error;
@@ -420,6 +434,9 @@ public sealed class AcmeOrderService(
         order.CompletedAt = now;
         order.LastAttemptAt = now;
         order.Error = null;
+        // The key already lives encrypted in CertificateKeys when issued.
+        order.EncryptedPrivateKey = null;
+        order.PrivateKeyKeyVersion = 0;
         foreach (var challenge in challenges)
         {
             challenge.Status = "Valid";
@@ -465,6 +482,25 @@ public sealed class AcmeOrderService(
             .Where(x => x.AcmeOrderId == orderId)
             .OrderBy(x => x.Id)
             .ToListAsync(ct);
+
+    /// <summary>
+    /// Simple contact address check: a single '@', non-empty local and domain
+    /// parts, a dot in the domain and no whitespace.
+    /// </summary>
+    public static bool IsValidEmail(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var email = value.Trim();
+        if (email.Length is < 3 or > 254) return false;
+        if (email.Any(char.IsWhiteSpace)) return false;
+        var at = email.IndexOf('@');
+        if (at <= 0 || at != email.LastIndexOf('@')) return false;
+        var domain = email[(at + 1)..];
+        return domain.Length > 2 &&
+               domain.Contains('.') &&
+               !domain.StartsWith('.') &&
+               !domain.EndsWith('.');
+    }
 
     private static IReadOnlyList<string> NormalizeDomains(
         IReadOnlyList<string>? values,

@@ -64,6 +64,21 @@ public sealed class CertificateKey : EntityBase
 }
 
 /// <summary>
+/// Single-use token authorizing one private key export. Only the SHA-256 hash
+/// is stored; the token itself is returned once to the caller and never logged.
+/// </summary>
+public sealed class CertificateKeyExportToken : EntityBase
+{
+    public int CertificateId { get; set; }
+    public string UserName { get; set; } = "";
+    /// <summary>SHA-256 of the token, lowercase hex.</summary>
+    public string TokenHash { get; set; } = "";
+    public DateTime ExpiresAt { get; set; }
+    public DateTime? UsedAt { get; set; }
+    public Certificate? Certificate { get; set; }
+}
+
+/// <summary>
 /// One target configuration for a certificate deploy. HaproxyStorage uploads
 /// the combined PEM to the Data Plane API; HaproxyPath and NginxPath are
 /// reserved for the file-based transports.

@@ -32,6 +32,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<CertificateVersion> CertificateVersions => Set<CertificateVersion>();
     public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
     public DbSet<CertificateKey> CertificateKeys => Set<CertificateKey>();
+    public DbSet<CertificateKeyExportToken> CertificateKeyExportTokens => Set<CertificateKeyExportToken>();
     public DbSet<CertificateDeployment> CertificateDeployments => Set<CertificateDeployment>();
     public DbSet<AcmeAccount> AcmeAccounts => Set<AcmeAccount>();
     public DbSet<AcmeOrder> AcmeOrders => Set<AcmeOrder>();
@@ -457,6 +458,16 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
             e.HasOne(x => x.CertificateVersion).WithMany()
                 .HasForeignKey(x => x.CertificateVersionId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CertificateKeyExportToken>(e =>
+        {
+            e.Property(x => x.UserName).HasMaxLength(200);
+            e.Property(x => x.TokenHash).HasMaxLength(64);
+            e.HasIndex(x => x.TokenHash).IsUnique();
+            e.HasIndex(x => x.ExpiresAt);
+            e.HasOne(x => x.Certificate).WithMany()
+                .HasForeignKey(x => x.CertificateId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<CertificateDeployment>(e =>

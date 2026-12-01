@@ -62,6 +62,17 @@ public sealed class CertificateGenerateApiTests : IAsyncLifetime
         Assert.Contains("BEGIN CERTIFICATE", pem);
         Assert.DoesNotContain("PRIVATE KEY", pem);
 
+        using var tokenRequest = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/certificates/{id}/private-key/export-token")
+        {
+            Content = JsonContent.Create(new { })
+        };
+        tokenRequest.Headers.Add("X-CSRF-Token", "csrf");
+        tokenRequest.Headers.Add("Origin", "http://localhost:3000");
+        var tokenBody = await ReadAsync(await client.SendAsync(tokenRequest));
+        var exportToken = tokenBody.GetProperty("token").GetString()!;
+
         using var exportRequest = new HttpRequestMessage(
             HttpMethod.Post, $"/api/certificates/{id}/private-key/export")
         {
@@ -69,6 +80,7 @@ public sealed class CertificateGenerateApiTests : IAsyncLifetime
         };
         exportRequest.Headers.Add("X-CSRF-Token", "csrf");
         exportRequest.Headers.Add("Origin", "http://localhost:3000");
+        exportRequest.Headers.Add("X-Export-Token", exportToken);
         var export = await client.SendAsync(exportRequest);
         var exportText = await export.Content.ReadAsStringAsync();
         Assert.True(export.IsSuccessStatusCode, exportText);

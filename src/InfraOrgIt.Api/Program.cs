@@ -288,7 +288,13 @@ builder.Services.AddOptions<AcmeOptions>()
     .Bind(builder.Configuration.GetSection(AcmeOptions.SectionName));
 builder.Services.AddSingleton<IAcmeProvider, CertesAcmeProvider>();
 builder.Services.AddHttpClient("acme-challenge",
-    client => client.Timeout = TimeSpan.FromSeconds(15));
+        client => client.Timeout = TimeSpan.FromSeconds(15))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        // A challenge webhook must not follow redirects to an unvetted host.
+        AllowAutoRedirect = false,
+        UseProxy = false
+    });
 builder.Services.AddScoped<IAcmeChallengePublisher>(sp =>
 {
     var acme = sp.GetRequiredService<IOptions<AcmeOptions>>().Value;
@@ -311,6 +317,10 @@ builder.Services.AddSingleton<CertificateRefreshRunner>();
 builder.Services.AddHostedService<CertificateProbeService>();
 builder.Services.AddSingleton<AcmeRenewalRunner>();
 builder.Services.AddHostedService<AcmeRenewalService>();
+builder.Services.AddSingleton<CertificateKeyCleanupRunner>();
+builder.Services.AddHostedService<CertificateKeyCleanupService>();
+builder.Services.AddSingleton<CertificateKeyRewrapRunner>();
+builder.Services.AddHostedService<CertificateKeyRewrapService>();
 builder.Services.AddHttpClient("application-api-insecure")
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
     {
@@ -346,6 +356,7 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("reachability", context => Partition(UserKey(context), 10));
     options.AddPolicy("console", context => Partition(UserKey(context), 5));
     options.AddPolicy("files", context => Partition(UserKey(context), 60));
+    options.AddPolicy("certificates", context => Partition(UserKey(context), 60));
     options.AddPolicy("desktop-download", context => Partition(ClientKey(context), 120));
     options.AddPolicy("mcp", context => Partition(ActorKey(context), 120));
     options.AddPolicy("tunnels", context => Partition(ActorKey(context), 120));

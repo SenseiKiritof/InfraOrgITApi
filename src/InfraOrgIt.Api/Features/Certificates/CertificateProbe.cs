@@ -50,15 +50,21 @@ public sealed class CertificateProbe(
         CertificateTarget target,
         CancellationToken ct)
     {
+        var settings = options.Value;
         var host = NormalizeHost(target.Host);
         if (host is null)
             return Unreachable("Host non valido.");
         var port = target.Port is > 0 and <= 65535 ? target.Port : 443;
 
+        if (!IsPortAllowed(port, settings.ProbeAllowedPorts))
+            return Unreachable("Porta non consentita per il probe TLS.");
+
+        var addressError = await ResolveAddressErrorAsync(host, settings, ct);
+        if (addressError is not null) return Unreachable(addressError);
+
         var direct = await ProbeDirectAsync(host, port, ct);
         if (direct.Reached) return direct;
 
-        var settings = options.Value;
         if (settings.SshProbeEnabled && target.SourceServerId is int serverId)
         {
             var viaSsh = await ProbeOverSshAsync(serverId, host, port, ct);
@@ -66,6 +72,59 @@ public sealed class CertificateProbe(
         }
 
         return direct;
+    }
+
+    /// <summary>True when the port is listed in the probe allowlist.</summary>
+    public static bool IsPortAllowed(int port, IReadOnlyCollection<int> allowedPorts) =>
+        allowedPorts.Contains(port);
+
+    /// <summary>
+    /// True when the address must not be probed: loopback unless explicitly
+    /// allowed, and link-local, unspecified or multicast ranges unless allowed.
+    /// </summary>
+    public static bool IsAddressBlocked(
+        IPAddress address,
+        bool allowLoopback,
+        bool allowLinkLocal)
+    {
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var bytes = address.GetAddressBytes();
+            if (bytes[0] == 127) return !allowLoopback;
+            if (bytes[0] == 0) return !allowLinkLocal;
+            if (bytes[0] == 169 && bytes[1] == 254) return !allowLinkLocal;
+            if (bytes[0] is >= 224 and <= 239) return !allowLinkLocal;
+            return false;
+        }
+
+        if (address.AddressFamily != AddressFamily.InterNetworkV6) return false;
+        if (IPAddress.IsLoopback(address)) return !allowLoopback;
+        if (address.Equals(IPAddress.IPv6Any)) return !allowLinkLocal;
+        if (address.IsIPv6LinkLocal) return !allowLinkLocal;
+        if (address.IsIPv6Multicast) return !allowLinkLocal;
+        return false;
+    }
+
+    private static async Task<string?> ResolveAddressErrorAsync(
+        string host,
+        CertificateOptions settings,
+        CancellationToken ct)
+    {
+        IPAddress[] addresses;
+        try
+        {
+            addresses = await Dns.GetHostAddressesAsync(host, ct);
+        }
+        catch (Exception exception) when (exception is SocketException or ArgumentException)
+        {
+            // Unresolvable host: the direct and SSH attempts fail on their own.
+            return null;
+        }
+
+        return addresses.Any(x =>
+                IsAddressBlocked(x, settings.AllowLoopback, settings.AllowLinkLocal))
+            ? "Indirizzo non consentito per il probe TLS."
+            : null;
     }
 
     private async Task<CertificateProbeResult> ProbeDirectAsync(

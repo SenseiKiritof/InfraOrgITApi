@@ -70,10 +70,20 @@ public sealed class CertificateRefreshRunner(
         using (var scope = scopes.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var max = Math.Clamp(settings.MaxProbeTargets, 1, 100_000);
             targetIds = await db.CertificateTargets.AsNoTracking()
                 .Where(x => x.IsActive)
+                .OrderBy(x => x.Id)
+                .Take(max + 1)
                 .Select(x => x.Id)
                 .ToListAsync(ct);
+            if (targetIds.Count > max)
+            {
+                logger.LogWarning(
+                    "Sonda TLS limitata a {Limit} target: gli altri restano esclusi.",
+                    max);
+                targetIds.RemoveRange(max, targetIds.Count - max);
+            }
         }
 
         using var semaphore = new SemaphoreSlim(
@@ -99,18 +109,6 @@ public sealed class CertificateRefreshRunner(
                 semaphore.Release();
             }
         }));
-
-        using (var scope = scopes.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
-            var now = DateTime.UtcNow;
-            var removed = await db.CertificateKeys
-                .Where(x => x.RetainUntil != null && x.RetainUntil < now)
-                .ExecuteDeleteAsync(ct);
-            if (removed > 0)
-                logger.LogInformation(
-                    "Rimosse {Count} chiavi private certificato scadute", removed);
-        }
     }
 
     private async Task RefreshTargetAsync(

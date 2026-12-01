@@ -115,6 +115,33 @@ public sealed class CertificateDeploymentPathTests
         Assert.Equal(422, exception.StatusCode);
     }
 
+    [Theory]
+    [InlineData("/etc/ssl/certs/x.pem")]
+    [InlineData("/etc/nginx/certs/x.key")]
+    [InlineData("/etc/haproxy/certs/x.pem")]
+    public void Deploy_path_inside_an_allowed_root_is_accepted(string value)
+    {
+        var roots = new CertificateOptions().AllowedDeploymentRoots;
+
+        Assert.Equal(value, CertificateDeploymentPaths.EnsureAllowed(value, roots));
+    }
+
+    [Theory]
+    [InlineData("/etc/nginx-backup/x.pem")]
+    [InlineData("/etc/haproxy")]
+    [InlineData("/root/x.pem")]
+    [InlineData("/etc/../etc/ssl/x.pem")]
+    [InlineData("etc/ssl/x.pem")]
+    public void Deploy_path_outside_an_allowed_root_is_rejected(string value)
+    {
+        var roots = new CertificateOptions().AllowedDeploymentRoots;
+
+        var exception = Assert.Throws<ApiException>(
+            () => CertificateDeploymentPaths.EnsureAllowed(value, roots));
+
+        Assert.Equal(422, exception.StatusCode);
+    }
+
     private static (string CertPem, string KeyPem) CreateSelfSigned(string commonName)
     {
         using var rsa = RSA.Create(2048);

@@ -10,9 +10,10 @@ namespace InfraOrgIt.Api.Features.Certificates;
 /// </summary>
 public sealed class CertificateKeyCipher(IOptions<CertificateOptions> options)
 {
-    public bool CanEncrypt =>
-        options.Value.KeyEncryptionKeys.TryGetValue(
-            options.Value.CurrentKeyVersion.ToString(), out var encoded) &&
+    public bool CanEncrypt => HasKey(options.Value.CurrentKeyVersion);
+
+    public bool HasKey(int version) =>
+        options.Value.KeyEncryptionKeys.TryGetValue(version.ToString(), out var encoded) &&
         IsValidKey(encoded);
 
     public (string Ciphertext, int KeyVersion) Encrypt(string plaintext)

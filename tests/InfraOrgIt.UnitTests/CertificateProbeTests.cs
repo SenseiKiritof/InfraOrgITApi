@@ -83,6 +83,63 @@ public sealed class CertificateProbeTests
     }
 
     [Fact]
+    public void Probe_options_default_to_conservative_limits()
+    {
+        var options = new CertificateOptions();
+
+        Assert.False(options.SshProbeEnabled);
+        Assert.Equal([443, 8443], options.ProbeAllowedPorts);
+        Assert.Equal(500, options.MaxProbeTargets);
+        Assert.False(options.AllowLoopback);
+        Assert.False(options.AllowLinkLocal);
+    }
+
+    [Fact]
+    public void Only_allowlisted_ports_are_probed()
+    {
+        int[] allowed = [443, 8443];
+
+        Assert.True(CertificateProbe.IsPortAllowed(443, allowed));
+        Assert.True(CertificateProbe.IsPortAllowed(8443, allowed));
+        Assert.False(CertificateProbe.IsPortAllowed(80, allowed));
+        Assert.False(CertificateProbe.IsPortAllowed(8080, allowed));
+    }
+
+    [Fact]
+    public void Blocks_loopback_link_local_and_unspecified_addresses()
+    {
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.Loopback, allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.IPv6Loopback, allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("169.254.169.254"), allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("0.0.0.0"), allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.IPv6Any, allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("fe80::1"), allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("224.0.0.1"), allowLoopback: false, allowLinkLocal: false));
+        Assert.True(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("ff02::1"), allowLoopback: false, allowLinkLocal: false));
+        Assert.False(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("8.8.8.8"), allowLoopback: false, allowLinkLocal: false));
+    }
+
+    [Fact]
+    public void Allows_the_blocked_ranges_when_the_flags_are_set()
+    {
+        Assert.False(CertificateProbe.IsAddressBlocked(
+            IPAddress.Loopback, allowLoopback: true, allowLinkLocal: false));
+        Assert.False(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("169.254.169.254"), allowLoopback: false, allowLinkLocal: true));
+        Assert.False(CertificateProbe.IsAddressBlocked(
+            IPAddress.Parse("fe80::1"), allowLoopback: false, allowLinkLocal: true));
+    }
+
+    [Fact]
     public void Evaluates_target_status_from_validity_and_windows()
     {
         var baseResult = new CertificateProbeResult(

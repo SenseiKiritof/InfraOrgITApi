@@ -120,6 +120,49 @@ public sealed class CertificateApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Import_with_more_than_two_files_is_rejected()
+    {
+        using var client = await ClientForAsync("cert.import.files", systemAdmin: true);
+        using var certificate = CreateSelfSigned("limit-files.example");
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("Limite file"), "name");
+        for (var index = 0; index < 3; index++)
+            form.Add(
+                new ByteArrayContent(Encoding.UTF8.GetBytes(certificate.Pem)),
+                $"file{index}",
+                $"file{index}.pem");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/import") { Content = form };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Import_with_an_oversized_pem_is_rejected()
+    {
+        using var client = await ClientForAsync("cert.import.size", systemAdmin: true);
+        using var certificate = CreateSelfSigned("limit-size.example");
+        var padded = certificate.Pem + new string('A', 140 * 1024);
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("Limite dimensione"), "name");
+        form.Add(new StringContent(padded), "pem");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/import") { Content = form };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Adopt_target_with_served_certificate_sets_managed()
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];

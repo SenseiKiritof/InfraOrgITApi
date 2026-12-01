@@ -62,6 +62,8 @@ public sealed class WebhookAcmeChallengePublisher(
             return;
         }
 
+        AcmeEndpointPolicy.EnsureWebhookUrl(settings.WebhookUrl, settings);
+
         using var request = new HttpRequestMessage(HttpMethod.Post, settings.WebhookUrl)
         {
             Content = JsonContent.Create(new

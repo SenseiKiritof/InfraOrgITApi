@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Claims;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -10,6 +11,7 @@ using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using InfraOrgIt.Api.Infrastructure.Ssh;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace InfraOrgIt.Api.Features.Certificates;
 
@@ -36,11 +38,43 @@ public sealed partial class CertificateDeploymentService(
     ICertificateProbe probe,
     ISshConnector ssh,
     ServerCredentialResolver credentials,
+    IOptions<CertificateOptions> options,
     IAuditService audit) : ICertificateDeploymentExecutor
 {
     private static readonly TimeSpan ReloadTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan PermissionTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Un deploy per destinazione alla volta: upload, backup, permessi e
+    /// rollback non devono intrecciarsi sullo stesso path. Le chiavi sono
+    /// limitate dal numero di deployment configurati, quindi non si rimuovono.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> DeployLocks = new();
 
     public async Task<CertificateDeployment> ExecuteAsync(
+        CertificateDeployment deployment,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var gate = DeployLocks.GetOrAdd(
+            DeployLockKey(deployment), _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            return await ExecuteCoreAsync(deployment, user, ct);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static string DeployLockKey(CertificateDeployment deployment) =>
+        string.Join('|', deployment.Kind, deployment.HaproxyInstanceId,
+            deployment.ServerId, deployment.Path, deployment.KeyPath,
+            deployment.StorageName);
+
+    private async Task<CertificateDeployment> ExecuteCoreAsync(
         CertificateDeployment deployment,
         ClaimsPrincipal user,
         CancellationToken ct)
@@ -116,7 +150,7 @@ public sealed partial class CertificateDeploymentService(
 
             deployment.CertificateVersionId = version.Id;
             deployment.Status = result.Status;
-            deployment.LastError = result.Warning;
+            deployment.LastError = CertificateSecrets.Redact(result.Warning, 500);
             deployment.LastDeployedAt = DateTime.UtcNow;
             deployment.LastDeployedBy = user.Identity?.Name;
             await db.SaveChangesAsync(ct);
@@ -124,14 +158,15 @@ public sealed partial class CertificateDeploymentService(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             deployment.Status = "Error";
-            deployment.LastError = CertificateProbe.Clip(exception.Message, 500);
+            deployment.LastError = CertificateSecrets.Redact(exception.Message, 500);
             await db.SaveChangesAsync(ct);
 
             await RecordAuditAsync(user, certificate, deployment, server.Id, ct);
 
             throw new ApiException(
                 StatusCodes.Status502BadGateway, "deploy_failed",
-                $"Deploy {deployment.Kind} non riuscito: {exception.Message}",
+                $"Deploy {deployment.Kind} non riuscito: " +
+                (CertificateSecrets.Redact(exception.Message, 500) ?? "errore."),
                 exception);
         }
 
@@ -170,8 +205,10 @@ public sealed partial class CertificateDeploymentService(
         CancellationToken ct)
     {
         var isHaproxy = deployment.Kind == "HaproxyPath";
-        var path = deployment.Path
-            ?? throw Guard.Unprocessable("Il campo path è obbligatorio.");
+        var roots = options.Value.AllowedDeploymentRoots;
+        var path = CertificateDeploymentPaths.EnsureAllowed(
+            deployment.Path ?? throw Guard.Unprocessable(
+                "Il campo path è obbligatorio."), roots);
 
         var certificateContent = isHaproxy
             ? BuildHaproxyPem(publicPem, privateKeyPem)
@@ -181,9 +218,9 @@ public sealed partial class CertificateDeploymentService(
         string? keyContent = null;
         if (!isHaproxy)
         {
-            keyPath = deployment.KeyPath
-                ?? throw Guard.Unprocessable(
-                    "Il campo keyPath è obbligatorio per NginxPath.");
+            keyPath = CertificateDeploymentPaths.EnsureAllowed(
+                deployment.KeyPath ?? throw Guard.Unprocessable(
+                    "Il campo keyPath è obbligatorio per NginxPath."), roots);
             keyContent = CertificateKeyMaterial.ExtractPrivateKeyPem(privateKeyPem)
                 ?? throw Guard.Unprocessable(
                     "Chiave privata non disponibile per il deploy.");
@@ -203,6 +240,10 @@ public sealed partial class CertificateDeploymentService(
             if (keyPath is not null && keyContent is not null)
                 uploads.Add(await UploadWithBackupAsync(
                     sftp, keyPath, keyContent + "\n", ct));
+
+            await ApplyFilePermissionsAsync(
+                server, credential,
+                PermissionPlan(isHaproxy, path, keyPath), ct);
 
             await ReloadAsync(
                 deployment.Kind, configPath, server, credential, ct);
@@ -284,7 +325,8 @@ public sealed partial class CertificateDeploymentService(
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                problems.Add($"{path}: {exception.Message}");
+                problems.Add(CertificateSecrets.Redact(
+                    $"{path}: {exception.Message}", 500) ?? path);
             }
         }
 
@@ -294,12 +336,66 @@ public sealed partial class CertificateDeploymentService(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            problems.Add($"reload di ripristino: {exception.Message}");
+            problems.Add(CertificateSecrets.Redact(
+                $"reload di ripristino: {exception.Message}", 500)
+                ?? "reload di ripristino non riuscito");
         }
 
         return problems.Count == 0
             ? ""
             : " Ripristino incompleto: " + string.Join("; ", problems);
+    }
+
+    private static IReadOnlyList<(string Path, string Mode)> PermissionPlan(
+        bool isHaproxy,
+        string path,
+        string? keyPath)
+    {
+        var plan = new List<(string Path, string Mode)>();
+        if (!isHaproxy && keyPath is not null)
+        {
+            // nginx: certificato leggibile, chiave privata solo per il servizio.
+            plan.Add((path, "644"));
+            plan.Add((path + ".bak", "644"));
+            plan.Add((keyPath, "600"));
+            plan.Add((keyPath + ".bak", "600"));
+            return plan;
+        }
+
+        plan.Add((path, "600"));
+        plan.Add((path + ".bak", "600"));
+        return plan;
+    }
+
+    /// <summary>
+    /// Tightens the remote file modes after the upload: the copied ".bak"
+    /// files would otherwise keep the uploader's mode. The paths are already
+    /// allowlisted; the "test" guard skips the backups that do not exist.
+    /// </summary>
+    private async Task ApplyFilePermissionsAsync(
+        Server server,
+        ServerCredential credential,
+        IReadOnlyList<(string Path, string Mode)> files,
+        CancellationToken ct)
+    {
+        if (files.Count == 0) return;
+
+        var command = string.Join('\n', files.Select(x =>
+            $"test ! -f \"{x.Path}\" || chmod {x.Mode} \"{x.Path}\""));
+
+        await using var session = await ssh.ConnectAsync(server, ct);
+        var sudo = credentials.ResolveSudo(credential);
+        var result = await session.RunSudoAsync(
+            command, sudo, PermissionTimeout, ct);
+
+        if (result.TimedOut)
+            throw new DeployFailedException(
+                "Timeout durante l'impostazione dei permessi dei file.");
+        if (result.ExitCode is not 0)
+            throw new DeployFailedException(
+                CertificateSecrets.Redact(
+                    $"Permessi dei file non impostati (exit {result.ExitCode}): {result.Output}",
+                    500) ?? "Permessi dei file non impostati.");
     }
 
     private async Task ReloadAsync(
@@ -322,12 +418,12 @@ public sealed partial class CertificateDeploymentService(
             throw new DeployFailedException("Timeout durante il reload del servizio.");
         if (result.ExitCode is not 0)
             throw new DeployFailedException(
-                CertificateProbe.Clip(
+                CertificateSecrets.Redact(
                     $"Reload non riuscito (exit {result.ExitCode}): {result.Output}",
                     500) ?? "Reload non riuscito.");
     }
 
-    private static string HaproxyConfigPath(
+    private string HaproxyConfigPath(
         CertificateDeployment deployment,
         HaproxyInstance? instance)
     {
@@ -337,7 +433,8 @@ public sealed partial class CertificateDeploymentService(
         if (!ConfigPathPattern().IsMatch(config))
             throw Guard.Unprocessable(
                 $"Il percorso di configurazione HAProxy non è valido: {config}.");
-        return config;
+        return CertificateDeploymentPaths.EnsureAllowed(
+            config, options.Value.AllowedDeploymentRoots);
     }
 
     private async Task<(string Status, string? Warning)> VerifyServedAsync(
@@ -410,7 +507,7 @@ public sealed partial class CertificateDeploymentService(
                 keyPath = deployment.KeyPath,
                 storageName = deployment.StorageName,
                 result = deployment.Status,
-                warning = deployment.LastError
+                warning = CertificateSecrets.Redact(deployment.LastError, 500)
             }), ct);
 
     /// <summary>Leaf and chain PEM blocks of a public certificate, in order.</summary>

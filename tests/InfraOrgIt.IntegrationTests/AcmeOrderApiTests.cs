@@ -128,6 +128,10 @@ public sealed class AcmeOrderApiTests : IAsyncLifetime
         Assert.DoesNotContain("PRIVATE KEY", stored.Ciphertext);
         Assert.NotEmpty(stored.Ciphertext);
         Assert.Equal(1, stored.KeyVersion);
+
+        var order = await db.AcmeOrders.SingleAsync(x => x.Id == orderId);
+        Assert.Null(order.EncryptedPrivateKey);
+        Assert.Equal(0, order.PrivateKeyKeyVersion);
     }
 
     [Fact]
@@ -159,6 +163,9 @@ public sealed class AcmeOrderApiTests : IAsyncLifetime
         var validate = await SendAsync(client, HttpMethod.Post,
             $"/api/certificates/acme/orders/{orderId}/validate");
         Assert.Equal(HttpStatusCode.Forbidden, validate.StatusCode);
+
+        var list = await client.GetAsync("/api/certificates/acme/orders");
+        Assert.Equal(HttpStatusCode.Forbidden, list.StatusCode);
     }
 
     [Fact]
@@ -177,6 +184,59 @@ public sealed class AcmeOrderApiTests : IAsyncLifetime
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
         Assert.Equal("Cancelled",
             (await db.AcmeOrders.SingleAsync(x => x.Id == orderId)).Status);
+    }
+
+    [Fact]
+    public async Task Create_with_a_non_https_directory_is_unprocessable()
+    {
+        using var client = await ClientForAsync(_factory, "acme.insecure", systemAdmin: true);
+
+        var response = await SendAsync(client, HttpMethod.Post,
+            "/api/certificates/acme/orders",
+            new
+            {
+                domains = new[] { "host.example" },
+                directoryUrl = "http://acme.example/directory",
+                email = "admin@example.com",
+                challengeType = "Dns01"
+            });
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal(0, _provider.CreateOrderCalls);
+    }
+
+    [Fact]
+    public async Task Create_for_a_non_acme_certificate_is_unprocessable()
+    {
+        using var client = await ClientForAsync(_factory, "acme.foreign", systemAdmin: true);
+        int certificateId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var certificate = new Certificate
+            {
+                Name = "imported.example",
+                Source = "Imported",
+                Status = "Valid"
+            };
+            db.Certificates.Add(certificate);
+            await db.SaveChangesAsync();
+            certificateId = certificate.Id;
+        }
+
+        var response = await SendAsync(client, HttpMethod.Post,
+            "/api/certificates/acme/orders",
+            new
+            {
+                certificateId,
+                domains = new[] { "host.example" },
+                directoryUrl = "https://acme.example/directory",
+                email = "admin@example.com",
+                challengeType = "Dns01"
+            });
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal(0, _provider.CreateOrderCalls);
     }
 
     private static Task<HttpResponseMessage> CreateOrderAsync(HttpClient client) =>
@@ -255,6 +315,8 @@ public sealed class AcmeOrderApiTests : IAsyncLifetime
 
         public string Thumbprint { get; }
 
+        public int CreateOrderCalls { get; private set; }
+
         public Task<string> EnsureAccountAsync(
             string directoryUrl,
             string email,
@@ -269,6 +331,7 @@ public sealed class AcmeOrderApiTests : IAsyncLifetime
             CancellationToken ct)
         {
             Assert.NotEmpty(accountKeyPem);
+            CreateOrderCalls++;
             return Task.FromResult(new AcmeOrderCreated(
                 "https://acme.example/order/1",
                 _keyPem,
