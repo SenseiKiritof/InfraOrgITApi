@@ -13,6 +13,8 @@ public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : I
 
         if (exception is BadHttpRequestException badRequest)
         {
+            logger.LogWarning("ApiException {Code} ({Status})",
+                "bad_request", badRequest.StatusCode);
             await WriteAsync(context, badRequest.StatusCode, "bad_request",
                 "Richiesta non valida.");
             return true;

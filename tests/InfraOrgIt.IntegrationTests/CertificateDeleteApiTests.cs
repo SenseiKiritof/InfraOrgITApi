@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
+using System.Text;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
 using InfraOrgIt.Api.Features.Certificates;
@@ -152,6 +153,30 @@ public sealed class CertificateDeleteApiTests : IAsyncLifetime
         Assert.True(response.Headers.Contains("Content-Security-Policy"));
         Assert.True(response.Headers.Contains("X-Content-Type-Options"));
         Assert.True(response.Headers.Contains("X-Frame-Options"));
+    }
+
+    [Fact]
+    public async Task Malformed_json_returns_a_problem_with_security_headers()
+    {
+        using var admin = await ClientForAsync("delete.badjson", systemAdmin: true);
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/generate")
+        {
+            Content = new StringContent("{", Encoding.UTF8, "application/json")
+        };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var response = await admin.SendAsync(request);
+        var text = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json",
+            response.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("bad_request", text);
+        Assert.True(response.Headers.Contains("Permissions-Policy"));
+        Assert.True(response.Headers.Contains("Content-Security-Policy"));
+        Assert.True(response.Headers.Contains("X-Content-Type-Options"));
     }
 
     [Fact]

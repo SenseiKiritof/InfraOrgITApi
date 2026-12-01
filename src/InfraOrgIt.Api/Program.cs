@@ -532,6 +532,7 @@ builder.Services.AddAuthorization(options =>
 });
 builder.Services.AddMemoryCache();
 builder.Services.AddProblemDetails();
+builder.Services.Configure<RouteHandlerOptions>(options => options.ThrowOnBadRequest = true);
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 
 var app = builder.Build();
