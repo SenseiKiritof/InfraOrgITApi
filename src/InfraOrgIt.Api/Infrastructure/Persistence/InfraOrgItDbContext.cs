@@ -73,6 +73,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<TunnelService> TunnelServices => Set<TunnelService>();
     public DbSet<ConnectionPolicy> ConnectionPolicies => Set<ConnectionPolicy>();
     public DbSet<ServerUpdatePolicy> ServerUpdatePolicies => Set<ServerUpdatePolicy>();
+    public DbSet<ServerMetricSample> ServerMetricSamples => Set<ServerMetricSample>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -356,6 +357,19 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             }).IsUnique();
             e.HasOne(x => x.HaproxyInstance).WithMany()
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<ServerMetricSample>(e =>
+        {
+            e.HasIndex(x => new
+            {
+                x.ServerId,
+                x.ResolutionMinutes,
+                x.Bucket
+            }).IsUnique();
+            e.HasIndex(x => new { x.ResolutionMinutes, x.Bucket });
+            e.HasOne(x => x.Server).WithMany()
+                .HasForeignKey(x => x.ServerId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<HaproxyProtocolMetricSample>(e =>

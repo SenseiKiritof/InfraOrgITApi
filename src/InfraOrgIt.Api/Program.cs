@@ -16,6 +16,7 @@ using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Features.Inventory;
 using InfraOrgIt.Api.Features.Mcp;
 using InfraOrgIt.Api.Features.Menus;
+using InfraOrgIt.Api.Features.Monitoring;
 using InfraOrgIt.Api.Features.Remote;
 using InfraOrgIt.Api.Features.ServerAccess;
 using InfraOrgIt.Api.Features.Session;
@@ -283,6 +284,11 @@ builder.Services.AddHostedService<HaproxyMetricsService>();
 builder.Services.AddHostedService<HaproxyProtocolMetricsService>();
 builder.Services.AddSingleton<HaproxyRefreshRunner>();
 builder.Services.AddHostedService<HaproxyRefreshService>();
+builder.Services.AddOptions<HostMonitoringOptions>()
+    .Bind(builder.Configuration.GetSection(HostMonitoringOptions.SectionName));
+builder.Services.AddSingleton<HostMetricsCache>();
+builder.Services.AddSingleton<HostMetricsRunner>();
+builder.Services.AddHostedService<HostMetricsService>();
 builder.Services.AddOptions<CertificateOptions>()
     .Bind(builder.Configuration.GetSection(CertificateOptions.SectionName));
 builder.Services.AddOptions<AcmeOptions>()
@@ -679,6 +685,7 @@ EnvironmentDefinitionsEndpoints.Map(app);
 ProviderEnvironmentsEndpoints.Map(app);
 ServersEndpoints.Map(app);
 HaproxyEndpoints.Map(app);
+MonitoringEndpoints.Map(app);
 CertificateEndpoints.Map(app);
 ServerUpdatePolicyEndpoints.Map(app);
 TunnelServiceEndpoints.Map(app);

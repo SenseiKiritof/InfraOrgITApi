@@ -2196,6 +2196,40 @@
         ]
       }
     },
+    "/api/monitoring/overview": {
+      "get": {
+        "tags": [
+          "MonitoringEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/monitoring/series": {
+      "get": {
+        "tags": [
+          "MonitoringEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
     "/api/certificates/overview": {
       "get": {
         "tags": [
@@ -11728,6 +11762,9 @@
     },
     {
       "name": "HaproxyEndpoints"
+    },
+    {
+      "name": "MonitoringEndpoints"
     },
     {
       "name": "CertificateEndpoints"
