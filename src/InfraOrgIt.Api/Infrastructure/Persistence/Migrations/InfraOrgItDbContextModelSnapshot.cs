@@ -4076,6 +4076,83 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerMetricSample", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("Bucket")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<DateTime>("CapturedAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<int>("CpuCores")
+                        .HasColumnType("int");
+
+                    b.Property<double>("CpuPercent")
+                        .HasColumnType("double");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<double>("DiskTotalGb")
+                        .HasColumnType("double");
+
+                    b.Property<double>("DiskUsedGb")
+                        .HasColumnType("double");
+
+                    b.Property<double>("Load1")
+                        .HasColumnType("double");
+
+                    b.Property<double>("Load15")
+                        .HasColumnType("double");
+
+                    b.Property<double>("Load5")
+                        .HasColumnType("double");
+
+                    b.Property<long>("MemoryTotalMb")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("MemoryUsedMb")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("ProcessCount")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ResolutionMinutes")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ServerId")
+                        .HasColumnType("int");
+
+                    b.Property<long>("SwapTotalMb")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("SwapUsedMb")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<long>("UptimeSeconds")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ResolutionMinutes", "Bucket");
+
+                    b.HasIndex("ServerId", "ResolutionMinutes", "Bucket")
+                        .IsUnique();
+
+                    b.ToTable("ServerMetricSamples");
+                });
+
             modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerUpdatePolicy", b =>
                 {
                     b.Property<int>("Id")
@@ -5206,6 +5283,17 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                         .OnDelete(DeleteBehavior.Restrict);
 
                     b.Navigation("Owner");
+                });
+
+            modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerMetricSample", b =>
+                {
+                    b.HasOne("InfraOrgIt.Api.Infrastructure.Persistence.Entities.Server", "Server")
+                        .WithMany()
+                        .HasForeignKey("ServerId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Server");
                 });
 
             modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.TunnelService", b =>
