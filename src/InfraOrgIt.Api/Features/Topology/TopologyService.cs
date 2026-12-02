@@ -90,6 +90,8 @@ public sealed class TopologyService(InfraOrgItDbContext db)
                                         version.Id,
                                         version.Application!.Name,
                                         version.VersionNumber,
+                                        version.Application!.Type,
+                                        sa.Runtime,
                                         sa.ExposedPort,
                                         projects);
                                 }).ToList();

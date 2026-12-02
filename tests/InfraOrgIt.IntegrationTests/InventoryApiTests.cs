@@ -2097,6 +2097,8 @@ public sealed class InventoryApiTests : IAsyncLifetime
         Assert.Equal(1, providers.GetArrayLength());
         var servers = providers[0].GetProperty("environments")[0].GetProperty("servers");
         Assert.Equal(2, servers.GetArrayLength());
+        Assert.Contains(servers.EnumerateArray().SelectMany(s => s.GetProperty("applications").EnumerateArray()),
+            a => a.GetProperty("type").GetString() == "Backend");
         var connections = topology.GetProperty("proxyConnections");
         Assert.Equal(1, connections.GetArrayLength());
         Assert.Equal("/api", connections[0].GetProperty("routes")[0].GetProperty("route").GetString());

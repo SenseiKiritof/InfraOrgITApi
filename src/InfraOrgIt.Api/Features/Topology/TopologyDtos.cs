@@ -30,6 +30,8 @@ public sealed record TopologyApplicationDto(
     int ApplicationVersionId,
     string ApplicationName,
     string VersionNumber,
+    string Type,
+    string? Runtime,
     int ExposedPort,
     List<TopologyProjectDto> Projects);
 
