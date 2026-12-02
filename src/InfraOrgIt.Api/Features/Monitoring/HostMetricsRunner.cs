@@ -214,11 +214,12 @@ public sealed class HostMetricsRunner(
 public sealed class HostMetricsService(
     HostMetricsRunner runner,
     IOptions<HostMonitoringOptions> options,
+    IHostEnvironment environment,
     ILogger<HostMetricsService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!options.Value.Enabled) return;
+        if (!options.Value.Enabled || environment.IsEnvironment("Testing")) return;
         var interval = TimeSpan.FromSeconds(
             Math.Clamp(options.Value.IntervalSeconds, 15, 3600));
         try
