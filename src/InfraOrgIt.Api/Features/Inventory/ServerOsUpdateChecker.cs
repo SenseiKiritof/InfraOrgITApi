@@ -67,7 +67,7 @@ public sealed partial class ServerOsUpdateChecker(
                     return new ServerOsUpdateResult(
                         info.PrettyName, info.VersionId, null, null,
                         catalogResult?.CurrentEol, "NonLts",
-                        $"Disponibile solo {toolTarget} (non-LTS)", checkedAt);
+                        $"Nessun upgrade LTS disponibile; {toolTarget} è solo non-LTS", checkedAt);
                 }
             }
             if (catalogResult is null && target is null)

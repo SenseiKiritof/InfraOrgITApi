@@ -68,14 +68,15 @@ public sealed class StandaloneDataTransferTests : IAsyncLifetime
             };
             db.ProviderEnvironments.Add(providerEnvironment);
             await db.SaveChangesAsync();
-            db.Servers.Add(new Server
+            var server = new Server
             {
                 ProviderEnvironmentId = providerEnvironment.Id,
                 Name = "prd-app-01",
                 IpAddress = "10.0.0.10",
                 Hostname = "prd-app-01.acme.example",
                 SshPort = 22,
-            });
+            };
+            db.Servers.Add(server);
             db.ApplicationTypes.Add(new ApplicationType
             {
                 Name = "Apache",
@@ -83,12 +84,35 @@ public sealed class StandaloneDataTransferTests : IAsyncLifetime
                 SortOrder = 130,
             });
             await db.SaveChangesAsync();
-            db.Applications.Add(new Application
+            var application = new Application
             {
                 Name = "edge-proxy",
                 BasePath = "/edge",
                 ListeningOnPort = 80,
                 Type = "Apache",
+            };
+            db.Applications.Add(application);
+            await db.SaveChangesAsync();
+            var version = new ApplicationVersion
+            {
+                ApplicationId = application.Id,
+                VersionNumber = "1.0.0",
+            };
+            db.ApplicationVersions.Add(version);
+            await db.SaveChangesAsync();
+            var deployment = new ServerApplication
+            {
+                ServerId = server.Id,
+                ApplicationVersionId = version.Id,
+                ExposedPort = 80,
+            };
+            db.ServerApplications.Add(deployment);
+            await db.SaveChangesAsync();
+            db.ServerApplicationDependencies.Add(new ServerApplicationDependency
+            {
+                SourceServerApplicationId = deployment.Id,
+                Url = "https://app.example.test/api",
+                Description = "Catalog API",
             });
             await db.SaveChangesAsync();
         }
@@ -134,6 +158,9 @@ public sealed class StandaloneDataTransferTests : IAsyncLifetime
         Assert.Equal(16, await targetDb.ApplicationTypes.CountAsync());
         Assert.True(await targetDb.ApplicationTypes.AnyAsync(x => x.Name == "Apache"));
         Assert.Equal("Apache", (await targetDb.Applications.SingleAsync()).Type);
+        var dependency = await targetDb.ServerApplicationDependencies.SingleAsync();
+        Assert.Equal("https://app.example.test/api", dependency.Url);
+        Assert.Equal((await targetDb.ServerApplications.SingleAsync()).Id, dependency.SourceServerApplicationId);
     }
 
     [Fact]

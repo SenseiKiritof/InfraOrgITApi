@@ -64,7 +64,7 @@ public sealed class EndOfLifeCatalog(
         var target = candidates.FirstOrDefault();
         string? detail = null;
         if (target is null && ltsOnly && newer.Count > 0)
-            detail = $"Disponibile solo {newer[0].Cycle} (non-LTS)";
+            detail = $"Nessun upgrade LTS disponibile; {newer[0].Cycle} è solo non-LTS";
         return new OsCatalogResult(
             product,
             target?.Cycle,

@@ -1819,6 +1819,13 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
                     b.Property<int>("EntityId")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("EntityKey")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("");
+
                     b.Property<double?>("Height")
                         .HasColumnType("REAL");
 
@@ -1845,12 +1852,12 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
 
                     b.HasKey("Id");
 
-                    b.HasIndex("DiagramId", "NodeType", "EntityId")
+                    b.HasIndex("DiagramId", "NodeType", "EntityId", "EntityKey")
                         .IsUnique();
 
                     b.ToTable("DiagramNodes", t =>
                         {
-                            t.HasCheckConstraint("CK_DiagramNodes_NodeType", "`NodeType` IN ('Provider','ProviderEnvironment','Server','ServerApplication')");
+                            t.HasCheckConstraint("CK_DiagramNodes_NodeType", "`NodeType` IN ('Provider','ProviderEnvironment','Server','ServerApplication','VirtualHost')");
                         });
                 });
 
@@ -3962,6 +3969,42 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
                         });
                 });
 
+            modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerApplicationDependency", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<string>("Description")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("SourceServerApplicationId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<string>("Url")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SourceServerApplicationId", "Url")
+                        .IsUnique();
+
+                    b.ToTable("ServerApplicationDependencies");
+                });
+
             modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerCredential", b =>
                 {
                     b.Property<int>("Id")
@@ -5140,6 +5183,17 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
                     b.Navigation("ProxyRoute");
 
                     b.Navigation("Server");
+                });
+
+            modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerApplicationDependency", b =>
+                {
+                    b.HasOne("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerApplication", "SourceServerApplication")
+                        .WithMany()
+                        .HasForeignKey("SourceServerApplicationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("SourceServerApplication");
                 });
 
             modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.ServerCredential", b =>

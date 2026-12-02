@@ -2,7 +2,9 @@ namespace InfraOrgIt.Api.Features.Topology;
 
 public sealed record TopologyDto(
     List<TopologyProviderDto> Providers,
-    List<TopologyProxyConnectionDto> ProxyConnections);
+    List<TopologyProxyConnectionDto> ProxyConnections,
+    List<TopologyVirtualHostDto> VirtualHosts,
+    List<TopologyDependencyDto> Dependencies);
 
 public sealed record TopologyProviderDto(
     int Id,
@@ -30,6 +32,8 @@ public sealed record TopologyApplicationDto(
     int ApplicationVersionId,
     string ApplicationName,
     string VersionNumber,
+    string Type,
+    string? Runtime,
     int ExposedPort,
     List<TopologyProjectDto> Projects);
 
@@ -51,6 +55,21 @@ public sealed record TopologyProxyRouteDto(
     string? VirtualHost,
     int? ListenPort);
 
+public sealed record TopologyVirtualHostDto(
+    int EnvironmentId,
+    string Host,
+    List<int> EntryServerIds);
+
+public sealed record TopologyDependencyDto(
+    int Id,
+    int SourceServerApplicationId,
+    string Url,
+    string? Description,
+    string? Host,
+    int? HostEnvironmentId,
+    int? TargetServerApplicationId,
+    List<int> ProxyRouteIds);
+
 public sealed record TopologyFilter(int? ProviderId, int? EnvironmentId, int? ProjectId);
 
 public sealed record DeletePreviewDto(
@@ -67,7 +86,8 @@ public enum DiagramNodeType
     Provider,
     ProviderEnvironment,
     Server,
-    ServerApplication
+    ServerApplication,
+    VirtualHost
 }
 
 public enum DiagramScopeType

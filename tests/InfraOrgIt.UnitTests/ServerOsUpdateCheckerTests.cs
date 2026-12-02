@@ -38,7 +38,7 @@ public sealed class ServerOsUpdateCheckerTests
     {
         var checker = Checker(
             new OsCatalogResult("ubuntu", null, false, null,
-                "Disponibile solo 25.10 (non-LTS)"),
+                "Nessun upgrade LTS disponibile; 25.10 è solo non-LTS"),
             Output.Replace("26.04 LTS", "25.10"));
         var result = await checker.CheckAsync(new Server { Id = 1 }, true,
             CancellationToken.None);

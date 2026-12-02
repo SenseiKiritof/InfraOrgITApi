@@ -20,6 +20,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<ProviderEnvironment> ProviderEnvironments => Set<ProviderEnvironment>();
     public DbSet<Server> Servers => Set<Server>();
     public DbSet<ServerApplication> ServerApplications => Set<ServerApplication>();
+    public DbSet<ServerApplicationDependency> ServerApplicationDependencies => Set<ServerApplicationDependency>();
     public DbSet<HaproxyInstance> HaproxyInstances => Set<HaproxyInstance>();
     public DbSet<HaproxyCluster> HaproxyClusters => Set<HaproxyCluster>();
     public DbSet<HaproxyRouteSnapshot> HaproxyRouteSnapshots => Set<HaproxyRouteSnapshot>();
@@ -217,6 +218,15 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => x.ProxyRouteId).IsUnique();
             e.HasOne(x => x.ProxyRoute).WithMany()
                 .HasForeignKey(x => x.ProxyRouteId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<ServerApplicationDependency>(e =>
+        {
+            e.Property(x => x.Url).HasMaxLength(500);
+            e.Property(x => x.Description).HasMaxLength(200);
+            e.HasIndex(x => new { x.SourceServerApplicationId, x.Url }).IsUnique();
+            e.HasOne(x => x.SourceServerApplication).WithMany()
+                .HasForeignKey(x => x.SourceServerApplicationId).OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<HaproxyInstance>(e =>
@@ -694,9 +704,10 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
         modelBuilder.Entity<DiagramNode>(e =>
         {
             e.Property(x => x.NodeType).HasMaxLength(30);
+            e.Property(x => x.EntityKey).HasMaxLength(200).HasDefaultValue("");
             e.ToTable(t => t.HasCheckConstraint("CK_DiagramNodes_NodeType",
-                "`NodeType` IN ('Provider','ProviderEnvironment','Server','ServerApplication')"));
-            e.HasIndex(x => new { x.DiagramId, x.NodeType, x.EntityId }).IsUnique();
+                "`NodeType` IN ('Provider','ProviderEnvironment','Server','ServerApplication','VirtualHost')"));
+            e.HasIndex(x => new { x.DiagramId, x.NodeType, x.EntityId, x.EntityKey }).IsUnique();
             e.HasOne(x => x.Diagram).WithMany(x => x.Nodes)
                 .HasForeignKey(x => x.DiagramId).OnDelete(DeleteBehavior.Cascade);
         });

@@ -683,6 +683,7 @@ CertificateEndpoints.Map(app);
 ServerUpdatePolicyEndpoints.Map(app);
 TunnelServiceEndpoints.Map(app);
 ServerApplicationsEndpoints.Map(app);
+ServerApplicationDependenciesEndpoints.Map(app);
 ApplicationsEndpoints.Map(app);
 ApplicationTypesEndpoints.Map(app);
 ApplicationEnvironmentsEndpoints.Map(app);

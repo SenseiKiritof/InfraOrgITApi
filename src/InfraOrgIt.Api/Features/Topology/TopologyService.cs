@@ -90,6 +90,8 @@ public sealed class TopologyService(InfraOrgItDbContext db)
                                         version.Id,
                                         version.Application!.Name,
                                         version.VersionNumber,
+                                        version.Application!.Type,
+                                        sa.Runtime,
                                         sa.ExposedPort,
                                         projects);
                                 }).ToList();
@@ -133,6 +135,15 @@ public sealed class TopologyService(InfraOrgItDbContext db)
             .OrderBy(x => x.Id)
             .ToListAsync(ct);
 
+        var applicationIds = servers.SelectMany(x => x.ServerApplications).Select(x => x.Id).ToList();
+        var dependencies = await db.ServerApplicationDependencies
+            .AsNoTracking()
+            .Where(x => applicationIds.Contains(x.SourceServerApplicationId))
+            .OrderBy(x => x.Id)
+            .ToListAsync(ct);
+        var (virtualHosts, resolvedDependencies) =
+            DependencyResolver.Resolve(servers, connections, dependencies);
+
         var projectsByServerId = providers
             .SelectMany(p => p.Environments)
             .SelectMany(e => e.Servers)
@@ -152,7 +163,9 @@ public sealed class TopologyService(InfraOrgItDbContext db)
                 c.Routes.OrderBy(r => r.Id).Select(r => new TopologyProxyRouteDto(
                     r.Id, r.Route, r.MappedTo, r.TargetServerApplicationId,
                     r.VirtualHost, r.ListenPort)).ToList()))
-            .ToList());
+            .ToList(),
+            virtualHosts,
+            resolvedDependencies);
     }
 
     public async Task<DeletePreviewDto> GetDeletePreviewAsync(DiagramNodeType nodeType, int id, CancellationToken ct)
@@ -270,6 +283,8 @@ public sealed class TopologyService(InfraOrgItDbContext db)
                     ?? throw Guard.NotFound("Ambiente provider", id)
                 ];
                 break;
+            case DiagramNodeType.VirtualHost:
+                throw Guard.Unprocessable("I virtual host non si eliminano dalla topologia.");
             case DiagramNodeType.Server:
                 servers =
                 [
@@ -323,6 +338,7 @@ public sealed class TopologyService(InfraOrgItDbContext db)
             .ToListAsync(ct);
 
         var removedKeys = environmentIds.Select(x => (DiagramNodeType.ProviderEnvironment, x))
+            .Concat(environmentIds.Select(x => (DiagramNodeType.VirtualHost, x)))
             .Concat(serverIds.Select(x => (DiagramNodeType.Server, x)))
             .Concat(applicationIds.Select(x => (DiagramNodeType.ServerApplication, x)))
             .ToHashSet();
