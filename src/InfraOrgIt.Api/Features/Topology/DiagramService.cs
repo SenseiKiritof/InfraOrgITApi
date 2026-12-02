@@ -106,7 +106,7 @@ public sealed class DiagramService(
             ToDto(diagram),
             model,
             diagram.Nodes
-                .Where(x => inScope.Keys.Contains((x.NodeType, x.EntityId)))
+                .Where(x => inScope.Keys.Contains((x.NodeType, x.EntityId, x.EntityKey)))
                 .OrderBy(x => x.Id)
                 .Select(ToDto)
                 .ToList(),
@@ -160,14 +160,20 @@ public sealed class DiagramService(
         foreach (var incoming in nodes ?? [])
         {
             var nodeType = Guard.Enum<DiagramNodeType>(incoming.NodeType, "NodeType");
-            if (!inScope.Keys.Contains((nodeType, incoming.EntityId)))
+            var entityKey = Guard.Text(incoming.EntityKey, "EntityKey", 200, required: false)
+                .ToLowerInvariant();
+            if (entityKey.Length != 0 && nodeType != nameof(DiagramNodeType.VirtualHost))
+                throw Guard.Unprocessable("EntityKey è ammesso solo per i nodi VirtualHost.");
+            if (!inScope.Keys.Contains((nodeType, incoming.EntityId, entityKey)))
                 continue;
 
             if (!double.IsFinite(incoming.X) || !double.IsFinite(incoming.Y))
                 throw Guard.Unprocessable("Coordinate del nodo non valide.");
 
             var existing = diagram.Nodes
-                .FirstOrDefault(x => x.NodeType == nodeType && x.EntityId == incoming.EntityId);
+                .FirstOrDefault(x => x.NodeType == nodeType &&
+                                     x.EntityId == incoming.EntityId &&
+                                     x.EntityKey == entityKey);
             if (existing is null)
             {
                 diagram.Nodes.Add(new DiagramNode
@@ -175,6 +181,7 @@ public sealed class DiagramService(
                     DiagramId = diagram.Id,
                     NodeType = nodeType,
                     EntityId = incoming.EntityId,
+                    EntityKey = entityKey,
                     X = incoming.X,
                     Y = incoming.Y,
                     Width = incoming.Width,
@@ -246,7 +253,7 @@ public sealed class DiagramService(
         diagram.Version);
 
     public static DiagramNodeDto ToDto(DiagramNode node) => new(
-        node.NodeType, node.EntityId, node.X, node.Y, node.Width, node.Height, node.Collapsed);
+        node.NodeType, node.EntityId, node.X, node.Y, node.Width, node.Height, node.Collapsed, node.EntityKey);
 
     public static DiagramEdgeDto ToDto(DiagramEdge edge) => new(
         edge.ProxyConnectionId,
@@ -268,27 +275,32 @@ public sealed class DiagramService(
             EntityOf(nameof(DiagramScopeType.Project)));
     }
 
-    private static (HashSet<(string, int)> Keys, Func<int, string, int, bool> HasEdge) InScope(TopologyDto model)
+    private static (HashSet<(string, int, string)> Keys, Func<int, string, int, bool> HasEdge) InScope(TopologyDto model)
     {
-        var keys = new HashSet<(string, int)>();
+        var keys = new HashSet<(string, int, string)>();
         foreach (var provider in model.Providers)
         {
-            keys.Add((nameof(DiagramNodeType.Provider), provider.Id));
+            keys.Add((nameof(DiagramNodeType.Provider), provider.Id, ""));
             foreach (var environment in provider.Environments)
             {
-                keys.Add((nameof(DiagramNodeType.ProviderEnvironment), environment.Id));
+                keys.Add((nameof(DiagramNodeType.ProviderEnvironment), environment.Id, ""));
                 foreach (var server in environment.Servers)
                 {
-                    keys.Add((nameof(DiagramNodeType.Server), server.Id));
+                    keys.Add((nameof(DiagramNodeType.Server), server.Id, ""));
                     foreach (var application in server.Applications)
-                        keys.Add((nameof(DiagramNodeType.ServerApplication), application.Id));
+                        keys.Add((nameof(DiagramNodeType.ServerApplication), application.Id, ""));
                 }
             }
         }
+        foreach (var virtualHost in model.VirtualHosts)
+            keys.Add((nameof(DiagramNodeType.VirtualHost), virtualHost.EnvironmentId, virtualHost.Host));
 
+        // Edges are keyed on proxy connections: a virtual host is never an edge target.
         var connectionIds = model.ProxyConnections.Select(x => x.Id).ToHashSet();
         return (keys, (connectionId, targetType, targetId) =>
-            connectionIds.Contains(connectionId) && keys.Contains((targetType, targetId)));
+            connectionIds.Contains(connectionId) &&
+            targetType != nameof(DiagramNodeType.VirtualHost) &&
+            keys.Contains((targetType, targetId, "")));
     }
 }
 
@@ -319,7 +331,8 @@ public sealed record DiagramNodeInput(
     double Y,
     double? Width,
     double? Height,
-    bool Collapsed);
+    bool Collapsed,
+    string? EntityKey = null);
 
 public sealed record DiagramNodeDto(
     string NodeType,
@@ -328,7 +341,8 @@ public sealed record DiagramNodeDto(
     double Y,
     double? Width,
     double? Height,
-    bool Collapsed);
+    bool Collapsed,
+    string EntityKey);
 
 public sealed record DiagramEdgeInput(
     int ProxyConnectionId,

@@ -5,6 +5,7 @@ public sealed class DiagramNode : EntityBase
     public int DiagramId { get; set; }
     public string NodeType { get; set; } = "Provider";
     public int EntityId { get; set; }
+    public string EntityKey { get; set; } = "";
     public double X { get; set; }
     public double Y { get; set; }
     public double? Width { get; set; }

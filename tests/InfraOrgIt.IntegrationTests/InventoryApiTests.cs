@@ -2618,6 +2618,276 @@ public sealed class InventoryApiTests : IAsyncLifetime
         Assert.Contains("senza provider", error.Message);
     }
 
+    [Fact]
+    public async Task Server_application_dependencies_crud_and_validation()
+    {
+        using var admin = await ClientForAsync("dep.system", systemAdmin: true);
+        using var envAdmin = await ClientForAsync("dep.env");
+        using var viewer = await ClientForAsync("dep.viewer");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync("dep-" + suffix);
+        var catalog = await SeedCatalogAsync(seeded.ServerId, "dep-" + suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "dep.env", "ServerAdmin", envAdmin);
+        const string url = "/api/server-application-dependencies";
+        var body = new
+        {
+            sourceServerApplicationId = catalog.DeployId,
+            url = " https://app.example.test/api ",
+            description = "Catalog API"
+        };
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(viewer, HttpMethod.Post, url, body)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(admin, HttpMethod.Post, url, body)).StatusCode);
+
+        var created = await ReadAsync(await SendAsync(envAdmin, HttpMethod.Post, url, body));
+        var id = created.GetProperty("id").GetInt32();
+        Assert.Equal(catalog.DeployId, created.GetProperty("sourceServerApplicationId").GetInt32());
+        Assert.Equal("https://app.example.test/api", created.GetProperty("url").GetString());
+        Assert.Equal("Catalog API", created.GetProperty("description").GetString());
+
+        Assert.Equal(HttpStatusCode.Conflict, (await SendAsync(envAdmin, HttpMethod.Post, url, body)).StatusCode);
+
+        foreach (var invalid in new[]
+                 {
+                     "ftp://app.example.test/files",
+                     "https://user:secret@app.example.test/api",
+                     "https://app.example.test/api?debug=1",
+                     "https://app.example.test/api#top",
+                     "/relative/path",
+                     "",
+                     "https://app.example.test/" + new string('a', 500)
+                 })
+        {
+            var rejected = await SendAsync(envAdmin, HttpMethod.Post, url,
+                new { sourceServerApplicationId = catalog.DeployId, url = invalid });
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        }
+        var longDescription = await SendAsync(envAdmin, HttpMethod.Post, url, new
+        {
+            sourceServerApplicationId = catalog.DeployId,
+            url = "https://other.example.test/",
+            description = new string('d', 201)
+        });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, longDescription.StatusCode);
+        var missingSource = await SendAsync(envAdmin, HttpMethod.Post, url,
+            new { sourceServerApplicationId = 987654, url = "https://other.example.test/" });
+        Assert.Equal(HttpStatusCode.NotFound, missingSource.StatusCode);
+
+        var listed = await ReadAsync(await viewer.GetAsync($"{url}?serverApplicationId={catalog.DeployId}"));
+        Assert.Equal(1, listed.GetProperty("total").GetInt32());
+
+        var updated = await SendAsync(envAdmin, HttpMethod.Put, $"{url}/{id}", new
+        {
+            sourceServerApplicationId = catalog.DeployId,
+            url = "http://app.example.test:8080/v2"
+        });
+        Assert.Equal(HttpStatusCode.NoContent, updated.StatusCode);
+        var read = await ReadAsync(await viewer.GetAsync($"{url}/{id}"));
+        Assert.Equal("http://app.example.test:8080/v2", read.GetProperty("url").GetString());
+        Assert.Equal(JsonValueKind.Null, read.GetProperty("description").ValueKind);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(viewer, HttpMethod.Delete, $"{url}/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(envAdmin, HttpMethod.Delete, $"{url}/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"{url}/{id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Topology_resolves_dependencies_through_virtual_hosts()
+    {
+        using var admin = await ClientForAsync("dep.topology", systemAdmin: true);
+        var seeded = await SeedDependencyTopologyAsync();
+
+        var topology = await ReadAsync(await admin.GetAsync($"/api/topology?providerId={seeded.ProviderId}"));
+
+        var virtualHost = Assert.Single(topology.GetProperty("virtualHosts").EnumerateArray(),
+            x => x.GetProperty("host").GetString() == "app.example.test");
+        Assert.Equal(seeded.ProviderEnvironmentId, virtualHost.GetProperty("environmentId").GetInt32());
+        Assert.Equal([seeded.EdgeServerId],
+            virtualHost.GetProperty("entryServerIds").EnumerateArray().Select(x => x.GetInt32()));
+        Assert.Contains(topology.GetProperty("virtualHosts").EnumerateArray(), x =>
+            x.GetProperty("host").GetString() == "partner.example.test" &&
+            x.GetProperty("entryServerIds").GetArrayLength() == 0);
+
+        var dependencies = topology.GetProperty("dependencies").EnumerateArray()
+            .ToDictionary(x => x.GetProperty("url").GetString()!);
+        Assert.Equal(4, dependencies.Count);
+
+        var sys = dependencies["https://app.example.test/sys/api"];
+        Assert.Equal(seeded.SysAppId, sys.GetProperty("targetServerApplicationId").GetInt32());
+        Assert.Equal([seeded.SysRouteId], RouteIds(sys));
+        Assert.Equal(seeded.ProviderEnvironmentId, sys.GetProperty("hostEnvironmentId").GetInt32());
+
+        var chained = dependencies["https://app.example.test/sysx"];
+        Assert.Equal(seeded.RootAppId, chained.GetProperty("targetServerApplicationId").GetInt32());
+        Assert.Equal([seeded.EdgeRootRouteId, seeded.InternalRouteId], RouteIds(chained));
+
+        var direct = dependencies["http://10.0.0.3:9090/status"];
+        Assert.Equal(seeded.SysAppId, direct.GetProperty("targetServerApplicationId").GetInt32());
+        Assert.Equal(JsonValueKind.Null, direct.GetProperty("host").ValueKind);
+
+        var external = dependencies["https://partner.example.test/api"];
+        Assert.Equal("partner.example.test", external.GetProperty("host").GetString());
+        Assert.Equal(seeded.ProviderEnvironmentId, external.GetProperty("hostEnvironmentId").GetInt32());
+        Assert.Equal(JsonValueKind.Null, external.GetProperty("targetServerApplicationId").ValueKind);
+
+        static List<int> RouteIds(JsonElement dependency) =>
+            dependency.GetProperty("proxyRouteIds").EnumerateArray().Select(x => x.GetInt32()).ToList();
+    }
+
+    [Fact]
+    public async Task Diagram_saves_virtual_host_nodes_and_drops_virtual_host_edges()
+    {
+        using var admin = await ClientForAsync("dep.diagram", systemAdmin: true);
+        var seeded = await SeedDependencyTopologyAsync();
+
+        var diagram = await ReadAsync(await SendAsync(admin, HttpMethod.Post, "/api/diagrams", new
+        {
+            name = "Virtual hosts " + Guid.NewGuid().ToString("N")[..8],
+            scopeItems = new[] { new { scopeType = "Provider", entityId = seeded.ProviderId } }
+        }));
+        var diagramId = diagram.GetProperty("id").GetInt32();
+
+        var nodes = await SendAsync(admin, HttpMethod.Put, $"/api/diagrams/{diagramId}/nodes", new object[]
+        {
+            new { nodeType = "Server", entityId = seeded.EdgeServerId, x = 0, y = 0, collapsed = false },
+            new
+            {
+                nodeType = "VirtualHost", entityId = seeded.ProviderEnvironmentId,
+                entityKey = " APP.Example.Test ", x = 120, y = 40, collapsed = false
+            },
+            new
+            {
+                nodeType = "VirtualHost", entityId = seeded.ProviderEnvironmentId,
+                entityKey = "partner.example.test", x = 240, y = 40, collapsed = false
+            },
+            new
+            {
+                nodeType = "VirtualHost", entityId = seeded.ProviderEnvironmentId,
+                entityKey = "unknown.example.test", x = 360, y = 40, collapsed = false
+            }
+        });
+        Assert.Equal(HttpStatusCode.NoContent, nodes.StatusCode);
+
+        var moved = await SendAsync(admin, HttpMethod.Put, $"/api/diagrams/{diagramId}/nodes", new object[]
+        {
+            new
+            {
+                nodeType = "VirtualHost", entityId = seeded.ProviderEnvironmentId,
+                entityKey = "app.example.test", x = 150, y = 45, collapsed = true
+            }
+        });
+        Assert.Equal(HttpStatusCode.NoContent, moved.StatusCode);
+
+        var keyOnServer = await SendAsync(admin, HttpMethod.Put, $"/api/diagrams/{diagramId}/nodes", new object[]
+        {
+            new { nodeType = "Server", entityId = seeded.EdgeServerId, entityKey = "x", x = 0, y = 0, collapsed = false }
+        });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, keyOnServer.StatusCode);
+
+        var edges = await SendAsync(admin, HttpMethod.Put, $"/api/diagrams/{diagramId}/edges", new object[]
+        {
+            new
+            {
+                proxyConnectionId = seeded.EdgeConnectionId,
+                targetNodeType = "VirtualHost",
+                targetEntityId = seeded.ProviderEnvironmentId
+            }
+        });
+        Assert.Equal(HttpStatusCode.NoContent, edges.StatusCode);
+
+        var graph = await ReadAsync(await admin.GetAsync($"/api/diagrams/{diagramId}/graph"));
+        var savedNodes = graph.GetProperty("nodes").EnumerateArray().ToList();
+        Assert.Equal(3, savedNodes.Count);
+        Assert.Equal("", savedNodes.Single(x => x.GetProperty("nodeType").GetString() == "Server")
+            .GetProperty("entityKey").GetString());
+        var app = savedNodes.Single(x => x.GetProperty("entityKey").GetString() == "app.example.test");
+        Assert.Equal("VirtualHost", app.GetProperty("nodeType").GetString());
+        Assert.Equal(150, app.GetProperty("x").GetDouble());
+        Assert.True(app.GetProperty("collapsed").GetBoolean());
+        Assert.Contains(savedNodes, x => x.GetProperty("entityKey").GetString() == "partner.example.test");
+        Assert.Equal(0, graph.GetProperty("edges").GetArrayLength());
+    }
+
+    private async Task<DependencyTopology> SeedDependencyTopologyAsync()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync("vhost-" + suffix);
+        var internalId = await AddServerAsync(seeded.ProviderEnvironmentId, "vhost-internal-" + suffix);
+        var appServerId = await AddServerAsync(seeded.ProviderEnvironmentId, "vhost-app-" + suffix);
+        var root = await SeedCatalogAsync(appServerId, "vhost-root-" + suffix);
+        var caller = await SeedCatalogAsync(internalId, "vhost-caller-" + suffix);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var appServer = await db.Servers.SingleAsync(x => x.Id == appServerId);
+        appServer.IpAddress = "10.0.0.3";
+        appServer.Hostname = "app-03.example.test";
+        var sys = new ServerApplication
+        {
+            ServerId = appServerId,
+            ApplicationVersionId = root.VersionId,
+            ExposedPort = 80,
+            HostPort = 9090
+        };
+        db.ServerApplications.Add(sys);
+        var edge = new ProxyConnection
+        {
+            SourceServerId = seeded.ServerId, TargetServerId = internalId, Direction = "Outgoing"
+        };
+        var inner = new ProxyConnection
+        {
+            SourceServerId = internalId, TargetServerId = appServerId, Direction = "Outgoing"
+        };
+        db.ProxyConnections.AddRange(edge, inner);
+        await db.SaveChangesAsync();
+
+        var internalRoute = new ProxyRoute
+        {
+            ProxyConnectionId = inner.Id, Route = "/", VirtualHost = "app.example.test",
+            TargetServerApplicationId = root.DeployId
+        };
+        var edgeRoot = new ProxyRoute
+        {
+            ProxyConnectionId = edge.Id, Route = "/", VirtualHost = "App.Example.Test",
+            TargetProxyConnectionId = inner.Id
+        };
+        var edgeSys = new ProxyRoute
+        {
+            ProxyConnectionId = edge.Id, Route = "/sys", VirtualHost = "app.example.test",
+            TargetServerApplicationId = sys.Id
+        };
+        db.ProxyRoutes.AddRange(internalRoute, edgeRoot, edgeSys);
+        db.ServerApplicationDependencies.AddRange(
+            new[]
+            {
+                "https://app.example.test/sys/api",
+                "https://app.example.test/sysx",
+                "http://10.0.0.3:9090/status",
+                "https://partner.example.test/api"
+            }.Select(url => new ServerApplicationDependency
+            {
+                SourceServerApplicationId = caller.DeployId,
+                Url = url
+            }));
+        await db.SaveChangesAsync();
+
+        return new DependencyTopology(
+            seeded.ProviderId, seeded.ProviderEnvironmentId, seeded.ServerId, edge.Id,
+            root.DeployId, sys.Id, edgeRoot.Id, edgeSys.Id, internalRoute.Id);
+    }
+
+    private sealed record DependencyTopology(
+        int ProviderId,
+        int ProviderEnvironmentId,
+        int EdgeServerId,
+        int EdgeConnectionId,
+        int RootAppId,
+        int SysAppId,
+        int EdgeRootRouteId,
+        int SysRouteId,
+        int InternalRouteId);
+
     private async Task<SeededEnvironment> SeedEnvironmentAsync(string suffix)
     {
         using var scope = _factory.Services.CreateScope();

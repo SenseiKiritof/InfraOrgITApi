@@ -65,6 +65,8 @@ public static class DataTransferEndpoints
                 .OrderBy(x => x.Id).ToListAsync(ct),
             ServerApplications = await db.ServerApplications.AsNoTracking()
                 .OrderBy(x => x.Id).ToListAsync(ct),
+            ServerApplicationDependencies = await db.ServerApplicationDependencies.AsNoTracking()
+                .OrderBy(x => x.Id).ToListAsync(ct),
             Projects = await db.Projects.AsNoTracking().OrderBy(x => x.Id).ToListAsync(ct),
             ApplicationProjects = await db.Set<ApplicationProject>().AsNoTracking()
                 .OrderBy(x => x.ApplicationsId).ThenBy(x => x.ProjectsId).ToListAsync(ct),
@@ -412,6 +414,7 @@ public static class DataTransferEndpoints
         db.ProxyConnections.AddRange(data.ProxyConnections);
         await db.SaveChangesAsync(ct);
         db.ProxyRoutes.AddRange(data.ProxyRoutes);
+        db.ServerApplicationDependencies.AddRange(data.ServerApplicationDependencies);
         await db.SaveChangesAsync(ct);
         foreach (var application in data.ServerApplications)
         {
@@ -476,6 +479,9 @@ public static class DataTransferEndpoints
                 !data.Servers.Any(s => s.Id == x.ServerId) ||
                 !data.ApplicationVersions.Any(v => v.Id == x.ApplicationVersionId)))
             throw Guard.Unprocessable("Deployment con riferimenti mancanti nel file di import.");
+        if (data.ServerApplicationDependencies.Any(x =>
+                !data.ServerApplications.Any(a => a.Id == x.SourceServerApplicationId)))
+            throw Guard.Unprocessable("Dipendenza con deployment mancante nel file di import.");
         if (data.ApplicationProjects.Any(x =>
                 !data.Applications.Any(a => a.Id == x.ApplicationsId) ||
                 !data.Projects.Any(p => p.Id == x.ProjectsId)))
@@ -506,7 +512,8 @@ public static class DataTransferEndpoints
         data.ApplicationTypes.Count +
         data.ProviderEnvironments.Count + data.Servers.Count +
         data.Applications.Count + data.ApplicationVersions.Count +
-        data.ServerApplications.Count + data.Projects.Count +
+        data.ServerApplications.Count + data.ServerApplicationDependencies.Count +
+        data.Projects.Count +
         data.ProxyConnections.Count + data.ProxyRoutes.Count +
         data.TunnelServices.Count + data.Diagrams.Count + refs.Count;
 
@@ -522,6 +529,7 @@ public static class DataTransferEndpoints
         await db.ApplicationVersionApis.CountAsync(ct) +
         await db.ApplicationApiQueryParams.CountAsync(ct) +
         await db.ServerApplications.CountAsync(ct) +
+        await db.ServerApplicationDependencies.CountAsync(ct) +
         await db.Projects.CountAsync(ct) +
         await db.Set<ApplicationProject>().CountAsync(ct) +
         await db.ProxyConnections.CountAsync(ct) +
@@ -564,6 +572,7 @@ public sealed class InventoryData
     public List<ApplicationVersionApi> ApplicationVersionApis { get; set; } = [];
     public List<ApplicationApiQueryParam> ApplicationApiQueryParams { get; set; } = [];
     public List<ServerApplication> ServerApplications { get; set; } = [];
+    public List<ServerApplicationDependency> ServerApplicationDependencies { get; set; } = [];
     public List<Project> Projects { get; set; } = [];
     public List<ApplicationProject> ApplicationProjects { get; set; } = [];
     public List<ProxyConnection> ProxyConnections { get; set; } = [];
