@@ -18,6 +18,7 @@ public static class EnvironmentDefinitionsEndpoints
         group.MapGet("/{id:int}", GetAsync);
         group.MapPost("", CreateAsync);
         group.MapPut("/{id:int}", UpdateAsync);
+        group.MapDelete("/{id:int}", DeleteAsync);
     }
 
     private static async Task<IResult> ListAsync(
@@ -98,6 +99,22 @@ public static class EnvironmentDefinitionsEndpoints
 
         entity.Name = name;
         entity.Description = description;
+        await db.SaveChangesAsync(ct);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> DeleteAsync(
+        int id,
+        ClaimsPrincipal user,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        EnvironmentAccessService.RequireSystemAdmin(user);
+        var entity = await db.EnvironmentDefinitions
+                         .SingleOrDefaultAsync(x => x.Id == id, ct)
+                     ?? throw Guard.NotFound("Ambiente", id);
+
+        db.EnvironmentDefinitions.Remove(entity);
         await db.SaveChangesAsync(ct);
         return Results.NoContent();
     }
