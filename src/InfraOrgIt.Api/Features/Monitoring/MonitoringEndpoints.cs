@@ -78,6 +78,7 @@ public static class MonitoringEndpoints
             items.Add(new MonitoringServerDto(
                 server.Id,
                 server.Name,
+                server.IpAddress,
                 server.ProviderEnvironment?.Label ?? "",
                 status,
                 snapshot?.Issues ?? [],
@@ -241,6 +242,7 @@ public sealed record MonitoringTotalsDto(
 public sealed record MonitoringServerDto(
     int Id,
     string Name,
+    string IpAddress,
     string Environment,
     string Status,
     IReadOnlyList<string> Issues,
