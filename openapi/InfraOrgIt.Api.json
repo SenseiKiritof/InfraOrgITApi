@@ -2452,6 +2452,24 @@
         ]
       }
     },
+    "/api/certificates/inspect": {
+      "post": {
+        "tags": [
+          "CertificateEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
     "/api/certificates/import": {
       "post": {
         "tags": [

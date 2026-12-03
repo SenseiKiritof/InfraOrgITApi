@@ -39,6 +39,7 @@ public static class CertificateEndpoints
         group.MapPost("/acme/orders/{id:int}/cancel", AcmeCancelAsync)
             .RequireRateLimiting("certificates");
         group.MapGet("/{id:int}", DetailAsync);
+        group.MapPost("/inspect", InspectAsync).RequireRateLimiting("certificates");
         group.MapPost("/import", ImportAsync).RequireRateLimiting("certificates");
         group.MapPost("/generate", GenerateAsync).RequireRateLimiting("certificates");
         group.MapPost("/refresh", RefreshAsync).RequireRateLimiting("certificates");
@@ -246,6 +247,114 @@ public static class CertificateEndpoints
     {
         var detail = await BuildDetailAsync(db, id, ct);
         return detail is null ? throw Guard.NotFound("Certificato", id) : Results.Ok(detail);
+    }
+
+    private static async Task<IResult> InspectAsync(
+        HttpRequest request,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        if (!request.HasFormContentType)
+            throw new ApiException(StatusCodes.Status400BadRequest, "bad_request",
+                "La richiesta deve essere multipart/form-data.");
+
+        if (request.ContentLength is > MaxImportBytes)
+            throw Guard.Unprocessable(
+                $"L'import supera il limite di {MaxImportBytes} byte.");
+
+        var form = await request.ReadFormAsync(ct);
+
+        if (form.Files.Count > MaxImportFiles)
+            throw Guard.Unprocessable(
+                $"Un import può contenere al massimo {MaxImportFiles} file.");
+        if (form.Files.Sum(x => x.Length) > MaxImportBytes)
+            throw Guard.Unprocessable(
+                $"L'import supera il limite di {MaxImportBytes} byte.");
+        var textBytes = Encoding.UTF8.GetByteCount(form["pem"].ToString()) +
+                        Encoding.UTF8.GetByteCount(form["privateKey"].ToString());
+        if (textBytes > MaxImportBytes)
+            throw Guard.Unprocessable(
+                $"L'import supera il limite di {MaxImportBytes} byte.");
+
+        var certificateParts = new List<string>();
+        var keyParts = new List<string>();
+        foreach (var file in form.Files)
+        {
+            var content = await ReadUploadAsync(file, ct);
+            if (IsKeyField(file.Name))
+                keyParts.Add(content);
+            else
+                certificateParts.Add(content);
+        }
+
+        var pemField = form["pem"].ToString();
+        if (!string.IsNullOrWhiteSpace(pemField)) certificateParts.Add(pemField);
+        var keyField = form["privateKey"].ToString();
+        if (!string.IsNullOrWhiteSpace(keyField)) keyParts.Add(keyField);
+
+        var allPem = string.Join('\n', certificateParts.Concat(keyParts));
+        if (string.IsNullOrWhiteSpace(allPem) ||
+            CertificateProbe.ExtractPemBlocks(allPem).Count == 0)
+            throw Guard.Unprocessable("Il PEM non contiene un certificato.");
+
+        var certificates = CertificateProbe.ParsePem(allPem);
+        if (certificates.Count == 0)
+            throw Guard.Unprocessable("Il PEM non è un certificato leggibile.");
+
+        var leaf = certificates[0];
+
+        var keyPem = keyParts
+            .Select(CertificateKeyMaterial.ExtractPrivateKeyPem)
+            .FirstOrDefault(x => x is not null)
+            ?? CertificateKeyMaterial.ExtractPrivateKeyPem(allPem);
+
+        var hasPrivateKey = keyPem is not null;
+        var privateKeyMatches = false;
+        string? privateKeyError = null;
+        if (keyPem is not null)
+        {
+            if (CertificateKeyMaterial.TryCreateWithKey(
+                    CertificateKeyMaterial.PublicPem(certificates), keyPem,
+                    out var withKey, out var keyError))
+            {
+                privateKeyMatches = true;
+                withKey?.Dispose();
+            }
+            else
+            {
+                privateKeyError = keyError ?? "Chiave privata non valida.";
+            }
+        }
+
+        var sanExtension = leaf.Extensions
+            .OfType<X509SubjectAlternativeNameExtension>()
+            .FirstOrDefault();
+        var suggestedHost = sanExtension?.EnumerateDnsNames()
+            .Select(CertificateProbe.NormalizeHost)
+            .FirstOrDefault(x => x is not null)
+            ?? CertificateProbe.NormalizeHost(CertificateName(leaf));
+
+        var suggestedName = CertificateNames.Sanitized(CertificateName(leaf))
+            ?? CertificateNames.Sanitized(suggestedHost)
+            ?? "Certificato";
+
+        return Results.Ok(new CertificateInspectionDto(
+            CertificateProbe.Clip(leaf.Subject, 500) ?? "",
+            CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
+            CertificateProbe.Clip(leaf.SerialNumber, 100) ?? "",
+            CertificateProbe.ThumbprintOf(leaf),
+            leaf.NotBefore.ToUniversalTime(),
+            leaf.NotAfter.ToUniversalTime(),
+            CertificateProbe.Clip(CertificateProbe.DnsNames(leaf), 1000) ?? "",
+            CertificateProbe.KeyAlgorithmOf(leaf),
+            suggestedName,
+            suggestedHost,
+            hasPrivateKey,
+            privateKeyMatches,
+            privateKeyError));
     }
 
     private static async Task<IResult> ImportAsync(
@@ -1443,3 +1552,18 @@ public sealed record CertificateKeyExportInput(string? Reason);
 public sealed record CertificateKeyExportTokenDto(string Token, DateTime ExpiresAtUtc);
 
 public sealed record CertificateRefreshResult(bool Started);
+
+public sealed record CertificateInspectionDto(
+    string Subject,
+    string Issuer,
+    string SerialNumber,
+    string Thumbprint,
+    DateTime NotBefore,
+    DateTime NotAfter,
+    string SubjectAlternativeNames,
+    string KeyAlgorithm,
+    string SuggestedName,
+    string? SuggestedHost,
+    bool HasPrivateKey,
+    bool PrivateKeyMatches,
+    string? PrivateKeyError);
