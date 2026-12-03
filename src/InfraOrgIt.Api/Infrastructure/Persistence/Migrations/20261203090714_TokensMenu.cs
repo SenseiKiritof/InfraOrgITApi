@@ -1,0 +1,29 @@
+﻿using System;
+using Microsoft.EntityFrameworkCore.Migrations;
+
+#nullable disable
+
+namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
+{
+    /// <inheritdoc />
+    public partial class TokensMenu : Migration
+    {
+        /// <inheritdoc />
+        protected override void Up(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.InsertData(
+                table: "Menus",
+                columns: new[] { "Id", "CreatedAt", "HideBackButton", "IsActive", "IsVisible", "Name", "Order", "ParentId", "Path", "UpdatedAt", "Version" },
+                values: new object[] { 29, new DateTime(2026, 12, 3, 0, 0, 0, 0, DateTimeKind.Utc), true, true, true, "Token API", 95, null, "/tokens", new DateTime(2026, 12, 3, 0, 0, 0, 0, DateTimeKind.Utc), 0 });
+        }
+
+        /// <inheritdoc />
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.DeleteData(
+                table: "Menus",
+                keyColumn: "Id",
+                keyValue: 29);
+        }
+    }
+}
