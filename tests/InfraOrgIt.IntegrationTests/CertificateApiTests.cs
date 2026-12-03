@@ -231,6 +231,95 @@ public sealed class CertificateApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Inspect_returns_suggested_host_and_does_not_persist()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        using var client = await ClientForAsync("cert.inspect", systemAdmin: true);
+        using var certificate = CreateSelfSigned($"inspect-{suffix}.example");
+        var thumbprint = CertificateProbe.ThumbprintOf(certificate.Certificate);
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(certificate.Pem), "pem");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/inspect") { Content = form };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var body = await ReadAsync(await client.SendAsync(request));
+
+        Assert.Equal($"inspect-{suffix}.example",
+            body.GetProperty("suggestedHost").GetString());
+        Assert.Contains($"inspect-{suffix}.example",
+            body.GetProperty("subject").GetString());
+        Assert.False(body.GetProperty("hasPrivateKey").GetBoolean());
+        Assert.False(body.GetProperty("privateKeyMatches").GetBoolean());
+        Assert.False(string.IsNullOrWhiteSpace(
+            body.GetProperty("thumbprint").GetString()));
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        Assert.False(await db.Certificates.AnyAsync(x => x.Thumbprint == thumbprint));
+    }
+
+    [Fact]
+    public async Task Inspect_validates_private_key_match()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        using var client = await ClientForAsync("cert.inspect.key", systemAdmin: true);
+        using var certificate = CreateSelfSigned($"match-{suffix}.example");
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(certificate.Pem), "pem");
+        form.Add(new StringContent(
+            CertificateKeyMaterial.ExportPrivateKeyPem(certificate.Certificate)),
+            "privateKey");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/inspect") { Content = form };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var body = await ReadAsync(await client.SendAsync(request));
+
+        Assert.True(body.GetProperty("hasPrivateKey").GetBoolean());
+        Assert.True(body.GetProperty("privateKeyMatches").GetBoolean());
+
+        using var other = CreateSelfSigned($"other-{suffix}.example");
+        using var mismatchForm = new MultipartFormDataContent();
+        mismatchForm.Add(new StringContent(certificate.Pem), "pem");
+        mismatchForm.Add(new StringContent(
+            CertificateKeyMaterial.ExportPrivateKeyPem(other.Certificate)),
+            "privateKey");
+
+        using var mismatchRequest = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/inspect") { Content = mismatchForm };
+        mismatchRequest.Headers.Add("X-CSRF-Token", "csrf");
+        mismatchRequest.Headers.Add("Origin", "http://localhost:3000");
+        var mismatch = await ReadAsync(await client.SendAsync(mismatchRequest));
+
+        Assert.False(mismatch.GetProperty("privateKeyMatches").GetBoolean());
+        Assert.NotEqual(JsonValueKind.Null,
+            mismatch.GetProperty("privateKeyError").ValueKind);
+    }
+
+    [Fact]
+    public async Task Inspect_from_a_non_system_admin_is_forbidden()
+    {
+        using var client = await ClientForAsync("cert.inspect.plain");
+        using var certificate = CreateSelfSigned("inspect-denied.example");
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(certificate.Pem), "pem");
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post, "/api/certificates/inspect") { Content = form };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Download_returns_the_public_pem_only()
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
