@@ -105,6 +105,8 @@ public sealed class MonitoringApiTests : IAsyncLifetime
         var warningServer = servers.Single(x =>
             x.GetProperty("id").GetInt32() == seeded.Warning);
         Assert.Equal("Warning", warningServer.GetProperty("status").GetString());
+        Assert.Equal("10.30.0.1",
+            warningServer.GetProperty("ipAddress").GetString());
         Assert.Equal("Provider / Env",
             warningServer.GetProperty("environment").GetString());
         Assert.Equal(["cpu", "memory", "swap", "disk"],
