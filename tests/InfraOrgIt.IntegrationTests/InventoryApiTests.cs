@@ -811,6 +811,37 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Environment_delete_is_guarded_and_works_when_unused()
+    {
+        using var admin = await ClientForAsync("env.delete", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+
+        var environment = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+            "/api/environments", new { name = "Delete env " + suffix, description = "" }));
+        var environmentId = environment.GetProperty("id").GetInt32();
+
+        var provider = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+            "/api/providers", new { name = "Delete provider " + suffix }));
+        var providerId = provider.GetProperty("id").GetInt32();
+
+        var pair = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+            "/api/provider-environments", new { providerId, environmentId }));
+        var pairId = pair.GetProperty("id").GetInt32();
+
+        var blocked = await SendAsync(admin, HttpMethod.Delete,
+            $"/api/environments/{environmentId}");
+        Assert.Equal(HttpStatusCode.Conflict, blocked.StatusCode);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(admin, HttpMethod.Delete,
+            $"/api/provider-environments/{pairId}")).StatusCode);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await SendAsync(admin, HttpMethod.Delete,
+            $"/api/environments/{environmentId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await admin.GetAsync($"/api/environments/{environmentId}")).StatusCode);
+    }
+
+    [Fact]
     public async Task Credential_secret_is_encrypted_and_never_returned()
     {
         using var admin = await ClientForAsync("cred.admin", systemAdmin: true);
