@@ -985,6 +985,67 @@ public sealed class McpApiTests : IAsyncLifetime
             Assert.True(execution.RequiresSudo);
             Assert.DoesNotContain("s3cr3t-sudo", execution.Script);
         }
+
+        // A "Comando libero" action needs the custom command; it is rendered
+        // into the audit row and fixed actions reject the parameter.
+        var (freeDeploymentId, freeActionId) =
+            await SeedFreeCommandActionAsync(seeded.Id);
+        var freeRun = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = freeDeploymentId,
+                actionId = freeActionId,
+                confirm = true,
+                command = "echo custom",
+                idempotencyKey = "mcp-free-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.False(
+            freeRun.TryGetProperty("isError", out var freeError) &&
+            freeError.GetBoolean());
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var execution = await db.CommandExecutions
+                .Where(x => x.Kind == "Action")
+                .OrderByDescending(x => x.Id)
+                .FirstAsync();
+            Assert.Contains("echo custom", execution.Script);
+        }
+
+        int executionsBeforeMissing;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            executionsBeforeMissing = await db.CommandExecutions
+                .CountAsync(x => x.Kind == "Action");
+        }
+        var missingCommand = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = freeDeploymentId,
+                actionId = freeActionId,
+                confirm = true
+            });
+        Assert.True(missingCommand.GetProperty("isError").GetBoolean());
+        Assert.Contains("obbligatorio", ToolErrorText(missingCommand));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            Assert.Equal(executionsBeforeMissing,
+                await db.CommandExecutions.CountAsync(x => x.Kind == "Action"));
+        }
+
+        var forbiddenCommand = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                command = "echo custom",
+                idempotencyKey = "mcp-fixed-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.True(forbiddenCommand.GetProperty("isError").GetBoolean());
+        Assert.Contains("Comando libero", ToolErrorText(forbiddenCommand));
     }
 
     private async Task<JsonElement> ApproveAgentAsync(
@@ -1043,6 +1104,63 @@ public sealed class McpApiTests : IAsyncLifetime
             ParameterValuesJson = "{}",
             RequiresConfirmation = true,
             RequiresSudo = requiresSudo
+        };
+        db.ApplicationActions.Add(action);
+        await db.SaveChangesAsync();
+        return (deploy.Id, action.Id);
+    }
+
+    private async Task<(int DeploymentId, int ActionId)> SeedFreeCommandActionAsync(
+        int serverId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+
+        var application = new Application
+        {
+            Name = "MCP Free App " + Guid.NewGuid().ToString("N")[..8],
+            Description = "",
+            BasePath = "/mcp-free",
+            ListeningOnPort = 8080
+        };
+        db.Applications.Add(application);
+        await db.SaveChangesAsync();
+
+        var version = new ApplicationVersion
+        {
+            ApplicationId = application.Id,
+            VersionNumber = "1.0.0"
+        };
+        db.ApplicationVersions.Add(version);
+        await db.SaveChangesAsync();
+
+        var deploy = new ServerApplication
+        {
+            ServerId = serverId,
+            ApplicationVersionId = version.Id,
+            ExposedPort = 8080
+        };
+        db.ServerApplications.Add(deploy);
+        await db.SaveChangesAsync();
+
+        var template = new CommandTemplate
+        {
+            Name = "Comando libero",
+            Description = "",
+            Script = "sh -c {{cmd}}",
+            RequiresSudo = false
+        };
+        db.CommandTemplates.Add(template);
+        await db.SaveChangesAsync();
+
+        var action = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Comando libero",
+            Order = 0,
+            CommandTemplateId = template.Id,
+            ParameterValuesJson = "{\"cmd\":\"echo default\"}",
+            RequiresConfirmation = true
         };
         db.ApplicationActions.Add(action);
         await db.SaveChangesAsync();
