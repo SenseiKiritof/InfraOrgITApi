@@ -24,6 +24,8 @@ public sealed class ApplicationActionRunner(
     EnvironmentAccessService access,
     InfraOrgItDbContext db)
 {
+    private const string FreeCommandTemplateName = "Comando libero";
+
     public sealed record PreparedAction(
         CommandExecution Execution,
         Server Server,
@@ -38,10 +40,13 @@ public sealed class ApplicationActionRunner(
         int actionId,
         string? idempotencyKey,
         bool confirm,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? command = null,
+        bool requireCommand = false)
     {
         var prepared = await PrepareAsync(
-            user, deploymentId, actionId, idempotencyKey, confirm, ct);
+            user, deploymentId, actionId, idempotencyKey, confirm, ct,
+            command, requireCommand);
         string? sudoPassword = null;
         if (prepared.RequiresSudo)
         {
@@ -96,7 +101,9 @@ public sealed class ApplicationActionRunner(
         int actionId,
         string? idempotencyKey,
         bool confirm,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? command = null,
+        bool requireCommand = false)
     {
         var deploy = await LoadDeployAsync(db, deploymentId, ct);
         var server = deploy.Server!;
@@ -125,6 +132,23 @@ public sealed class ApplicationActionRunner(
             (action.CommandTemplate?.RequiresSudo ?? false);
         var script = action.CommandTemplate?.Script ?? action.CustomScript ?? "";
         var custom = ParseParameterValues(action.ParameterValuesJson);
+
+        var isFreeCommand = string.Equals(
+            action.CommandTemplate?.Name, FreeCommandTemplateName,
+            StringComparison.Ordinal);
+        string? freeCommandText = null;
+        if (!string.IsNullOrWhiteSpace(command))
+        {
+            if (!isFreeCommand)
+                throw Guard.Unprocessable(
+                    "Il comando custom è ammesso solo per le azioni 'Comando libero'.");
+            freeCommandText = Guard.Text(command, "command", 500);
+            custom["cmd"] = freeCommandText;
+        }
+        if (requireCommand && isFreeCommand && freeCommandText is null)
+            throw Guard.Unprocessable(
+                "Il comando è obbligatorio per le azioni 'Comando libero'.");
+
         CommandRenderer.CheckValues(script, custom);
 
         var builtIns = new Dictionary<string, string>
@@ -153,8 +177,12 @@ public sealed class ApplicationActionRunner(
 
         var username = user.Identity?.Name ?? "";
         var label = $"{application.Name}: {action.Label}";
+        // A custom command is the point of the audit row, so store what runs;
+        // other templates keep the raw placeholders so parameter values are
+        // not written to Script.
+        var auditScript = freeCommandText is null ? script : rendered;
         var execution = CommandAudit.Start(
-            db, username, server, "Action", label, script, DateTime.UtcNow,
+            db, username, server, "Action", label, auditScript, DateTime.UtcNow,
             string.IsNullOrEmpty(idempotencyKey) ? null : idempotencyKey,
             requiresSudo);
         db.CommandExecutions.Add(execution);
