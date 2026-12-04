@@ -4,6 +4,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.RegularExpressions;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Pagination;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
@@ -34,6 +35,8 @@ public static class HaproxyEndpoints
         group.MapPut("/instances/{id:int}/monitoring", SetMonitoringAsync)
             .RequireRateLimiting("remote-run");
         group.MapPost("/instances/{id:int}/test", TestAsync)
+            .RequireRateLimiting("remote-run");
+        group.MapPost("/instances/{id:int}/config", ApplyConfigAsync)
             .RequireRateLimiting("remote-run");
         group.MapPost("/instances/{id:int}/refresh", RefreshAsync)
             .RequireRateLimiting("remote-run");
@@ -526,6 +529,67 @@ public static class HaproxyEndpoints
             await db.SaveChangesAsync(CancellationToken.None);
             return Results.Json(
                 new { message = exception.Message }, statusCode: 502);
+        }
+    }
+
+    private static async Task<IResult> ApplyConfigAsync(
+        int id,
+        HaproxyConfigInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.ApplyConfigAsync(input, ct);
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.config.apply", "HaproxyInstance", id,
+                detail: new
+                {
+                    input.FrontendName,
+                    input.BackendName,
+                    input.Host,
+                    input.Path,
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(Trim(exception.Message, 500));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                Trim(exception.Message, 500), exception);
         }
     }
 

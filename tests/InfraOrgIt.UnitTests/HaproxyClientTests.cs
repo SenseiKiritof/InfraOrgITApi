@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 
@@ -117,6 +119,212 @@ public sealed class HaproxyClientTests
         Assert.Equal("example.com", certificate.Domains);
         Assert.Equal("Example CA", certificate.Issuer);
         Assert.Equal(2048, certificate.Size);
+    }
+
+    [Fact]
+    public async Task ApplyConfig_creates_backend_frontend_and_route_in_transaction()
+    {
+        var handler = new ConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_test", true, "http", ":443",
+            "be_test", true, "http",
+            null, "10.0.0.5", 8080,
+            "app.example", "/");
+
+        var result = await client.ApplyConfigAsync(input, CancellationToken.None);
+
+        Assert.Equal("r1", result.ReloadId);
+        Assert.Equal("succeeded", result.Status);
+
+        var posts = handler.Requests
+            .Where(x => x.Method == HttpMethod.Post &&
+                        x.Path.Contains("/configuration/", StringComparison.Ordinal) &&
+                        !x.Path.EndsWith("/transactions", StringComparison.Ordinal))
+            .ToList();
+        Assert.All(posts, x => Assert.Contains("transaction_id=tx1", x.Query));
+        Assert.Contains(posts, x => x.Path.EndsWith("/backends", StringComparison.Ordinal));
+        Assert.Contains(posts, x => x.Path.EndsWith("/servers", StringComparison.Ordinal));
+        Assert.Contains(posts, x => x.Path.EndsWith("/frontends", StringComparison.Ordinal));
+        Assert.Contains(posts, x => x.Path.EndsWith("/binds", StringComparison.Ordinal));
+        Assert.Contains(posts, x => x.Path.EndsWith("/acls", StringComparison.Ordinal));
+        Assert.Contains(posts,
+            x => x.Path.EndsWith("/backend_switching_rules", StringComparison.Ordinal));
+
+        var backend = Body(posts.Single(x =>
+            x.Path.EndsWith("/backends", StringComparison.Ordinal)));
+        Assert.Equal("be_test", backend.GetProperty("name").GetString());
+        Assert.Equal("http", backend.GetProperty("mode").GetString());
+        Assert.Equal("http", backend.GetProperty("from").GetString());
+
+        var server = Body(posts.Single(x =>
+            x.Path.EndsWith("/servers", StringComparison.Ordinal)));
+        Assert.Equal("srv_be_test", server.GetProperty("name").GetString());
+        Assert.Equal("10.0.0.5", server.GetProperty("address").GetString());
+        Assert.Equal(8080, server.GetProperty("port").GetInt32());
+        Assert.Equal("enabled", server.GetProperty("check").GetString());
+
+        var frontend = Body(posts.Single(x =>
+            x.Path.EndsWith("/frontends", StringComparison.Ordinal)));
+        Assert.Equal("fe_test", frontend.GetProperty("name").GetString());
+        Assert.Equal("http", frontend.GetProperty("mode").GetString());
+        Assert.Equal("be_test", frontend.GetProperty("default_backend").GetString());
+
+        var bind = Body(posts.Single(x =>
+            x.Path.EndsWith("/binds", StringComparison.Ordinal)));
+        Assert.Equal(443, bind.GetProperty("port").GetInt32());
+        Assert.False(bind.TryGetProperty("address", out _));
+
+        var acl = Body(posts.Single(x =>
+            x.Path.EndsWith("/acls", StringComparison.Ordinal)));
+        Assert.Equal("h_app_example", acl.GetProperty("acl_name").GetString());
+        Assert.Equal("var(txn.host)", acl.GetProperty("criterion").GetString());
+        Assert.Equal("-m str app.example", acl.GetProperty("value").GetString());
+
+        var rule = Body(posts.Single(x =>
+            x.Path.EndsWith("/backend_switching_rules", StringComparison.Ordinal)));
+        Assert.Equal("be_test", rule.GetProperty("name").GetString());
+        Assert.Equal("if", rule.GetProperty("cond").GetString());
+        Assert.Equal("h_app_example { path_beg / }",
+            rule.GetProperty("cond_test").GetString());
+
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+        Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task ApplyConfig_rejects_new_backend_without_server_address()
+    {
+        var handler = new ConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_test", true, "http", ":443",
+            "be_test", true, "http",
+            null, null, 8080,
+            "app.example", "/");
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyConfigAsync(input, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ApplyConfig_rejects_tcp_frontend_with_host()
+    {
+        var handler = new ConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_tcp", true, "tcp", ":443",
+            "be_tcp", true, "tcp",
+            null, "10.0.0.5", 8080,
+            "app.example", null);
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyConfigAsync(input, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ApplyConfig_rejects_missing_existing_frontend()
+    {
+        var handler = new ConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_missing", false, null, null,
+            "be_test", true, "http",
+            null, "10.0.0.5", 8080,
+            "app.example", "/");
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyConfigAsync(input, CancellationToken.None));
+    }
+
+    private static JsonElement Body(RecordedRequest request)
+    {
+        using var document = JsonDocument.Parse(request.Body);
+        return document.RootElement.Clone();
+    }
+
+    private sealed record RecordedRequest(
+        HttpMethod Method, string Path, string Query, string Body);
+
+    private sealed class ConfigHandler : HttpMessageHandler
+    {
+        public List<RecordedRequest> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+            var body = request.Content is null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            Requests.Add(new RecordedRequest(
+                request.Method, path, uri.Query, body));
+
+            if (path == "/v3/info")
+                return Json("""{"api":{"version":"v3.0"}}""");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/version")
+                return Json("1");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/frontends")
+                return Json("[]");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/backends")
+                return Json("[]");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/defaults")
+                return Json("""[{"name":"http","mode":"http"}]""");
+            if (request.Method == HttpMethod.Post &&
+                path == "/v3/services/haproxy/configuration/transactions")
+                return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
+            if (request.Method == HttpMethod.Put &&
+                path == "/v3/services/haproxy/configuration/transactions/tx1")
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.Accepted)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+                response.Headers.Add("Reload-ID", "r1");
+                return response;
+            }
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/reloads/r1")
+                return Json("""{"id":"r1","status":"succeeded"}""");
+            if (request.Method == HttpMethod.Post)
+                return Json("{}", HttpStatusCode.Created);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private static HttpResponseMessage Json(
+            string body, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
     }
 
     private sealed class FakeHandler(Dictionary<string, string> responses)
