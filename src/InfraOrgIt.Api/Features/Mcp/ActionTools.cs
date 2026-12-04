@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.Features.Remote;
 using InfraOrgIt.Api.Infrastructure.Persistence;
@@ -28,7 +29,7 @@ public static class ActionTools
 
     [ModelContextProtocol.Server.McpServerTool(
         Name = "run_application_action")]
-    [Description("Run a configured application action on a deployment. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin.")]
+    [Description("Run a configured application action on a deployment. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin. For 'Comando libero' actions pass the custom command in 'command' (required); fixed actions reject it.")]
     public static async Task<string> RunApplicationAction(
         InfraOrgItDbContext db,
         IAuditService audit,
@@ -41,7 +42,8 @@ public static class ActionTools
         [Description("Server application deployment id")] int serverApplicationId,
         [Description("Application action id")] int actionId,
         [Description("Pass true to confirm the request")] bool confirm,
-        [Description("Optional idempotency key")] string? idempotencyKey = null)
+        [Description("Optional idempotency key")] string? idempotencyKey = null,
+        [Description("Optional custom command for 'Comando libero' actions; required for them, forbidden for fixed actions")] string? command = null)
     {
         if (!McpToolAudit.HasScope(user, "mcp:operate"))
         {
@@ -114,8 +116,21 @@ public static class ActionTools
                 "Serve ServerOperator o ServerAdmin sull'ambiente del server.");
         }
 
-        var result = await runner.RunAsync(
-            user, serverApplicationId, actionId, idempotencyKey, confirm: true, ct);
+        CommandResultDto result;
+        try
+        {
+            result = await runner.RunAsync(
+                user, serverApplicationId, actionId, idempotencyKey,
+                confirm: true, ct, command, requireCommand: true);
+        }
+        catch (ApiException exception)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "run_application_action", "Error",
+                new { serverApplicationId, actionId }, "action_rejected", ct,
+                server.Id, "ServerApplication", serverApplicationId);
+            throw new McpException(exception.Message);
+        }
         await McpToolAudit.RecordAsync(
             audit, user, "run_application_action", "Ok",
             new { serverApplicationId, actionId, result.ExitCode },
