@@ -230,11 +230,18 @@ public sealed class HaproxyClient : IAsyncDisposable
             existingFrontend = item;
             break;
         }
-        var backendExists = backends.Any(x =>
-            string.Equals(Text(x, "name"), plan.BackendName, StringComparison.Ordinal));
-        if (plan.NewBackend && backendExists)
+        JsonElement? existingBackend = null;
+        foreach (var item in backends)
+        {
+            if (!string.Equals(Text(item, "name"), plan.BackendName,
+                    StringComparison.Ordinal))
+                continue;
+            existingBackend = item;
+            break;
+        }
+        if (plan.NewBackend && existingBackend is not null)
             throw Guard.Conflict($"Il backend {plan.BackendName} esiste già.");
-        if (!plan.NewBackend && !backendExists)
+        if (!plan.NewBackend && existingBackend is null)
             throw Guard.Unprocessable(
                 $"Il backend {plan.BackendName} non esiste.");
         if (plan.NewFrontend && existingFrontend is not null)
@@ -253,6 +260,21 @@ public sealed class HaproxyClient : IAsyncDisposable
                     $"Il frontend {plan.FrontendName} usa mode {existingMode}.");
             frontendMode = existingMode;
         }
+        var backendMode = plan.BackendMode;
+        if (existingBackend is JsonElement backendItem)
+        {
+            var existingMode = Text(backendItem, "mode").ToLowerInvariant();
+            if (existingMode is not ("http" or "tcp")) existingMode = "http";
+            if (plan.BackendMode is not null &&
+                plan.BackendMode != existingMode)
+                throw Guard.Unprocessable(
+                    $"Il backend {plan.BackendName} usa mode {existingMode}.");
+            backendMode = existingMode;
+        }
+        if (frontendMode is not null && backendMode is not null &&
+            frontendMode != backendMode)
+            throw Guard.Unprocessable(
+                "Frontend e backend devono avere lo stesso mode.");
         if (frontendMode == "tcp" && plan.Host is not null)
             throw Guard.Unprocessable(
                 "Un frontend tcp non supporta host/path.");
