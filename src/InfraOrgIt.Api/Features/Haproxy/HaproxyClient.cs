@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using InfraOrgIt.Api.BuildingBlocks.Security;
+using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using InfraOrgIt.Api.Infrastructure.Ssh;
 
@@ -122,6 +123,22 @@ public sealed record HaproxyProcessInfo(
     long DroppedLogs,
     long BytesOutRate);
 
+public sealed record HaproxyConfigInput(
+    string? FrontendName,
+    bool NewFrontend,
+    string? FrontendMode,
+    string? Bind,
+    string? BackendName,
+    bool NewBackend,
+    string? BackendMode,
+    string? ServerName,
+    string? ServerAddress,
+    int? ServerPort,
+    string? Host,
+    string? Path);
+
+public sealed record HaproxyConfigResult(string? ReloadId, string Status);
+
 /// <summary>
 /// Per-instance HTTP client for the Data Plane API. Direct uses normal HTTPS;
 /// SshForward tunnels the HTTP connection through the server SSH session.
@@ -129,6 +146,15 @@ public sealed record HaproxyProcessInfo(
 public sealed class HaproxyClient : IAsyncDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    private static readonly Regex NamePattern = new(
+        @"^[A-Za-z0-9_.-]{1,60}$", RegexOptions.CultureInvariant);
+    private static readonly Regex HostPattern = new(
+        @"^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex ServerAddressPattern = new(
+        @"^[A-Za-z0-9_.:\[\]-]{1,200}$", RegexOptions.CultureInvariant);
+    private static readonly Regex BindAddressPattern = new(
+        @"^[A-Za-z0-9_.:\[\]*-]{1,200}$", RegexOptions.CultureInvariant);
     private readonly HttpClient http;
     private readonly ISshSession? ssh;
     private readonly HaproxyInstance instance;
@@ -173,6 +199,205 @@ public sealed class HaproxyClient : IAsyncDisposable
     {
         var version = await DetectVersionAsync(ct);
         return await ConfigurationVersionAsync(version, ct);
+    }
+
+    /// <summary>
+    /// Creates backend/frontend/route in a single Data Plane API transaction,
+    /// commits it and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> ApplyConfigAsync(
+        HaproxyConfigInput input,
+        CancellationToken ct)
+    {
+        var plan = ConfigPlan.Validate(input);
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends", ct);
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends", ct);
+        var defaults = await GetArrayAsync(version,
+            "services/haproxy/configuration/defaults", ct);
+
+        JsonElement? existingFrontend = null;
+        foreach (var item in frontends)
+        {
+            if (!string.Equals(Text(item, "name"), plan.FrontendName,
+                    StringComparison.Ordinal))
+                continue;
+            existingFrontend = item;
+            break;
+        }
+        var backendExists = backends.Any(x =>
+            string.Equals(Text(x, "name"), plan.BackendName, StringComparison.Ordinal));
+        if (plan.NewBackend && backendExists)
+            throw Guard.Conflict($"Il backend {plan.BackendName} esiste già.");
+        if (!plan.NewBackend && !backendExists)
+            throw Guard.Unprocessable(
+                $"Il backend {plan.BackendName} non esiste.");
+        if (plan.NewFrontend && existingFrontend is not null)
+            throw Guard.Conflict($"Il frontend {plan.FrontendName} esiste già.");
+        if (!plan.NewFrontend && existingFrontend is null)
+            throw Guard.Unprocessable(
+                $"Il frontend {plan.FrontendName} non esiste.");
+
+        var frontendMode = plan.FrontendMode;
+        if (existingFrontend is JsonElement existing)
+        {
+            var existingMode = Text(existing, "mode").ToLowerInvariant();
+            if (existingMode is not ("http" or "tcp")) existingMode = "http";
+            if (plan.FrontendMode is not null && plan.FrontendMode != existingMode)
+                throw Guard.Unprocessable(
+                    $"Il frontend {plan.FrontendName} usa mode {existingMode}.");
+            frontendMode = existingMode;
+        }
+        if (frontendMode == "tcp" && plan.Host is not null)
+            throw Guard.Unprocessable(
+                "Un frontend tcp non supporta host/path.");
+        if (existingFrontend is not null && plan.Host is null)
+            throw Guard.Unprocessable(
+                "Per un frontend esistente serve Host (rotta).");
+
+        var defaultsFrom = DefaultsFrom(defaults, plan.BackendMode);
+
+        string? aclName = null;
+        var coveredHost = false;
+        var ruleTest = "";
+        if (plan.Host is not null)
+        {
+            var knownNames = new HashSet<string>(StringComparer.Ordinal);
+            if (existingFrontend is not null)
+            {
+                var encoded = Uri.EscapeDataString(plan.FrontendName);
+                var acls = await GetArrayAsync(version,
+                    $"services/haproxy/configuration/frontends/{encoded}/acls", ct);
+                foreach (var acl in acls)
+                {
+                    var name = Text(acl, "acl_name");
+                    if (name.Length == 0) continue;
+                    knownNames.Add(name);
+                    if (!string.Equals(Text(acl, "criterion"), "var(txn.host)",
+                            StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var match = Regex.Match(Text(acl, "value"),
+                        @"^-m\s+str\s+(.+)$", RegexOptions.IgnoreCase);
+                    if (!match.Success) continue;
+                    var values = match.Groups[1].Value.Split(' ',
+                        StringSplitOptions.RemoveEmptyEntries);
+                    if (!values.Contains(plan.Host, StringComparer.OrdinalIgnoreCase))
+                        continue;
+                    aclName = name;
+                    coveredHost = true;
+                    break;
+                }
+                aclName ??= UniqueAclName(plan.Host, knownNames);
+                ruleTest = $"{aclName} {{ path_beg {plan.Path} }}";
+                var rules = await GetArrayAsync(version,
+                    $"services/haproxy/configuration/frontends/{encoded}/backend_switching_rules",
+                    ct);
+                if (rules.Any(rule => string.Equals(Text(rule, "cond_test"),
+                        ruleTest, StringComparison.Ordinal)))
+                    throw Guard.Conflict(
+                        $"La rotta {plan.Host} {plan.Path} è già presente sul frontend.");
+            }
+            else
+            {
+                aclName = UniqueAclName(plan.Host, knownNames);
+                ruleTest = $"{aclName} {{ path_beg {plan.Path} }}";
+            }
+        }
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/configuration/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            if (plan.NewBackend)
+            {
+                var backend = new Dictionary<string, object?>
+                {
+                    ["name"] = plan.BackendName,
+                    ["mode"] = plan.BackendMode
+                };
+                if (defaultsFrom is not null) backend["from"] = defaultsFrom;
+                await PostOperationAsync(version,
+                    "services/haproxy/configuration/backends",
+                    configVersion, transaction, backend, ct);
+                await PostOperationAsync(version,
+                    $"services/haproxy/configuration/backends/{Uri.EscapeDataString(plan.BackendName)}/servers",
+                    configVersion, transaction,
+                    new Dictionary<string, object?>
+                    {
+                        ["name"] = plan.ServerName,
+                        ["address"] = plan.ServerAddress,
+                        ["port"] = plan.ServerPort,
+                        ["check"] = "enabled"
+                    }, ct);
+            }
+
+            if (plan.NewFrontend)
+            {
+                await PostOperationAsync(version,
+                    "services/haproxy/configuration/frontends",
+                    configVersion, transaction,
+                    new Dictionary<string, object?>
+                    {
+                        ["name"] = plan.FrontendName,
+                        ["mode"] = frontendMode,
+                        ["default_backend"] = plan.BackendName
+                    }, ct);
+                var bind = new Dictionary<string, object?>
+                {
+                    ["name"] = "bind_1",
+                    ["port"] = plan.BindPort
+                };
+                if (!string.IsNullOrEmpty(plan.BindAddress))
+                    bind["address"] = plan.BindAddress;
+                await PostOperationAsync(version,
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/binds",
+                    configVersion, transaction, bind, ct);
+            }
+
+            if (plan.Host is not null && aclName is not null)
+            {
+                if (!coveredHost)
+                    await PostOperationAsync(version,
+                        $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/acls",
+                        configVersion, transaction,
+                        new Dictionary<string, object?>
+                        {
+                            ["acl_name"] = aclName,
+                            ["criterion"] = "var(txn.host)",
+                            ["value"] = $"-m str {plan.Host}"
+                        }, ct);
+                await PostOperationAsync(version,
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/backend_switching_rules",
+                    configVersion, transaction,
+                    new Dictionary<string, object?>
+                    {
+                        ["name"] = plan.BackendName,
+                        ["cond"] = "if",
+                        ["cond_test"] = ruleTest
+                    }, ct);
+            }
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
     }
 
     public async Task UploadCertificateAsync(
@@ -735,6 +960,289 @@ public sealed class HaproxyClient : IAsyncDisposable
             ? $"parent_name={Uri.EscapeDataString(name)}&parent_type=frontend"
             : $"frontend={Uri.EscapeDataString(name)}";
         return $"services/haproxy/configuration/{section}?{parent}";
+    }
+
+    private async Task PostOperationAsync(
+        string version,
+        string path,
+        int configVersion,
+        string transactionId,
+        object body,
+        CancellationToken ct)
+    {
+        await SendJsonAsync(version, HttpMethod.Post,
+            OperationTarget(version, path, configVersion, transactionId), body, ct);
+    }
+
+    private static string OperationTarget(
+        string version, string path, int configVersion, string transactionId)
+    {
+        var target = version == "v2" ? V2Path(path) : path;
+        var separator = target.Contains('?') ? '&' : '?';
+        return target + separator + "version=" + configVersion +
+               "&transaction_id=" + Uri.EscapeDataString(transactionId);
+    }
+
+    private async Task<JsonElement?> SendJsonAsync(
+        string version,
+        HttpMethod method,
+        string target,
+        object? body,
+        CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(method, $"{version}/{target}");
+        if (body is not null)
+        {
+            var content = new ByteArrayContent(
+                JsonSerializer.SerializeToUtf8Bytes(body));
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            request.Content = content;
+        }
+        using var response = await http.SendAsync(request, ct);
+        var text = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException(
+                $"Data Plane API HTTP {(int)response.StatusCode} su {target}: " +
+                Trim(text, 300));
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        using var document = JsonDocument.Parse(text);
+        return document.RootElement.Clone();
+    }
+
+    private async Task<HaproxyConfigResult> CommitAsync(
+        string version,
+        int configVersion,
+        string transactionId,
+        CancellationToken ct)
+    {
+        using var content = new ByteArrayContent(
+            JsonSerializer.SerializeToUtf8Bytes(new { }));
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        using var response = await http.PutAsync(
+            $"{version}/services/haproxy/configuration/transactions/{Uri.EscapeDataString(transactionId)}?version={configVersion}",
+            content, ct);
+        var text = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException(
+                $"Data Plane API HTTP {(int)response.StatusCode} nel commit: " +
+                Trim(text, 300));
+        var reloadId = response.Headers.TryGetValues("Reload-ID", out var values)
+            ? values.FirstOrDefault()
+            : null;
+        if (string.IsNullOrEmpty(reloadId))
+            return new HaproxyConfigResult(null, "committed");
+        var status = await WaitReloadAsync(version, reloadId, ct);
+        return new HaproxyConfigResult(reloadId, status);
+    }
+
+    private async Task<string> WaitReloadAsync(
+        string version, string reloadId, CancellationToken ct)
+    {
+        var encoded = Uri.EscapeDataString(reloadId);
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            var root = await GetJsonAsync(version,
+                $"services/haproxy/reloads/{encoded}", ct);
+            if (root is not null)
+            {
+                var status = Text(root.Value, "status").ToLowerInvariant();
+                if (status == "succeeded") return status;
+                if (status == "failed")
+                    throw new HttpRequestException(
+                        "Reload HAProxy fallito: " +
+                        Trim(Text(root.Value, "response"), 300));
+            }
+            await Task.Delay(750, ct);
+        }
+        throw new HttpRequestException(
+            $"Reload HAProxy {reloadId} non completato entro il timeout.");
+    }
+
+    private async Task TryDeleteTransactionAsync(string version, string transactionId)
+    {
+        try
+        {
+            using var response = await http.DeleteAsync(
+                $"{version}/services/haproxy/configuration/transactions/{Uri.EscapeDataString(transactionId)}",
+                CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            // best effort: the transaction expires on its own
+        }
+    }
+
+    private static string? DefaultsFrom(List<JsonElement> defaults, string? mode)
+    {
+        string? first = null;
+        foreach (var item in defaults)
+        {
+            var name = Text(item, "name");
+            if (name.Length == 0) continue;
+            first ??= name;
+            if (mode is not null &&
+                string.Equals(Text(item, "mode"), mode,
+                    StringComparison.OrdinalIgnoreCase))
+                return name;
+        }
+        return first;
+    }
+
+    private static string UniqueAclName(string host, HashSet<string> existing)
+    {
+        var baseName = "h_" + Slug(host);
+        if (baseName.Length > 60) baseName = baseName[..60];
+        if (!existing.Contains(baseName)) return baseName;
+        for (var suffix = 2; suffix < 100; suffix++)
+        {
+            var tail = "_" + suffix;
+            var candidate = baseName.Length + tail.Length <= 60
+                ? baseName + tail
+                : baseName[..(60 - tail.Length)] + tail;
+            if (!existing.Contains(candidate)) return candidate;
+        }
+        throw Guard.Unprocessable("Impossibile generare un nome ACL univoco.");
+    }
+
+    private static string Slug(string value)
+    {
+        var slug = Regex.Replace(value.ToLowerInvariant(), "[^a-z0-9_-]+", "_")
+            .Trim('_');
+        return slug.Length == 0 ? "host" : slug;
+    }
+
+    private static (string? Address, int? Port) ParseBind(string value)
+    {
+        var text = value.Trim();
+        string address;
+        string portText;
+        if (text.StartsWith('['))
+        {
+            var end = text.IndexOf(']');
+            if (end <= 0 || end + 1 >= text.Length || text[end + 1] != ':')
+                throw Guard.Unprocessable("Bind non valido (esempio [::]:443).");
+            address = text[1..end];
+            portText = text[(end + 2)..];
+        }
+        else
+        {
+            var colon = text.LastIndexOf(':');
+            if (colon < 0)
+                throw Guard.Unprocessable(
+                    "Bind non valido (esempio :443 o 0.0.0.0:443).");
+            address = text[..colon];
+            portText = text[(colon + 1)..];
+        }
+        if (!int.TryParse(portText, out var port))
+            throw Guard.Unprocessable("Porta del Bind non valida.");
+        Guard.Port(port, "Bind");
+        if (address.Length > 0 && !BindAddressPattern.IsMatch(address))
+            throw Guard.Unprocessable("Indirizzo del Bind non valido.");
+        return (address.Length == 0 ? null : address, port);
+    }
+
+    private static string Name(string? value, string field)
+    {
+        var text = Guard.Text(value, field, 60);
+        if (!NamePattern.IsMatch(text))
+            throw Guard.Unprocessable(
+                $"{field} non valido (lettere, numeri, punto, trattino, underscore).");
+        return text;
+    }
+
+    private static string Mode(string value)
+    {
+        var mode = value.Trim().ToLowerInvariant();
+        if (mode is not ("http" or "tcp"))
+            throw Guard.Unprocessable("Mode ammesso: http, tcp.");
+        return mode;
+    }
+
+    private sealed record ConfigPlan(
+        string FrontendName,
+        bool NewFrontend,
+        string? FrontendMode,
+        string? BindAddress,
+        int? BindPort,
+        string BackendName,
+        bool NewBackend,
+        string? BackendMode,
+        string? ServerName,
+        string? ServerAddress,
+        int? ServerPort,
+        string? Host,
+        string? Path)
+    {
+        public static ConfigPlan Validate(HaproxyConfigInput input)
+        {
+            var frontend = Name(input.FrontendName, "FrontendName");
+            var backend = Name(input.BackendName, "BackendName");
+            var frontendMode = input.FrontendMode is null
+                ? null
+                : Mode(input.FrontendMode);
+            if (input.NewFrontend && frontendMode is null)
+                throw Guard.Unprocessable(
+                    "FrontendMode è obbligatorio per un frontend nuovo.");
+            var backendMode = input.BackendMode is null
+                ? null
+                : Mode(input.BackendMode);
+            if (input.NewBackend && backendMode is null)
+                throw Guard.Unprocessable(
+                    "BackendMode è obbligatorio per un backend nuovo.");
+
+            string? bindAddress = null;
+            int? bindPort = null;
+            if (input.NewFrontend && string.IsNullOrWhiteSpace(input.Bind))
+                throw Guard.Unprocessable(
+                    "Bind è obbligatorio per un frontend nuovo.");
+            if (!string.IsNullOrWhiteSpace(input.Bind))
+                (bindAddress, bindPort) = ParseBind(input.Bind);
+
+            string? host = null;
+            string? path = null;
+            if (!string.IsNullOrWhiteSpace(input.Host))
+            {
+                host = input.Host.Trim().ToLowerInvariant();
+                if (!HostPattern.IsMatch(host))
+                    throw Guard.Unprocessable("Host non valido.");
+            }
+            if (host is not null)
+            {
+                path = string.IsNullOrWhiteSpace(input.Path)
+                    ? "/"
+                    : input.Path.Trim();
+                if (!path.StartsWith('/') || path.Length > 255 ||
+                    path.Any(char.IsWhiteSpace) || path.Contains('}'))
+                    throw Guard.Unprocessable(
+                        "Path non valido: deve iniziare con /.");
+            }
+            else if (!string.IsNullOrWhiteSpace(input.Path))
+            {
+                throw Guard.Unprocessable("Path richiede Host.");
+            }
+            if (frontendMode == "tcp" && host is not null)
+                throw Guard.Unprocessable(
+                    "Un frontend tcp non supporta host/path.");
+
+            string? serverName = null;
+            string? serverAddress = null;
+            int? serverPort = null;
+            if (input.NewBackend)
+            {
+                serverAddress = (input.ServerAddress ?? "").Trim();
+                if (!ServerAddressPattern.IsMatch(serverAddress))
+                    throw Guard.Unprocessable(
+                        "ServerAddress obbligatorio e valido per un backend nuovo.");
+                serverPort = Guard.Port(input.ServerPort ?? 0, "ServerPort");
+                serverName = string.IsNullOrWhiteSpace(input.ServerName)
+                    ? "srv_" + Slug(backend)
+                    : Name(input.ServerName, "ServerName");
+            }
+
+            return new ConfigPlan(frontend, input.NewFrontend, frontendMode,
+                bindAddress, bindPort, backend, input.NewBackend, backendMode,
+                serverName, serverAddress, serverPort, host, path);
+        }
     }
 
     public async ValueTask DisposeAsync()
