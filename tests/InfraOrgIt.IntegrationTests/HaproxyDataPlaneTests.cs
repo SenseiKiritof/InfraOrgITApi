@@ -143,6 +143,44 @@ public sealed class HaproxyDataPlaneTests
     }
 
     [Fact]
+    public async Task Client_reads_validates_and_applies_raw_configuration()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        if (string.IsNullOrWhiteSpace(url)) return;
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+
+        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var raw = await client.GetRawConfigurationAsync(CancellationToken.None);
+        Assert.Contains("normalize-uri path-merge-slashes", raw);
+
+        await client.ValidateRawConfigurationAsync(raw, CancellationToken.None);
+
+        var invalid = raw.Replace(
+            "normalize-uri path-merge-slashes", "normalize-uri bogus-normalizer",
+            StringComparison.Ordinal);
+        Assert.NotEqual(raw, invalid);
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.ValidateRawConfigurationAsync(invalid, CancellationToken.None));
+        Assert.Contains("unknown normalizer", exception.Message);
+        Assert.Matches(@"\d+", exception.Message);
+
+        // Config identica a quella in esecuzione: la Data Plane API risponde 201
+        // senza Reload-ID (nessun reload), altrimenti 202 + Reload-ID.
+        var applied = await client.ApplyRawConfigurationAsync(
+            raw, CancellationToken.None);
+        Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
+
+        var after = await client.GetRawConfigurationAsync(CancellationToken.None);
+        Assert.Contains("normalize-uri path-merge-slashes", after);
+    }
+
+    [Fact]
     public async Task Client_updates_server_and_health_check_of_a_dedicated_backend()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
