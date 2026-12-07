@@ -137,6 +137,9 @@ public sealed record HaproxyConfigInput(
     string? Host,
     string? Path);
 
+public sealed record HaproxyRouteUpdateInput(
+    string? Host, string? Path, string? BackendName);
+
 public sealed record HaproxyConfigResult(string? ReloadId, string Status);
 
 /// <summary>
@@ -411,6 +414,272 @@ public sealed class HaproxyClient : IAsyncDisposable
                         ["cond_test"] = ruleTest
                     }, ct);
             }
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Updates an existing host/path route on a frontend in a single Data Plane
+    /// API transaction, commits it and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateRouteAsync(
+        string frontendName, string oldHost, string oldPath, string oldBackend,
+        HaproxyRouteUpdateInput input, CancellationToken ct)
+    {
+        var frontend = Name(frontendName, "FrontendName");
+        var backend = Name(input.BackendName, "BackendName");
+        var newHost = (input.Host ?? "").Trim().ToLowerInvariant();
+        if (newHost.Length == 0 || !HostPattern.IsMatch(newHost))
+            throw Guard.Unprocessable("Host non valido.");
+        var newPath = string.IsNullOrWhiteSpace(input.Path)
+            ? "/"
+            : input.Path.Trim();
+        if (!newPath.StartsWith('/') || newPath.Length > 255 ||
+            newPath.Any(char.IsWhiteSpace) || newPath.Contains('}'))
+            throw Guard.Unprocessable(
+                "Path non valido: deve iniziare con /.");
+        var oldHostValue = (oldHost ?? "").Trim().ToLowerInvariant();
+        var oldPathValue = string.IsNullOrWhiteSpace(oldPath) ? "/" : oldPath;
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends", ct);
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends", ct);
+
+        JsonElement? existingFrontend = null;
+        foreach (var item in frontends)
+        {
+            if (!string.Equals(Text(item, "name"), frontend,
+                    StringComparison.Ordinal))
+                continue;
+            existingFrontend = item;
+            break;
+        }
+        if (existingFrontend is null)
+            throw Guard.Unprocessable("La rotta non è modificabile.");
+        var frontendMode = Text(existingFrontend.Value, "mode").ToLowerInvariant();
+        if (frontendMode is not ("http" or "tcp")) frontendMode = "http";
+        if (frontendMode != "http")
+            throw Guard.Unprocessable(
+                "Un frontend tcp non supporta host/path.");
+
+        JsonElement? existingBackend = null;
+        foreach (var item in backends)
+        {
+            if (!string.Equals(Text(item, "name"), backend,
+                    StringComparison.Ordinal))
+                continue;
+            existingBackend = item;
+            break;
+        }
+        if (existingBackend is null)
+            throw Guard.Unprocessable($"Il backend {backend} non esiste.");
+        var backendMode = Text(existingBackend.Value, "mode").ToLowerInvariant();
+        if (backendMode is not ("http" or "tcp")) backendMode = "http";
+        if (backendMode != frontendMode)
+            throw Guard.Unprocessable(
+                "Frontend e backend devono avere lo stesso mode.");
+
+        var encoded = Uri.EscapeDataString(frontend);
+        var acls = await GetArrayAsync(version,
+            $"services/haproxy/configuration/frontends/{encoded}/acls", ct);
+        var rules = await GetArrayAsync(version,
+            $"services/haproxy/configuration/frontends/{encoded}/backend_switching_rules",
+            ct);
+
+        var knownNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var acl in acls)
+        {
+            var name = Text(acl, "acl_name");
+            if (name.Length > 0) knownNames.Add(name);
+        }
+
+        int? oldAclIndex = null;
+        var oldAclName = "";
+        var oldAclValues = new List<string>();
+        for (var position = 0; position < acls.Count; position++)
+        {
+            var acl = acls[position];
+            if (!string.Equals(Text(acl, "criterion"), "var(txn.host)",
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            var values = ParseHostValues(Text(acl, "value"));
+            if (!values.Contains(oldHostValue, StringComparer.OrdinalIgnoreCase))
+                continue;
+            var name = Text(acl, "acl_name");
+            if (name.Length == 0) continue;
+            oldAclIndex = IndexOf(acl, position);
+            oldAclName = name;
+            oldAclValues = values;
+            break;
+        }
+        if (oldAclIndex is null)
+            throw Guard.Conflict(
+                $"La rotta {oldHostValue} non esiste più; aggiorna la pagina.");
+
+        var rulePattern = new Regex(
+            "^" + Regex.Escape(oldAclName) +
+            @"(?:\s*\{\s*path_beg\s+(?<path>\S+)\s*\})?$");
+        int? oldRuleIndex = null;
+        for (var position = 0; position < rules.Count; position++)
+        {
+            var rule = rules[position];
+            if (!string.Equals(Text(rule, "cond"), "if",
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!string.Equals(Text(rule, "name"), oldBackend,
+                    StringComparison.Ordinal))
+                continue;
+            var match = rulePattern.Match(Text(rule, "cond_test"));
+            if (!match.Success) continue;
+            var matchedPath = match.Groups["path"].Success
+                ? match.Groups["path"].Value
+                : "/";
+            if (!string.Equals(matchedPath, oldPathValue,
+                    StringComparison.Ordinal))
+                continue;
+            oldRuleIndex = IndexOf(rule, position);
+            break;
+        }
+        if (oldRuleIndex is null)
+            throw Guard.Conflict(
+                $"La rotta {oldHostValue} {oldPathValue} non esiste più; aggiorna la pagina.");
+
+        var aclIndex = oldAclIndex.Value;
+        var ruleIndex = oldRuleIndex.Value;
+
+        if (string.Equals(newHost, oldHostValue, StringComparison.Ordinal) &&
+            string.Equals(newPath, oldPathValue, StringComparison.Ordinal) &&
+            string.Equals(backend, oldBackend, StringComparison.Ordinal))
+            return new HaproxyConfigResult(null, "unchanged");
+
+        var remaining = oldAclValues
+            .Where(x => !string.Equals(x, oldHostValue,
+                StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var oldAclOnlyOldHost = remaining.Count == 0;
+        var sameHost = string.Equals(newHost, oldHostValue,
+            StringComparison.Ordinal);
+
+        var targetAclName = oldAclName;
+        var putOldAcl = false;
+        var postAcl = false;
+        var updateRuleInPlace = false;
+
+        if (oldAclOnlyOldHost)
+        {
+            updateRuleInPlace = true;
+            if (!sameHost) putOldAcl = true;
+        }
+        else
+        {
+            putOldAcl = true;
+            string? reuse = null;
+            for (var position = 0; position < acls.Count; position++)
+            {
+                var acl = acls[position];
+                if (!string.Equals(Text(acl, "criterion"), "var(txn.host)",
+                        StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (IndexOf(acl, position) == oldAclIndex) continue;
+                var name = Text(acl, "acl_name");
+                if (name.Length == 0) continue;
+                if (!ParseHostValues(Text(acl, "value"))
+                        .Contains(newHost, StringComparer.OrdinalIgnoreCase))
+                    continue;
+                reuse = name;
+                break;
+            }
+            if (reuse is not null)
+            {
+                targetAclName = reuse;
+            }
+            else
+            {
+                targetAclName = UniqueAclName(newHost, knownNames);
+                postAcl = true;
+            }
+        }
+
+        var putValues = oldAclOnlyOldHost
+            ? new List<string> { newHost }
+            : remaining;
+        var newCondTest = $"{targetAclName} {{ path_beg {newPath} }}";
+        for (var position = 0; position < rules.Count; position++)
+        {
+            var rule = rules[position];
+            if (updateRuleInPlace && IndexOf(rule, position) == oldRuleIndex)
+                continue;
+            if (!string.Equals(Text(rule, "name"), backend,
+                    StringComparison.Ordinal))
+                continue;
+            if (!string.Equals(Text(rule, "cond_test"), newCondTest,
+                    StringComparison.Ordinal))
+                continue;
+            throw Guard.Conflict(
+                $"La rotta {newHost} {newPath} è già presente sul frontend.");
+        }
+
+        var aclPath = $"services/haproxy/configuration/frontends/{encoded}/acls";
+        var rulePath =
+            $"services/haproxy/configuration/frontends/{encoded}/backend_switching_rules";
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/configuration/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            if (putOldAcl)
+                await SendJsonAsync(version, HttpMethod.Put,
+                    OperationTarget(version, $"{aclPath}/{aclIndex}",
+                        configVersion, transaction),
+                    new Dictionary<string, object?>
+                    {
+                        ["acl_name"] = oldAclName,
+                        ["criterion"] = "var(txn.host)",
+                        ["value"] = "-m str " + string.Join(' ', putValues)
+                    }, ct);
+            if (postAcl)
+                await PostOperationAsync(version, aclPath, configVersion,
+                    transaction,
+                    new Dictionary<string, object?>
+                    {
+                        ["acl_name"] = targetAclName,
+                        ["criterion"] = "var(txn.host)",
+                        ["value"] = "-m str " + newHost
+                    }, ct);
+            var ruleBody = new Dictionary<string, object?>
+            {
+                ["name"] = backend,
+                ["cond"] = "if",
+                ["cond_test"] = newCondTest
+            };
+            if (updateRuleInPlace)
+                await SendJsonAsync(version, HttpMethod.Put,
+                    OperationTarget(version, $"{rulePath}/{ruleIndex}",
+                        configVersion, transaction),
+                    ruleBody, ct);
+            else
+                await PostOperationAsync(version, rulePath, configVersion,
+                    transaction, ruleBody, ct);
 
             return await CommitAsync(version, configVersion, transaction, ct);
         }
@@ -974,14 +1243,15 @@ public sealed class HaproxyClient : IAsyncDisposable
     private static string V2Path(string path)
     {
         var match = Regex.Match(path,
-            @"^services/haproxy/configuration/frontends/([^/]+)/(acls|backend_switching_rules|binds)$");
+            @"^services/haproxy/configuration/frontends/([^/]+)/(acls|backend_switching_rules|binds)(?:/(\d+))?$");
         if (!match.Success) return path;
         var name = Uri.UnescapeDataString(match.Groups[1].Value);
         var section = match.Groups[2].Value;
+        var index = match.Groups[3].Success ? "/" + match.Groups[3].Value : "";
         var parent = section is "acls" or "backend_switching_rules"
             ? $"parent_name={Uri.EscapeDataString(name)}&parent_type=frontend"
             : $"frontend={Uri.EscapeDataString(name)}";
-        return $"services/haproxy/configuration/{section}?{parent}";
+        return $"services/haproxy/configuration/{section}{index}?{parent}";
     }
 
     private async Task PostOperationAsync(
@@ -1132,6 +1402,23 @@ public sealed class HaproxyClient : IAsyncDisposable
             .Trim('_');
         return slug.Length == 0 ? "host" : slug;
     }
+
+    private static List<string> ParseHostValues(string value)
+    {
+        var match = Regex.Match(value, @"^-m\s+str\s+(.+)$",
+            RegexOptions.IgnoreCase);
+        if (!match.Success) return [];
+        return match.Groups[1].Value
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static int IndexOf(JsonElement element, int fallback) =>
+        element.TryGetProperty("index", out var value) &&
+        value.TryGetInt32(out var index)
+            ? index
+            : fallback;
 
     private static (string? Address, int? Port) ParseBind(string value)
     {
