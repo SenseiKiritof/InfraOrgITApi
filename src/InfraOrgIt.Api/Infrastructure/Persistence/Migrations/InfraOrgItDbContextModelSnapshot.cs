@@ -2778,6 +2778,13 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("varchar(100)");
 
+                    b.Property<bool>("Backup")
+                        .HasColumnType("tinyint(1)");
+
+                    b.Property<string>("Check")
+                        .HasMaxLength(50)
+                        .HasColumnType("varchar(50)");
+
                     b.Property<string>("CheckStatus")
                         .HasMaxLength(50)
                         .HasColumnType("varchar(50)");
@@ -2785,11 +2792,17 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                     b.Property<DateTime>("CollectedAt")
                         .HasColumnType("datetime(6)");
 
+                    b.Property<bool>("Configured")
+                        .HasColumnType("tinyint(1)");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("datetime(6)");
 
                     b.Property<int>("HaproxyInstanceId")
                         .HasColumnType("int");
+
+                    b.Property<bool>("Runtime")
+                        .HasColumnType("tinyint(1)");
 
                     b.Property<string>("Server")
                         .IsRequired()

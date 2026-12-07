@@ -609,6 +609,98 @@ public sealed class HaproxyClientTests
                 CancellationToken.None));
     }
 
+    [Fact]
+    public async Task ReadConfiguration_reads_full_sections_raw_and_reloads()
+    {
+        var handler = new FakeHandler(new Dictionary<string, string>
+        {
+            ["/v3/info"] = """{"api":{"version":"v3.0"}}""",
+            ["/v3/services/haproxy/configuration/global"] =
+                """{"daemon":true,"maxconn":2048}""",
+            ["/v3/services/haproxy/configuration/defaults"] =
+                """[{"name":"http","mode":"http"}]""",
+            ["/v3/services/haproxy/configuration/frontends"] =
+                """[{"name":"fe_https","binds":[{"name":"bind_1","port":443}]}]""",
+            ["/v3/services/haproxy/configuration/backends"] =
+                """[{"name":"be_shop","servers":{"web01":{"name":"web01","address":"10.0.0.1","port":8080}}}]""",
+            ["/v3/services/haproxy/configuration/raw"] =
+                "global\n    daemon\n\ndefaults\n    mode http\n",
+            ["/v3/services/haproxy/reloads"] =
+                """[{"id":"r1","reload_timestamp":1730000000,"status":"succeeded","response":""}]"""
+        });
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.ReadConfigurationAsync(CancellationToken.None);
+
+        Assert.Contains("daemon", result.Raw, StringComparison.Ordinal);
+        Assert.NotNull(result.Global);
+        Assert.Single(result.Defaults);
+        Assert.Single(result.Frontends);
+        Assert.Single(result.Backends);
+        var reload = Assert.Single(result.Reloads);
+        Assert.Equal("r1", reload.Id);
+        Assert.Equal(1730000000, reload.ReloadTimestamp);
+        Assert.Equal("succeeded", reload.Status);
+        Assert.Null(reload.Response);
+        Assert.Contains(handler.Requests, x =>
+            x.Path == "/v3/services/haproxy/configuration/frontends" &&
+            x.Query.Contains("full_section=true", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Refresh_merges_configured_and_runtime_servers()
+    {
+        var handler = new FakeHandler(new Dictionary<string, string>
+        {
+            ["/v3/info"] = """{"api":{"version":"v3.0"}}""",
+            ["/v3/services/haproxy/configuration/version"] = "1",
+            ["/v3/services/haproxy/configuration/frontends"] = "[]",
+            ["/v3/services/haproxy/configuration/backends"] =
+                """[{"name":"be_shop","servers":{"web01":{"name":"web01","address":"10.0.0.1","port":8080,"check":"enabled","weight":10,"backup":true}}}]""",
+            ["/v3/services/haproxy/stats/native"] = """
+                {"stats":[
+                  {"type":"server","backend_name":"be_shop","name":"web01","stats":{"addr":"10.0.0.1:8080","status":"UP","check_status":"200","weight":10}},
+                  {"type":"server","backend_name":"be_shop","name":"web02","stats":{"addr":"10.0.0.2:8080","status":"DOWN","check_status":"503","weight":1}}
+                ]}
+                """,
+            ["/v3/services/haproxy/storage/ssl_certificates"] = "[]"
+        });
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.RefreshAsync(CancellationToken.None);
+
+        Assert.Equal(2, result.Servers.Count);
+        var configured = result.Servers.Single(x => x.Server == "web01");
+        Assert.True(configured.Configured);
+        Assert.True(configured.Runtime);
+        Assert.Equal("enabled", configured.Check);
+        Assert.True(configured.Backup);
+        Assert.Equal("UP", configured.Status);
+        Assert.Equal(10, configured.Weight);
+        Assert.Equal("10.0.0.1:8080", configured.Address);
+
+        var runtimeOnly = result.Servers.Single(x => x.Server == "web02");
+        Assert.False(runtimeOnly.Configured);
+        Assert.True(runtimeOnly.Runtime);
+        Assert.Null(runtimeOnly.Check);
+        Assert.False(runtimeOnly.Backup);
+        Assert.Equal("DOWN", runtimeOnly.Status);
+
+        Assert.Contains(handler.Requests, x =>
+            x.Path == "/v3/services/haproxy/configuration/backends" &&
+            x.Query.Contains("full_section=true", StringComparison.Ordinal));
+    }
+
     private static JsonElement Body(RecordedRequest request)
     {
         using var document = JsonDocument.Parse(request.Body);
@@ -764,11 +856,16 @@ public sealed class HaproxyClientTests
     private sealed class FakeHandler(Dictionary<string, string> responses)
         : HttpMessageHandler
     {
+        public List<RecordedRequest> Requests { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var path = request.RequestUri?.AbsolutePath ?? "";
+            Requests.Add(new RecordedRequest(
+                request.Method, path,
+                request.RequestUri?.Query ?? "", ""));
             if (!responses.TryGetValue(path, out var body))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
