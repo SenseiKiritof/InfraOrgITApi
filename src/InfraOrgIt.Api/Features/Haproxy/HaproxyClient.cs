@@ -607,6 +607,89 @@ public sealed class HaproxyClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Replaces the default backend of a frontend in a single Data Plane API
+    /// transaction, commits it and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateDefaultBackendAsync(
+        string frontendName, string backendName, CancellationToken ct)
+    {
+        var frontend = Name(frontendName, "FrontendName");
+        var backend = Name(backendName, "BackendName");
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends", ct);
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends", ct);
+
+        JsonElement? existingFrontend = null;
+        foreach (var item in frontends)
+        {
+            if (!string.Equals(Text(item, "name"), frontend,
+                    StringComparison.Ordinal))
+                continue;
+            existingFrontend = item;
+            break;
+        }
+        if (existingFrontend is null)
+            throw Guard.Unprocessable($"Il frontend {frontend} non esiste.");
+        var frontendMode = Text(existingFrontend.Value, "mode").ToLowerInvariant();
+        if (frontendMode is not ("http" or "tcp")) frontendMode = "http";
+
+        JsonElement? existingBackend = null;
+        foreach (var item in backends)
+        {
+            if (!string.Equals(Text(item, "name"), backend,
+                    StringComparison.Ordinal))
+                continue;
+            existingBackend = item;
+            break;
+        }
+        if (existingBackend is null)
+            throw Guard.Unprocessable($"Il backend {backend} non esiste.");
+        var backendMode = Text(existingBackend.Value, "mode").ToLowerInvariant();
+        if (backendMode is not ("http" or "tcp")) backendMode = "http";
+        if (backendMode != frontendMode)
+            throw Guard.Unprocessable(
+                "Frontend e backend devono avere lo stesso mode.");
+
+        var payload = new Dictionary<string, object?>();
+        foreach (var property in existingFrontend.Value.EnumerateObject())
+            payload[property.Name] = property.Value.Clone();
+        payload["default_backend"] = backend;
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/configuration/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version,
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}",
+                    configVersion, transaction),
+                payload, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Deletes an existing host/path route from a frontend in a single Data
     /// Plane API transaction, commits it and waits for the reload.
     /// </summary>

@@ -627,8 +627,8 @@ public static class HaproxyEndpoints
             .SingleOrDefaultAsync(
                 x => x.Id == routeId && x.HaproxyInstanceId == id, ct)
             ?? throw Guard.NotFound("Rotta HAProxy", routeId);
-        if (snapshot.IsDefault || snapshot.Mode != "http" ||
-            string.IsNullOrEmpty(snapshot.Host) || snapshot.RawCondition != null)
+        if (!snapshot.IsDefault && (snapshot.Mode != "http" ||
+            string.IsNullOrEmpty(snapshot.Host) || snapshot.RawCondition != null))
             throw Guard.Unprocessable(
                 "La rotta selezionata non è modificabile.");
 
@@ -636,13 +636,29 @@ public static class HaproxyEndpoints
         {
             await using var client = await clients.CreateAsync(
                 instance, instance.Server, ct);
-            var result = await client.UpdateRouteAsync(
-                snapshot.Frontend, snapshot.Host, snapshot.Path,
-                snapshot.Backend, input, ct);
+            var result = snapshot.IsDefault
+                ? await client.UpdateDefaultBackendAsync(
+                    snapshot.Frontend, input.BackendName ?? "", ct)
+                : await client.UpdateRouteAsync(
+                    snapshot.Frontend, snapshot.Host, snapshot.Path,
+                    snapshot.Backend, input, ct);
             await clientCache.InvalidateAsync(id);
-            await audit.RecordAsync(AuditEntries.Change(
-                user, "haproxy.route.update", "HaproxyInstance", id,
-                detail: new
+            object detail = snapshot.IsDefault
+                ? new
+                {
+                    Old = new
+                    {
+                        snapshot.Frontend,
+                        snapshot.Backend
+                    },
+                    New = new
+                    {
+                        input.BackendName
+                    },
+                    result.ReloadId,
+                    result.Status
+                }
+                : new
                 {
                     Old = new
                     {
@@ -659,7 +675,10 @@ public static class HaproxyEndpoints
                     },
                     result.ReloadId,
                     result.Status
-                }), ct);
+                };
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.route.update", "HaproxyInstance", id,
+                detail: detail), ct);
             return Results.Ok(result);
         }
         catch (ApiException)

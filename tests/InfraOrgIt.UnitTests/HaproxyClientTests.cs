@@ -414,6 +414,63 @@ public sealed class HaproxyClientTests
     }
 
     [Fact]
+    public async Task UpdateDefaultBackend_replaces_frontend_default_backend()
+    {
+        var handler = new RouteUpdateHandler
+        {
+            Frontends = """[{"name":"fe_https","mode":"http","default_backend":"be_old","balance":"roundrobin"}]""",
+            Backends = """[{"name":"be_old","mode":"http"},{"name":"be_new","mode":"http"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.UpdateDefaultBackendAsync(
+            "fe_https", "be_new", CancellationToken.None);
+
+        Assert.Equal("r1", result.ReloadId);
+        Assert.Equal("succeeded", result.Status);
+
+        var frontendPut = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https");
+        Assert.Contains("transaction_id=tx1", frontendPut.Query);
+        var frontendBody = Body(frontendPut);
+        Assert.Equal("fe_https", frontendBody.GetProperty("name").GetString());
+        Assert.Equal("be_new",
+            frontendBody.GetProperty("default_backend").GetString());
+        Assert.Equal("roundrobin",
+            frontendBody.GetProperty("balance").GetString());
+
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+    }
+
+    [Fact]
+    public async Task UpdateDefaultBackend_rejects_unknown_backend()
+    {
+        var handler = new RouteUpdateHandler
+        {
+            Frontends = """[{"name":"fe_https","mode":"http","default_backend":"be_old"}]""",
+            Backends = """[{"name":"be_old","mode":"http"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.UpdateDefaultBackendAsync(
+                "fe_https", "be_missing", CancellationToken.None));
+    }
+
+    [Fact]
     public async Task DeleteRoute_deletes_rule_and_acl_for_unique_host()
     {
         var handler = new RouteUpdateHandler
@@ -619,7 +676,7 @@ public sealed class HaproxyClientTests
     private sealed class RouteUpdateHandler : HttpMessageHandler
     {
         public List<RecordedRequest> Requests { get; } = [];
-        public string Frontends { get; init; } = "[]";
+        public string Frontends { get; set; } = "[]";
         public string Backends { get; init; } = "[]";
         public string Acls { get; init; } = "[]";
         public string Rules { get; init; } = "[]";
@@ -656,6 +713,12 @@ public sealed class HaproxyClientTests
             if (request.Method == HttpMethod.Post &&
                 path == "/v3/services/haproxy/configuration/transactions")
                 return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
+            if (request.Method == HttpMethod.Put &&
+                path == "/v3/services/haproxy/configuration/frontends/fe_https")
+            {
+                Frontends = "[" + body + "]";
+                return Json(body);
+            }
             if (request.Method == HttpMethod.Put &&
                 path == "/v3/services/haproxy/configuration/transactions/tx1")
             {
