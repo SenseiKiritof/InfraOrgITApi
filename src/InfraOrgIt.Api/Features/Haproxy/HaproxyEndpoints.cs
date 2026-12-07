@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.RegularExpressions;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
@@ -74,6 +75,11 @@ public static class HaproxyEndpoints
         group.MapGet("/instances/{id:int}/servers", ListServersAsync);
         group.MapGet("/instances/{id:int}/deployments", DeploymentsAsync);
         group.MapGet("/instances/{id:int}/configuration", ConfigurationAsync);
+        group.MapGet("/instances/{id:int}/raw", GetRawAsync);
+        group.MapPost("/instances/{id:int}/raw/validate", ValidateRawAsync)
+            .RequireRateLimiting("remote-run");
+        group.MapPut("/instances/{id:int}/raw", ApplyRawAsync)
+            .RequireRateLimiting("remote-run");
         group.MapGet("/instances/{id:int}/live", LiveAsync);
         group.MapGet("/instances/{id:int}/metrics", MetricsAsync);
         group.MapGet("/instances/{id:int}/metrics/series", MetricsSeriesAsync);
@@ -650,6 +656,167 @@ public static class HaproxyEndpoints
             await using var client = await clients.CreateAsync(
                 instance, instance.Server, ct);
             var result = await client.ReadConfigurationAsync(ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(Trim(exception.Message, 500));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                Trim(exception.Message, 500), exception);
+        }
+    }
+
+    private const int MaxRawConfigLength = 1_000_000;
+
+    private static async Task<(HaproxyInstance Instance, Server Server)>
+        LoadDataPlaneTargetAsync(
+            int id,
+            ClaimsPrincipal user,
+            EnvironmentAccessService access,
+            InfraOrgItDbContext db,
+            bool admin,
+            CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        IReadOnlyCollection<int> environmentIds =
+            [instance.Server!.ProviderEnvironmentId];
+        if (admin)
+            await access.RequireAdminAsync(user, environmentIds, ct);
+        else
+            await access.RequireOperatorAsync(user, environmentIds, ct);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La configurazione raw richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+        return (instance, instance.Server);
+    }
+
+    private static string RawBody(HaproxyRawConfigInput input)
+    {
+        var raw = input.Raw ?? "";
+        if (string.IsNullOrWhiteSpace(raw))
+            throw Guard.Unprocessable("Raw è obbligatorio.");
+        if (raw.Length > MaxRawConfigLength)
+            throw Guard.Unprocessable(
+                $"Raw troppo lungo (max {MaxRawConfigLength} caratteri).");
+        return raw;
+    }
+
+    private static async Task<IResult> GetRawAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        CancellationToken ct)
+    {
+        var target = await LoadDataPlaneTargetAsync(
+            id, user, access, db, admin: false, ct);
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                target.Instance, target.Server, ct);
+            var raw = await client.GetRawConfigurationAsync(ct);
+            return Results.Ok(new HaproxyRawConfigDto(raw));
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(Trim(exception.Message, 500));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                Trim(exception.Message, 500), exception);
+        }
+    }
+
+    private static async Task<IResult> ValidateRawAsync(
+        int id,
+        HaproxyRawConfigInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        CancellationToken ct)
+    {
+        var target = await LoadDataPlaneTargetAsync(
+            id, user, access, db, admin: true, ct);
+        var raw = RawBody(input);
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                target.Instance, target.Server, ct);
+            await client.ValidateRawConfigurationAsync(raw, ct);
+            return Results.Ok(new { valid = true });
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(Trim(exception.Message, 500));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                Trim(exception.Message, 500), exception);
+        }
+    }
+
+    private static async Task<IResult> ApplyRawAsync(
+        int id,
+        HaproxyRawConfigInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var target = await LoadDataPlaneTargetAsync(
+            id, user, access, db, admin: true, ct);
+        var raw = RawBody(input);
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                target.Instance, target.Server, ct);
+            var result = await client.ApplyRawConfigurationAsync(raw, ct);
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.raw.apply", "HaproxyInstance", id,
+                detail: new
+                {
+                    Length = raw.Length,
+                    Sha256 = Convert.ToHexString(
+                        SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..16],
+                    result.ReloadId,
+                    result.Status
+                }), ct);
             return Results.Ok(result);
         }
         catch (ApiException)
@@ -2186,6 +2353,8 @@ public sealed record HaproxySecretsInput(
     string? StatsPassword,
     bool ClearPassword = false,
     bool ClearStatsPassword = false);
+
+public sealed record HaproxyRawConfigDto(string Raw);
 
 public sealed record HaproxyInstanceDto(
     int Id,

@@ -161,6 +161,10 @@ public sealed record HaproxyRouteUpdateInput(
 
 public sealed record HaproxyConfigResult(string? ReloadId, string Status);
 
+public sealed record HaproxyRawConfigResult(string Raw);
+
+public sealed record HaproxyRawConfigInput(string? Raw);
+
 public sealed record HaproxyBindInput(
     string? Address, int Port, bool Ssl, string? SslCertificate, string? Alpn);
 
@@ -257,6 +261,55 @@ public sealed class HaproxyClient : IAsyncDisposable
         var reloads = await ReloadsAsync(version, ct);
         return new HaproxyConfigurationResult(
             raw, global, defaults, frontends, backends, reloads);
+    }
+
+    public async Task<string> GetRawConfigurationAsync(CancellationToken ct)
+    {
+        var version = await DetectVersionAsync(ct);
+        instance.EffectiveApiVersion = version;
+        var raw = await GetTextAsync(version,
+            "services/haproxy/configuration/raw", ct);
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new InvalidOperationException(
+                "La configurazione raw non è disponibile.");
+        return raw;
+    }
+
+    public async Task ValidateRawConfigurationAsync(
+        string raw,
+        CancellationToken ct)
+    {
+        var version = await DetectVersionAsync(ct);
+        using var response = await SendRawAsync(version, HttpMethod.Post,
+            "services/haproxy/configuration/raw?only_validate=true", raw, ct);
+        if (!response.IsSuccessStatusCode)
+            throw new ArgumentException(
+                "Configurazione HAProxy non valida: " +
+                await RawErrorMessageAsync(response, ct));
+    }
+
+    public async Task<HaproxyConfigResult> ApplyRawConfigurationAsync(
+        string raw,
+        CancellationToken ct)
+    {
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        using var response = await SendRawAsync(version, HttpMethod.Post,
+            $"services/haproxy/configuration/raw?version={configVersion}&force_reload=true",
+            raw, ct);
+        if (!response.IsSuccessStatusCode)
+            throw new ArgumentException(
+                "Configurazione HAProxy non valida: " +
+                await RawErrorMessageAsync(response, ct));
+        var reloadId = response.Headers.TryGetValues("Reload-ID", out var values)
+            ? values.FirstOrDefault()
+            : null;
+        if (string.IsNullOrEmpty(reloadId))
+            return new HaproxyConfigResult(null, "applied");
+        var status = await WaitReloadAsync(version, reloadId, ct);
+        return new HaproxyConfigResult(reloadId, status);
     }
 
     /// <summary>
@@ -2425,6 +2478,41 @@ public sealed class HaproxyClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(text)) return null;
         using var document = JsonDocument.Parse(text);
         return document.RootElement.Clone();
+    }
+
+    private async Task<HttpResponseMessage> SendRawAsync(
+        string version,
+        HttpMethod method,
+        string target,
+        string raw,
+        CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(method, $"{version}/{target}")
+        {
+            Content = new StringContent(raw, Encoding.UTF8, "text/plain")
+        };
+        return await http.SendAsync(request, ct);
+    }
+
+    private static async Task<string> RawErrorMessageAsync(
+        HttpResponseMessage response,
+        CancellationToken ct)
+    {
+        var text = await response.Content.ReadAsStringAsync(ct);
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("message", out var message) &&
+                message.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(message.GetString()))
+                return Trim(message.GetString()!, 500);
+        }
+        catch (JsonException)
+        {
+            // body non JSON: si usa il testo grezzo
+        }
+        return Trim(text, 500);
     }
 
     private async Task<HaproxyConfigResult> CommitAsync(

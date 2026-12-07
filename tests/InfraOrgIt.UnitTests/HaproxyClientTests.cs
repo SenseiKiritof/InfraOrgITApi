@@ -1198,6 +1198,97 @@ public sealed class HaproxyClientTests
         Assert.Equal(0, Body(tcpPut).GetArrayLength());
     }
 
+    [Fact]
+    public async Task GetRaw_returns_config()
+    {
+        var handler = new RawConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var raw = await client.GetRawConfigurationAsync(CancellationToken.None);
+
+        Assert.Contains("normalize-uri path-merge-slashes", raw);
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Get &&
+            x.Path == "/v3/services/haproxy/configuration/raw");
+    }
+
+    [Fact]
+    public async Task ValidateRaw_sends_text_plain_and_only_validate()
+    {
+        var handler = new RawConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await client.ValidateRawConfigurationAsync("global\n", CancellationToken.None);
+
+        var post = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Post &&
+            x.Path == "/v3/services/haproxy/configuration/raw");
+        Assert.Contains("only_validate=true", post.Query);
+        Assert.Equal("text/plain", post.ContentType);
+        Assert.Equal("global\n", post.Body);
+    }
+
+    [Fact]
+    public async Task ValidateRaw_maps_400_message_to_argument_exception()
+    {
+        var handler = new RawConfigHandler
+        {
+            ValidateError =
+                """{"code":400,"message":"config: unknown normalizer 'bogus-normalizer' at line 5"}"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.ValidateRawConfigurationAsync("global\n", CancellationToken.None));
+
+        Assert.Contains("unknown normalizer", exception.Message);
+        Assert.Contains("line 5", exception.Message);
+    }
+
+    [Fact]
+    public async Task ApplyRaw_sends_version_force_reload_and_waits_reload()
+    {
+        var handler = new RawConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.ApplyRawConfigurationAsync(
+            "global\n", CancellationToken.None);
+
+        Assert.Equal("r1", result.ReloadId);
+        Assert.Equal("succeeded", result.Status);
+
+        var post = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Post &&
+            x.Path == "/v3/services/haproxy/configuration/raw");
+        Assert.Contains("version=1", post.Query);
+        Assert.Contains("force_reload=true", post.Query);
+        Assert.Equal("text/plain", post.ContentType);
+        Assert.Equal("global\n", post.Body);
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Get &&
+            x.Path == "/v3/services/haproxy/reloads/r1");
+    }
+
     private static JsonElement Body(RecordedRequest request)
     {
         using var document = JsonDocument.Parse(request.Body);
@@ -1205,7 +1296,8 @@ public sealed class HaproxyClientTests
     }
 
     private sealed record RecordedRequest(
-        HttpMethod Method, string Path, string Query, string Body);
+        HttpMethod Method, string Path, string Query, string Body,
+        string? ContentType = null);
 
     private sealed class ConfigHandler : HttpMessageHandler
     {
@@ -1488,6 +1580,71 @@ public sealed class HaproxyClientTests
                     : HttpStatusCode.OK);
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
+
+        private static HttpResponseMessage Json(
+            string body, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+    }
+
+    private sealed class RawConfigHandler : HttpMessageHandler
+    {
+        public List<RecordedRequest> Requests { get; } = [];
+        public string Raw { get; init; } =
+            "global\n    daemon\n\nfrontend fe\n    normalize-uri path-merge-slashes\n";
+        public string ValidateError { get; init; } = "";
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+            var body = request.Content is null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            Requests.Add(new RecordedRequest(
+                request.Method, path, uri.Query, body,
+                request.Content?.Headers.ContentType?.MediaType));
+
+            if (path == "/v3/info")
+                return Json("""{"api":{"version":"v3.0"}}""");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/version")
+                return Json("1");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/raw")
+                return Text(Raw);
+            if (request.Method == HttpMethod.Post &&
+                path == "/v3/services/haproxy/configuration/raw")
+            {
+                if (uri.Query.Contains("only_validate=true", StringComparison.Ordinal))
+                {
+                    return ValidateError.Length > 0
+                        ? Json(ValidateError, HttpStatusCode.BadRequest)
+                        : Text("", HttpStatusCode.Accepted);
+                }
+                var response = new HttpResponseMessage(HttpStatusCode.Accepted)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+                response.Headers.Add("Reload-ID", "r1");
+                return response;
+            }
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/reloads/r1")
+                return Json("""{"id":"r1","status":"succeeded"}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private static HttpResponseMessage Text(
+            string body, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "text/plain")
+            };
 
         private static HttpResponseMessage Json(
             string body, HttpStatusCode status = HttpStatusCode.OK) =>
