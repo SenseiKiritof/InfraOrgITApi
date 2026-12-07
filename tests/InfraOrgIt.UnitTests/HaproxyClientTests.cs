@@ -554,6 +554,185 @@ public sealed class HaproxyClientTests
     }
 
     [Fact]
+    public async Task CreateBind_generates_name_and_commits()
+    {
+        var handler = new BindCrudHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.CreateBindAsync(
+            "fe_https", new HaproxyBindInput(null, 19443, false, null, null),
+            CancellationToken.None);
+
+        Assert.Equal("r1", result.ReloadId);
+        Assert.Equal("succeeded", result.Status);
+
+        var post = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Post &&
+            x.Path.EndsWith("/frontends/fe_https/binds", StringComparison.Ordinal));
+        Assert.Contains("transaction_id=tx1", post.Query);
+        var body = Body(post);
+        Assert.Equal("bind_19443", body.GetProperty("name").GetString());
+        Assert.Equal(19443, body.GetProperty("port").GetInt32());
+        Assert.False(body.TryGetProperty("address", out _));
+        Assert.False(body.TryGetProperty("ssl", out _));
+
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/transactions/tx1");
+        Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task CreateBind_rejects_conflicting_port()
+    {
+        var handler = new BindCrudHandler
+        {
+            FrontendBinds = """[{"name":"bind_1","port":19443}]""",
+            Frontends =
+                """[{"name":"fe_https","binds":{"bind_1":{"name":"bind_1","port":19443}}}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.CreateBindAsync(
+                "fe_https", new HaproxyBindInput(null, 19443, false, null, null),
+                CancellationToken.None));
+
+        Assert.Equal(409, exception.StatusCode);
+        Assert.DoesNotContain(handler.Requests, x =>
+            x.Method == HttpMethod.Post &&
+            x.Path.EndsWith("/transactions", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task UpdateBind_preserves_name_and_commits()
+    {
+        var handler = new BindCrudHandler
+        {
+            FrontendBinds = """[{"name":"bind_1","port":443}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.UpdateBindAsync(
+            "fe_https", "bind_1",
+            new HaproxyBindInput("0.0.0.0", 8080, false, null, null),
+            CancellationToken.None);
+
+        Assert.Equal("r1", result.ReloadId);
+
+        var put = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/binds/bind_1");
+        Assert.Contains("transaction_id=tx1", put.Query);
+        var body = Body(put);
+        Assert.Equal("bind_1", body.GetProperty("name").GetString());
+        Assert.Equal(8080, body.GetProperty("port").GetInt32());
+        Assert.Equal("0.0.0.0", body.GetProperty("address").GetString());
+    }
+
+    [Fact]
+    public async Task UpdateBind_accepts_existing_colon_name()
+    {
+        var handler = new BindCrudHandler
+        {
+            FrontendBinds =
+                """[{"name":":8443","port":8443,"ssl":true,"ssl_certificate":"/etc/haproxy/certs/test.pem","alpn":"h2"}]""",
+            Frontends =
+                """[{"name":"fe_https","binds":{":8443":{"name":":8443","port":8443}}}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.UpdateBindAsync(
+            "fe_https", ":8443",
+            new HaproxyBindInput(
+                null, 8443, true, "/etc/haproxy/certs/test.pem", "h2"),
+            CancellationToken.None);
+
+        Assert.Equal("succeeded", result.Status);
+        var put = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path.Contains("/frontends/fe_https/binds/", StringComparison.Ordinal));
+        Assert.Contains("transaction_id=tx1", put.Query);
+        Assert.Equal(":8443", Body(put).GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task DeleteBind_rejects_last_bind()
+    {
+        var handler = new BindCrudHandler
+        {
+            FrontendBinds = """[{"name":"bind_1","port":443}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBindAsync("fe_https", "bind_1", CancellationToken.None));
+
+        Assert.Equal(422, exception.StatusCode);
+        Assert.Contains("almeno un bind", exception.Message);
+        Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task UpdateFrontend_preserves_unmodeled_fields()
+    {
+        var handler = new BindCrudHandler
+        {
+            Frontend =
+                """{"name":"fe_https","mode":"http","default_backend":"be_old","balance":"roundrobin","maxconn":2000}""",
+            Backends =
+                """[{"name":"be_old","mode":"http"},{"name":"be_new","mode":"http"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.UpdateFrontendAsync(
+            "fe_https", new HaproxyFrontendUpdateInput("http", "be_new"),
+            CancellationToken.None);
+
+        Assert.Equal("r1", result.ReloadId);
+
+        var put = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https");
+        Assert.Contains("transaction_id=tx1", put.Query);
+        var body = Body(put);
+        Assert.Equal("http", body.GetProperty("mode").GetString());
+        Assert.Equal("be_new", body.GetProperty("default_backend").GetString());
+        Assert.Equal("roundrobin", body.GetProperty("balance").GetString());
+        Assert.Equal(2000, body.GetProperty("maxconn").GetInt32());
+    }
+
+    [Fact]
     public async Task DeleteRoute_deletes_rule_and_acl_for_unique_host()
     {
         var handler = new RouteUpdateHandler
@@ -923,6 +1102,79 @@ public sealed class HaproxyClientTests
                 request.Method == HttpMethod.Put ||
                 request.Method == HttpMethod.Delete)
                 return Json("{}");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private static HttpResponseMessage Json(
+            string body, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+    }
+
+    private sealed class BindCrudHandler : HttpMessageHandler
+    {
+        public List<RecordedRequest> Requests { get; } = [];
+        public string FrontendBinds { get; set; } = "[]";
+        public string Frontends { get; set; } =
+            """[{"name":"fe_https","binds":{}}]""";
+        public string Frontend { get; set; } =
+            """{"name":"fe_https","mode":"http","default_backend":"be_old"}""";
+        public string Backends { get; set; } =
+            """[{"name":"be_old","mode":"http"}]""";
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+            var body = request.Content is null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            Requests.Add(new RecordedRequest(
+                request.Method, path, uri.Query, body));
+
+            if (path == "/v3/info")
+                return Json("""{"api":{"version":"v3.0"}}""");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/version")
+                return Json("1");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/backends")
+                return Json(Backends);
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/frontends")
+                return Json(Frontends);
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/frontends/fe_https/binds")
+                return Json(FrontendBinds);
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/frontends/fe_https")
+                return Json(Frontend);
+            if (request.Method == HttpMethod.Post &&
+                path == "/v3/services/haproxy/transactions")
+                return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
+            if (request.Method == HttpMethod.Put &&
+                path == "/v3/services/haproxy/transactions/tx1")
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.Accepted)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+                response.Headers.Add("Reload-ID", "r1");
+                return response;
+            }
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/reloads/r1")
+                return Json("""{"id":"r1","status":"succeeded"}""");
+            if (request.Method == HttpMethod.Post ||
+                request.Method == HttpMethod.Put ||
+                request.Method == HttpMethod.Delete)
+                return Json("{}", request.Method == HttpMethod.Post
+                    ? HttpStatusCode.Created
+                    : HttpStatusCode.OK);
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 

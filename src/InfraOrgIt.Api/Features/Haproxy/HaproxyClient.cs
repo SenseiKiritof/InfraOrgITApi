@@ -5,6 +5,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
@@ -160,6 +161,12 @@ public sealed record HaproxyRouteUpdateInput(
 
 public sealed record HaproxyConfigResult(string? ReloadId, string Status);
 
+public sealed record HaproxyBindInput(
+    string? Address, int Port, bool Ssl, string? SslCertificate, string? Alpn);
+
+public sealed record HaproxyFrontendUpdateInput(
+    string Mode, string? DefaultBackend);
+
 /// <summary>
 /// Per-instance HTTP client for the Data Plane API. Direct uses normal HTTPS;
 /// SshForward tunnels the HTTP connection through the server SSH session.
@@ -299,7 +306,9 @@ public sealed class HaproxyClient : IAsyncDisposable
                     continue;
                 foreach (var bind in binds.EnumerateObject())
                 {
-                    if (!BindConflicts(plan, bind.Value)) continue;
+                    if (plan.BindPort is not int planPort) continue;
+                    if (!BindConflicts(plan.BindAddress, planPort, bind.Value))
+                        continue;
                     var name = Text(item, "name");
                     throw Guard.Conflict(
                         $"Il bind {plan.BindAddress}:{plan.BindPort} è già usato dal frontend {name}.");
@@ -850,6 +859,347 @@ public sealed class HaproxyClient : IAsyncDisposable
                 await TryDeleteTransactionAsync(version, transactionId);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Creates a bind on a frontend in a single Data Plane API transaction,
+    /// commits it and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> CreateBindAsync(
+        string frontendName, HaproxyBindInput input, CancellationToken ct)
+    {
+        var frontend = Name(frontendName, "FrontendName");
+        var (address, port, sslCertificate, alpn) = ValidateBind(input);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var binds = await BindsAsync(version, frontend, ct);
+        await EnsureBindAvailableAsync(
+            version, frontend, address, port, null, ct);
+        var name = UniqueBindName(port, binds);
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            var body = new Dictionary<string, object?>
+            {
+                ["name"] = name,
+                ["port"] = port
+            };
+            if (address is not null) body["address"] = address;
+            if (input.Ssl)
+            {
+                body["ssl"] = true;
+                body["ssl_certificate"] = sslCertificate;
+                if (alpn is not null) body["alpn"] = alpn;
+            }
+            await PostOperationAsync(version,
+                $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}/binds",
+                configVersion, transaction, body, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Updates an existing bind on a frontend in a single Data Plane API
+    /// transaction, commits it and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateBindAsync(
+        string frontendName, string bindName, HaproxyBindInput input,
+        CancellationToken ct)
+    {
+        var frontend = Name(frontendName, "FrontendName");
+        var name = BindName(bindName);
+        var (address, port, sslCertificate, alpn) = ValidateBind(input);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var binds = await BindsAsync(version, frontend, ct);
+        var found = binds.Any(bind =>
+            string.Equals(Text(bind, "name"), name, StringComparison.Ordinal));
+        await EnsureBindAvailableAsync(
+            version, frontend, address, port, name, ct);
+        if (!found)
+            throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il bind {name} non esiste sul frontend {frontend}.");
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            var body = new Dictionary<string, object?>
+            {
+                ["name"] = name,
+                ["port"] = port
+            };
+            if (address is not null) body["address"] = address;
+            if (input.Ssl)
+            {
+                body["ssl"] = true;
+                body["ssl_certificate"] = sslCertificate;
+                if (alpn is not null) body["alpn"] = alpn;
+            }
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version,
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}/binds/{Uri.EscapeDataString(name)}",
+                    configVersion, transaction), body, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Deletes a bind from a frontend in a single Data Plane API transaction,
+    /// commits it and waits for the reload. The last bind is kept.
+    /// </summary>
+    public async Task<HaproxyConfigResult> DeleteBindAsync(
+        string frontendName, string bindName, CancellationToken ct)
+    {
+        var frontend = Name(frontendName, "FrontendName");
+        var name = BindName(bindName);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var binds = await BindsAsync(version, frontend, ct);
+        if (!binds.Any(bind => string.Equals(Text(bind, "name"), name,
+                StringComparison.Ordinal)))
+            throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il bind {name} non esiste sul frontend {frontend}.");
+        if (binds.Count <= 1)
+            throw Guard.Unprocessable(
+                "Il frontend deve avere almeno un bind.");
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Delete,
+                OperationTarget(version,
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}/binds/{Uri.EscapeDataString(name)}",
+                    configVersion, transaction), null, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Updates mode and default backend of a frontend in a single Data Plane
+    /// API transaction, preserving unmodeled fields, then commits and waits for
+    /// the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateFrontendAsync(
+        string frontendName, HaproxyFrontendUpdateInput input,
+        CancellationToken ct)
+    {
+        var frontend = Name(frontendName, "FrontendName");
+        var mode = Mode(input.Mode);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var existing = await GetJsonAsync(version,
+            $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}",
+            ct)
+            ?? throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il frontend {frontend} non esiste.");
+
+        var defaultBackend = string.IsNullOrWhiteSpace(input.DefaultBackend)
+            ? null
+            : input.DefaultBackend.Trim();
+        if (defaultBackend is not null)
+        {
+            var backends = await GetArrayAsync(version,
+                "services/haproxy/configuration/backends", ct);
+            JsonElement? existingBackend = null;
+            foreach (var item in backends)
+            {
+                if (!string.Equals(Text(item, "name"), defaultBackend,
+                        StringComparison.Ordinal))
+                    continue;
+                existingBackend = item;
+                break;
+            }
+            if (existingBackend is null)
+                throw Guard.Unprocessable(
+                    $"Il backend {defaultBackend} non esiste.");
+            var backendMode = Text(existingBackend.Value, "mode")
+                .ToLowerInvariant();
+            if (backendMode is not ("http" or "tcp")) backendMode = "http";
+            if (backendMode != mode)
+                throw Guard.Unprocessable(
+                    "Frontend e backend devono avere lo stesso mode.");
+        }
+
+        var payload = new Dictionary<string, object?>();
+        foreach (var property in existing.EnumerateObject())
+            payload[property.Name] = property.Value.Clone();
+        payload["mode"] = mode;
+        payload["default_backend"] = defaultBackend;
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version,
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}",
+                    configVersion, transaction), payload, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    private async Task<List<JsonElement>> BindsAsync(
+        string version, string frontend, CancellationToken ct) =>
+        await GetArrayAsync(version,
+            $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}/binds",
+            ct);
+
+    private async Task EnsureBindAvailableAsync(
+        string version, string frontend, string? address, int port,
+        string? excludeBindName, CancellationToken ct)
+    {
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends?full_section=true", ct);
+        foreach (var item in frontends)
+        {
+            if (!item.TryGetProperty("binds", out var binds) ||
+                binds.ValueKind != JsonValueKind.Object)
+                continue;
+            var existingFrontend = Text(item, "name");
+            foreach (var bind in binds.EnumerateObject())
+            {
+                if (string.Equals(existingFrontend, frontend,
+                        StringComparison.Ordinal) &&
+                    excludeBindName is not null &&
+                    string.Equals(Text(bind.Value, "name"), excludeBindName,
+                        StringComparison.Ordinal))
+                    continue;
+                if (!BindConflicts(address, port, bind.Value)) continue;
+                throw Guard.Conflict(
+                    $"Il bind {address ?? "*"}:{port} è già usato dal frontend {existingFrontend}.");
+            }
+        }
+    }
+
+    private static string BindName(string? value)
+    {
+        var text = Guard.Text(value, "Bind", 200);
+        if (text.Any(char.IsWhiteSpace))
+            throw Guard.Unprocessable("Bind non valido.");
+        return text;
+    }
+
+
+    private static string UniqueBindName(int port, List<JsonElement> binds)
+    {
+        var existing = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var bind in binds)
+        {
+            var name = Text(bind, "name");
+            if (name.Length > 0) existing.Add(name);
+        }
+        var baseName = "bind_" + port;
+        if (!existing.Contains(baseName)) return baseName;
+        for (var suffix = 2; suffix < 100; suffix++)
+        {
+            var candidate = baseName + "_" + suffix;
+            if (!existing.Contains(candidate)) return candidate;
+        }
+        throw Guard.Unprocessable(
+            "Impossibile generare un nome bind univoco.");
+    }
+
+    private static (string? Address, int Port, string? SslCertificate, string? Alpn)
+        ValidateBind(HaproxyBindInput input)
+    {
+        var port = Guard.Port(input.Port, "Port");
+        var address = string.IsNullOrWhiteSpace(input.Address)
+            ? null
+            : input.Address.Trim();
+        if (address is not null && !BindAddressPattern.IsMatch(address))
+            throw Guard.Unprocessable("Indirizzo del Bind non valido.");
+        var sslCertificate = string.IsNullOrWhiteSpace(input.SslCertificate)
+            ? null
+            : input.SslCertificate.Trim();
+        var alpn = string.IsNullOrWhiteSpace(input.Alpn)
+            ? null
+            : input.Alpn.Trim();
+        if (input.Ssl && sslCertificate is null)
+            throw Guard.Unprocessable(
+                "SslCertificate è obbligatorio per un bind SSL.");
+        if (!input.Ssl && (sslCertificate is not null || alpn is not null))
+            throw Guard.Unprocessable(
+                "SslCertificate/Alpn richiedono SSL.");
+        return (address, port, sslCertificate, alpn);
     }
 
     private sealed record RouteLocation(
@@ -1832,18 +2182,16 @@ public sealed class HaproxyClient : IAsyncDisposable
         return (address.Length == 0 ? null : address, port);
     }
 
-    private static bool BindConflicts(ConfigPlan plan, JsonElement bind)
+    private static bool BindConflicts(string? address, int port, JsonElement bind)
     {
-        if (plan.BindPort is not int port) return false;
         var bindPort = Text(bind, "port");
         if (!int.TryParse(bindPort, out var start)) return false;
         var rangeEnd = Text(bind, "port-range-end");
         var end = int.TryParse(rangeEnd, out var parsedEnd) ? parsedEnd : start;
         if (port < start || port > end) return false;
         var existing = Text(bind, "address");
-        return IsWildcardAddress(plan.BindAddress) || IsWildcardAddress(existing) ||
-               string.Equals(plan.BindAddress, existing,
-                   StringComparison.OrdinalIgnoreCase);
+        return IsWildcardAddress(address) || IsWildcardAddress(existing) ||
+               string.Equals(address, existing, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsWildcardAddress(string? address) =>
