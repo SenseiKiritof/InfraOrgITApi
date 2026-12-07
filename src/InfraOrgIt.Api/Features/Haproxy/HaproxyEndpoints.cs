@@ -40,6 +40,8 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("remote-run");
         group.MapPut("/instances/{id:int}/routes/{routeId:int}", UpdateRouteAsync)
             .RequireRateLimiting("remote-run");
+        group.MapDelete("/instances/{id:int}/routes/{routeId:int}", DeleteRouteAsync)
+            .RequireRateLimiting("remote-run");
         group.MapPost("/instances/{id:int}/refresh", RefreshAsync)
             .RequireRateLimiting("remote-run");
         group.MapPost("/instances/{id:int}/server-actions", ServerActionAsync)
@@ -655,6 +657,78 @@ public static class HaproxyEndpoints
                         input.Path,
                         input.BackendName
                     },
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(Trim(exception.Message, 500));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                Trim(exception.Message, 500), exception);
+        }
+    }
+
+    private static async Task<IResult> DeleteRouteAsync(
+        int id,
+        int routeId,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        var snapshot = await db.HaproxyRouteSnapshots.AsNoTracking()
+            .SingleOrDefaultAsync(
+                x => x.Id == routeId && x.HaproxyInstanceId == id, ct)
+            ?? throw Guard.NotFound("Rotta HAProxy", routeId);
+        if (snapshot.IsDefault || snapshot.Mode != "http" ||
+            string.IsNullOrEmpty(snapshot.Host) || snapshot.RawCondition != null)
+            throw Guard.Unprocessable(
+                "La rotta selezionata non è modificabile.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.DeleteRouteAsync(
+                snapshot.Frontend, snapshot.Host, snapshot.Path,
+                snapshot.Backend, ct);
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.route.delete", "HaproxyInstance", id,
+                detail: new
+                {
+                    snapshot.Frontend,
+                    snapshot.Host,
+                    snapshot.Path,
+                    snapshot.Backend,
                     result.ReloadId,
                     result.Status
                 }), ct);
