@@ -78,4 +78,65 @@ public sealed class HaproxyDataPlaneTests
         await Assert.ThrowsAsync<ApiException>(() =>
             client.ApplyConfigAsync(conflict, CancellationToken.None));
     }
+
+    [Fact]
+    public async Task Client_creates_and_deletes_a_bind_preserving_fixture_directives()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        if (string.IsNullOrWhiteSpace(url)) return;
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+
+        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        try
+        {
+            await client.DeleteBindAsync(
+                "fe_onestep_https", "bind_19443", CancellationToken.None);
+        }
+        catch (ApiException)
+        {
+            // bind assente: nessuna pulizia necessaria
+        }
+
+        var created = await client.CreateBindAsync(
+            "fe_onestep_https",
+            new HaproxyBindInput(null, 19443, false, null, null),
+            CancellationToken.None);
+        Assert.Equal("succeeded", created.Status);
+
+        var rawAfterCreate = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.Contains(":19443", rawAfterCreate);
+        Assert.Contains("http-request normalize-uri path-merge-slashes",
+            rawAfterCreate);
+
+        var updated = await client.UpdateBindAsync(
+            "fe_onestep_https", "bind_19443",
+            new HaproxyBindInput(null, 19444, false, null, null),
+            CancellationToken.None);
+        Assert.Equal("succeeded", updated.Status);
+        var rawAfterUpdate = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.Contains(":19444", rawAfterUpdate);
+        Assert.Contains("http-request normalize-uri path-merge-slashes",
+            rawAfterUpdate);
+
+        var deleted = await client.DeleteBindAsync(
+            "fe_onestep_https", "bind_19443", CancellationToken.None);
+        Assert.Equal("succeeded", deleted.Status);
+
+        var rawAfterDelete = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.DoesNotContain(":19443", rawAfterDelete);
+        Assert.Contains("http-request normalize-uri path-merge-slashes",
+            rawAfterDelete);
+        Assert.Contains("http-check send meth GET uri /health",
+            rawAfterDelete);
+        Assert.Contains("8443", rawAfterDelete);
+    }
 }
