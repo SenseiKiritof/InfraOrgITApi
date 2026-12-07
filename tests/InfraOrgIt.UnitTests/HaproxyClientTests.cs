@@ -261,6 +261,86 @@ public sealed class HaproxyClientTests
     }
 
     [Fact]
+    public async Task ApplyConfig_rejects_bind_used_by_another_frontend()
+    {
+        var handler = new ConfigHandler
+        {
+            Frontends =
+                """[{"name":"fe_https","binds":{"bind_1":{"port":443}}}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_test", true, "http", ":443",
+            "be_test", true, "http",
+            null, "10.0.0.5", 8080,
+            "app.example", "/");
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyConfigAsync(input, CancellationToken.None));
+
+        Assert.DoesNotContain(handler.Requests, x =>
+            x.Method == HttpMethod.Post &&
+            x.Path.EndsWith("/transactions", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ApplyConfig_creates_ssl_bind()
+    {
+        var handler = new ConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_test", true, "http", ":443",
+            "be_test", true, "http",
+            null, "10.0.0.5", 8080,
+            "app.example", "/",
+            true, "/etc/haproxy/certs/test.pem", "h2,http/1.1");
+
+        var result = await client.ApplyConfigAsync(input, CancellationToken.None);
+
+        Assert.Equal("succeeded", result.Status);
+
+        var bind = Body(handler.Requests.Single(x =>
+            x.Method == HttpMethod.Post &&
+            x.Path.EndsWith("/binds", StringComparison.Ordinal)));
+        Assert.Equal(443, bind.GetProperty("port").GetInt32());
+        Assert.True(bind.GetProperty("ssl").GetBoolean());
+        Assert.Equal("/etc/haproxy/certs/test.pem",
+            bind.GetProperty("ssl_certificate").GetString());
+        Assert.Equal("h2,http/1.1", bind.GetProperty("alpn").GetString());
+    }
+
+    [Fact]
+    public async Task ApplyConfig_rejects_ssl_bind_without_certificate()
+    {
+        var handler = new ConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var input = new HaproxyConfigInput(
+            "fe_test", true, "http", ":443",
+            "be_test", true, "http",
+            null, "10.0.0.5", 8080,
+            "app.example", "/",
+            true);
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyConfigAsync(input, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task UpdateRoute_updates_unique_acl_and_rule()
     {
         var handler = new RouteUpdateHandler
@@ -713,6 +793,7 @@ public sealed class HaproxyClientTests
     private sealed class ConfigHandler : HttpMessageHandler
     {
         public List<RecordedRequest> Requests { get; } = [];
+        public string Frontends { get; set; } = "[]";
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -733,7 +814,7 @@ public sealed class HaproxyClientTests
                 return Json("1");
             if (request.Method == HttpMethod.Get &&
                 path == "/v3/services/haproxy/configuration/frontends")
-                return Json("[]");
+                return Json(Frontends);
             if (request.Method == HttpMethod.Get &&
                 path == "/v3/services/haproxy/configuration/backends")
                 return Json("[]");
