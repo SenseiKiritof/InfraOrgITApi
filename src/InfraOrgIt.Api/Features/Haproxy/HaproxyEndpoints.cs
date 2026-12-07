@@ -48,6 +48,7 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("remote-run");
         group.MapGet("/instances/{id:int}/routes", ListRoutesAsync);
         group.MapGet("/instances/{id:int}/servers", ListServersAsync);
+        group.MapGet("/instances/{id:int}/configuration", ConfigurationAsync);
         group.MapGet("/instances/{id:int}/live", LiveAsync);
         group.MapGet("/instances/{id:int}/metrics", MetricsAsync);
         group.MapGet("/instances/{id:int}/metrics/series", MetricsSeriesAsync);
@@ -597,6 +598,52 @@ public static class HaproxyEndpoints
         }
     }
 
+    private static async Task<IResult> ConfigurationAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireOperatorAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La lettura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.ReadConfigurationAsync(ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            throw Guard.Unprocessable(Trim(exception.Message, 500));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                Trim(exception.Message, 500), exception);
+        }
+    }
+
     private static async Task<IResult> UpdateRouteAsync(
         int id,
         int routeId,
@@ -925,6 +972,8 @@ public static class HaproxyEndpoints
             items.Add(new HaproxyServerDto(
                 snapshot.Id, snapshot.Backend, snapshot.Server, snapshot.Address,
                 snapshot.Status, snapshot.CheckStatus, snapshot.Weight,
+                snapshot.Configured, snapshot.Runtime, snapshot.Check,
+                snapshot.Backup,
                 DateTime.SpecifyKind(snapshot.CollectedAt, DateTimeKind.Utc),
                 names));
         }
@@ -1567,6 +1616,10 @@ public sealed record HaproxyServerDto(
     string Status,
     string? CheckStatus,
     int? Weight,
+    bool Configured,
+    bool Runtime,
+    string? Check,
+    bool Backup,
     DateTime CollectedAt,
     IReadOnlyList<string> ApplicationNames);
 
