@@ -328,6 +328,7 @@ public static class HaproxyEndpoints
             }
         }
 
+        var apiHost = Guard.Text(input.ApiHost, "ApiHost", 200).Trim();
         var tlsUrl = statsOnly ? statsBaseUrl! : baseUrl;
         if (transport == "Direct" &&
             !tlsUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
@@ -344,6 +345,17 @@ public static class HaproxyEndpoints
              (statsUri is not null &&
               !HaproxyUrlRules.HostMatchesServer(statsUri, instance.Server!))))
             EnvironmentAccessService.RequireSystemAdmin(user);
+        if (transport == "SshForward" &&
+            ((baseUri is not null &&
+              !HaproxyUrlRules.HostMatchesServerOrLoopback(
+                  baseUri, instance.Server!)) ||
+             (statsUri is not null &&
+              !HaproxyUrlRules.HostMatchesServerOrLoopback(
+                  statsUri, instance.Server!)) ||
+             !HaproxyUrlRules.HostMatchesServerOrLoopback(
+                 apiHost, instance.Server!)))
+            throw Guard.Unprocessable(
+                "Con SshForward il target deve essere il server o loopback.");
 
         var apiPort = input.ApiPort ?? instance.ApiPort;
         if (apiPort is < 1 or > 65535)
@@ -371,7 +383,7 @@ public static class HaproxyEndpoints
         instance.Name = name;
         instance.BaseUrl = baseUrl;
         instance.Transport = transport;
-        instance.ApiHost = Guard.Text(input.ApiHost, "ApiHost", 200).Trim();
+        instance.ApiHost = apiHost;
         instance.ApiPort = apiPort;
         instance.ApiVersion = apiVersion;
         instance.Username = Guard.OptionalText(input.Username, "Username", 100);
@@ -635,6 +647,7 @@ public static class HaproxyEndpoints
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
+        HttpContext http,
         CancellationToken ct)
     {
         var instance = await db.HaproxyInstances
@@ -643,6 +656,9 @@ public static class HaproxyEndpoints
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireOperatorAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var accessInfo = await access.GetAsync(user, ct);
+        var isAdmin = accessInfo.AdminEnvironmentIds.Contains(
+            instance.Server.ProviderEnvironmentId);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La lettura della configurazione richiede la Data Plane API.");
@@ -655,7 +671,16 @@ public static class HaproxyEndpoints
         {
             await using var client = await clients.CreateAsync(
                 instance, instance.Server, ct);
-            var result = await client.ReadConfigurationAsync(ct);
+            var result = await client.ReadConfigurationAsync(isAdmin, ct);
+            if (!isAdmin)
+                result = result with
+                {
+                    Raw = "",
+                    Reloads = result.Reloads
+                        .Select(reload => reload with { Response = null })
+                        .ToList()
+                };
+            http.Response.Headers.CacheControl = "no-store";
             return Results.Ok(result);
         }
         catch (ApiException)
@@ -723,15 +748,17 @@ public static class HaproxyEndpoints
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
+        HttpContext http,
         CancellationToken ct)
     {
         var target = await LoadDataPlaneTargetAsync(
-            id, user, access, db, admin: false, ct);
+            id, user, access, db, admin: true, ct);
         try
         {
             await using var client = await clients.CreateAsync(
                 target.Instance, target.Server, ct);
             var raw = await client.GetRawConfigurationAsync(ct);
+            http.Response.Headers.CacheControl = "no-store";
             return Results.Ok(new HaproxyRawConfigDto(raw));
         }
         catch (ApiException)
