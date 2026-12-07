@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 
@@ -68,5 +69,13 @@ public sealed class HaproxyDataPlaneTests
             rawAfterDelete);
         Assert.Contains("http-check send meth GET uri /health",
             rawAfterDelete);
+
+        var conflict = new HaproxyConfigInput(
+            "fe_conflict_test", true, "http", ":8443",
+            "be_conflict_test", true, "http",
+            "srv_conflict", "127.0.0.1", 51010,
+            "conflict.example", "/");
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyConfigAsync(conflict, CancellationToken.None));
     }
 }

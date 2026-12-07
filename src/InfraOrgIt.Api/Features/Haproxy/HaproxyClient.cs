@@ -150,7 +150,10 @@ public sealed record HaproxyConfigInput(
     string? ServerAddress,
     int? ServerPort,
     string? Host,
-    string? Path);
+    string? Path,
+    bool BindSsl = false,
+    string? SslCertificate = null,
+    string? Alpn = null);
 
 public sealed record HaproxyRouteUpdateInput(
     string? Host, string? Path, string? BackendName);
@@ -253,7 +256,7 @@ public sealed class HaproxyClient : IAsyncDisposable
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
         var frontends = await GetArrayAsync(version,
-            "services/haproxy/configuration/frontends", ct);
+            "services/haproxy/configuration/frontends?full_section=true", ct);
         var backends = await GetArrayAsync(version,
             "services/haproxy/configuration/backends", ct);
         var defaults = await GetArrayAsync(version,
@@ -287,6 +290,22 @@ public sealed class HaproxyClient : IAsyncDisposable
         if (!plan.NewFrontend && existingFrontend is null)
             throw Guard.Unprocessable(
                 $"Il frontend {plan.FrontendName} non esiste.");
+        if (plan.NewFrontend)
+        {
+            foreach (var item in frontends)
+            {
+                if (!item.TryGetProperty("binds", out var binds) ||
+                    binds.ValueKind != JsonValueKind.Object)
+                    continue;
+                foreach (var bind in binds.EnumerateObject())
+                {
+                    if (!BindConflicts(plan, bind.Value)) continue;
+                    var name = Text(item, "name");
+                    throw Guard.Conflict(
+                        $"Il bind {plan.BindAddress}:{plan.BindPort} è già usato dal frontend {name}.");
+                }
+            }
+        }
 
         var frontendMode = plan.FrontendMode;
         if (existingFrontend is JsonElement existing)
@@ -426,6 +445,12 @@ public sealed class HaproxyClient : IAsyncDisposable
                 };
                 if (!string.IsNullOrEmpty(plan.BindAddress))
                     bind["address"] = plan.BindAddress;
+                if (plan.BindSsl)
+                {
+                    bind["ssl"] = true;
+                    bind["ssl_certificate"] = plan.SslCertificate;
+                    if (plan.Alpn is not null) bind["alpn"] = plan.Alpn;
+                }
                 await PostOperationAsync(version,
                     $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/binds",
                     configVersion, transaction, bind, ct);
@@ -1807,6 +1832,23 @@ public sealed class HaproxyClient : IAsyncDisposable
         return (address.Length == 0 ? null : address, port);
     }
 
+    private static bool BindConflicts(ConfigPlan plan, JsonElement bind)
+    {
+        if (plan.BindPort is not int port) return false;
+        var bindPort = Text(bind, "port");
+        if (!int.TryParse(bindPort, out var start)) return false;
+        var rangeEnd = Text(bind, "port-range-end");
+        var end = int.TryParse(rangeEnd, out var parsedEnd) ? parsedEnd : start;
+        if (port < start || port > end) return false;
+        var existing = Text(bind, "address");
+        return IsWildcardAddress(plan.BindAddress) || IsWildcardAddress(existing) ||
+               string.Equals(plan.BindAddress, existing,
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsWildcardAddress(string? address) =>
+        string.IsNullOrWhiteSpace(address) || address is "0.0.0.0" or "::" or "*";
+
     private static string Name(string? value, string field)
     {
         var text = Guard.Text(value, field, 60);
@@ -1837,7 +1879,10 @@ public sealed class HaproxyClient : IAsyncDisposable
         string? ServerAddress,
         int? ServerPort,
         string? Host,
-        string? Path)
+        string? Path,
+        bool BindSsl,
+        string? SslCertificate,
+        string? Alpn)
     {
         public static ConfigPlan Validate(HaproxyConfigInput input)
         {
@@ -1863,6 +1908,23 @@ public sealed class HaproxyClient : IAsyncDisposable
                     "Bind è obbligatorio per un frontend nuovo.");
             if (!string.IsNullOrWhiteSpace(input.Bind))
                 (bindAddress, bindPort) = ParseBind(input.Bind);
+
+            var sslCertificate = string.IsNullOrWhiteSpace(input.SslCertificate)
+                ? null
+                : input.SslCertificate.Trim();
+            var alpn = string.IsNullOrWhiteSpace(input.Alpn)
+                ? null
+                : input.Alpn.Trim();
+            if (input.BindSsl && sslCertificate is null)
+                throw Guard.Unprocessable(
+                    "SslCertificate è obbligatorio per un bind SSL.");
+            if (!input.NewFrontend &&
+                (input.BindSsl || sslCertificate is not null || alpn is not null))
+                throw Guard.Unprocessable(
+                    "SSL/ALPN si applicano solo a un frontend nuovo.");
+            if (!input.BindSsl && (sslCertificate is not null || alpn is not null))
+                throw Guard.Unprocessable(
+                    "SslCertificate/Alpn richiedono SSL.");
 
             string? host = null;
             string? path = null;
@@ -1907,7 +1969,8 @@ public sealed class HaproxyClient : IAsyncDisposable
 
             return new ConfigPlan(frontend, input.NewFrontend, frontendMode,
                 bindAddress, bindPort, backend, input.NewBackend, backendMode,
-                serverName, serverAddress, serverPort, host, path);
+                serverName, serverAddress, serverPort, host, path,
+                input.BindSsl, sslCertificate, alpn);
         }
     }
 
