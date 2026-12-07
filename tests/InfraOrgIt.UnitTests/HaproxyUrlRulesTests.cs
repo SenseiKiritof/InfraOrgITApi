@@ -1,3 +1,4 @@
+using System.Net;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
@@ -52,6 +53,50 @@ public sealed class HaproxyUrlRulesTests
             new Uri("https://other.example.com"), server));
         Assert.False(HaproxyUrlRules.HostMatchesServer(
             new Uri("https://169.254.169.254"), server));
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("localhost")]
+    [InlineData("::1")]
+    public void SshForward_allows_loopback_or_the_server(string host)
+    {
+        var server = new Server
+        {
+            IpAddress = "10.0.0.5",
+            Hostname = "proxy.example.com",
+            PublicIpAddress = "203.0.113.7"
+        };
+
+        Assert.True(HaproxyUrlRules.HostMatchesServerOrLoopback(host, server));
+    }
+
+    [Fact]
+    public void SshForward_rejects_other_hosts()
+    {
+        var server = new Server { IpAddress = "10.0.0.5" };
+
+        Assert.False(HaproxyUrlRules.HostMatchesServerOrLoopback(
+            "169.254.169.254", server));
+        Assert.False(HaproxyUrlRules.HostMatchesServerOrLoopback(
+            "other.example.com", server));
+    }
+
+    [Fact]
+    public void Dns_addresses_must_match_the_server()
+    {
+        var server = new Server
+        {
+            IpAddress = "10.0.0.5",
+            PublicIpAddress = "203.0.113.7"
+        };
+
+        Assert.True(HaproxyUrlRules.AddressesMatchServer(
+            [IPAddress.Parse("10.0.0.5")], server));
+        Assert.True(HaproxyUrlRules.AddressesMatchServer(
+            [IPAddress.Parse("203.0.113.7")], server));
+        Assert.False(HaproxyUrlRules.AddressesMatchServer(
+            [IPAddress.Parse("169.254.169.254")], server));
     }
 
     [Fact]
