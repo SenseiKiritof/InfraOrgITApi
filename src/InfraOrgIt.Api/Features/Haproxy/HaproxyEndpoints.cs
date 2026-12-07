@@ -961,7 +961,8 @@ public static class HaproxyEndpoints
         var items = new List<HaproxyServerDto>(snapshots.Count);
         foreach (var snapshot in snapshots)
         {
-            var names = MatchApplicationsByAddress(deployments, snapshot.Address);
+            var names = MatchApplicationsByAddress(
+                deployments, snapshot.Address, instance.Server.IpAddress);
             if (names.Count == 0)
             {
                 backendApplications ??= await LoadBackendApplicationsAsync(
@@ -980,11 +981,15 @@ public static class HaproxyEndpoints
         return Results.Ok(items);
     }
 
-    private static IReadOnlyList<string> MatchApplicationsByAddress(
-        List<ServerApplication> deployments, string? address)
+    internal static IReadOnlyList<string> MatchApplicationsByAddress(
+        List<ServerApplication> deployments, string? address,
+        string? haproxyHostIp)
     {
         var (host, port) = ParseAddress(address);
         if (host.Length == 0 || port is null) return [];
+        if ((host is "127.0.0.1" or "localhost" or "::1" or "0:0:0:0:0:0:0:1")
+            && !string.IsNullOrWhiteSpace(haproxyHostIp))
+            host = haproxyHostIp;
         return deployments
             .Where(x => x.HostPort == port &&
                 x.Server is not null &&
