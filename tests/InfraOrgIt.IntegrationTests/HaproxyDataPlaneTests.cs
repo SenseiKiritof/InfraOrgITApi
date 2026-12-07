@@ -1,4 +1,6 @@
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
@@ -138,5 +140,66 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("http-check send meth GET uri /health",
             rawAfterDelete);
         Assert.Contains("8443", rawAfterDelete);
+    }
+
+    [Fact]
+    public async Task Client_updates_server_and_health_check_of_a_dedicated_backend()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        if (string.IsNullOrWhiteSpace(url)) return;
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+
+        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await client.ApplyConfigAsync(new HaproxyConfigInput(
+            "fe_phase5_test", true, "http", ":19445",
+            "be_phase5_test", true, "http",
+            "srv_phase5", "127.0.0.1", 59998,
+            "phase5.example", "/"), CancellationToken.None);
+
+        var updatedServer = await client.UpdateServerAsync(
+            "be_phase5_test", "srv_phase5",
+            new HaproxyServerInput("srv_phase5", "127.0.0.1", 59999, true, null, false),
+            CancellationToken.None);
+        Assert.Equal("succeeded", updatedServer.Status);
+        var rawAfterServerUpdate = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.Contains("59999", rawAfterServerUpdate);
+
+        var healthCheck = await client.UpdateHealthCheckAsync(
+            "be_phase5_test",
+            new HaproxyHealthCheckInput(
+                "http", "GET", "/health", "phase5.example", "200"),
+            CancellationToken.None);
+        Assert.Equal("succeeded", healthCheck.Status);
+        var rawAfterHealthCheck = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.Contains("option httpchk", rawAfterHealthCheck);
+        Assert.Contains("http-check send", rawAfterHealthCheck);
+        Assert.Contains("http-check expect", rawAfterHealthCheck);
+
+        var deleted = await client.DeleteServerAsync(
+            "be_phase5_test", "srv_phase5", CancellationToken.None);
+        Assert.Equal("succeeded", deleted.Status);
+        var rawAfterDelete = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.DoesNotContain("59999", rawAfterDelete);
+
+        var cleared = await client.UpdateHealthCheckAsync(
+            "be_phase5_test",
+            new HaproxyHealthCheckInput("none", null, null, null, null),
+            CancellationToken.None);
+        Assert.Equal("succeeded", cleared.Status);
+        var backend = await http.GetFromJsonAsync<JsonElement>(
+            "/v3/services/haproxy/configuration/backends/be_phase5_test");
+        Assert.False(backend.TryGetProperty("adv_check", out _));
+        var checks = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/backends/be_phase5_test/http_checks");
+        Assert.Equal("[]", checks.Trim());
     }
 }
