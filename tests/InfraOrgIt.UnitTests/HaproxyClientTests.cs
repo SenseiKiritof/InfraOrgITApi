@@ -413,6 +413,141 @@ public sealed class HaproxyClientTests
             x.Path.EndsWith("/transactions", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task DeleteRoute_deletes_rule_and_acl_for_unique_host()
+    {
+        var handler = new RouteUpdateHandler
+        {
+            Frontends = """[{"name":"fe_https","mode":"http"}]""",
+            Backends = """[{"name":"be_old","mode":"http"}]""",
+            Acls = """[{"acl_name":"h_shop","criterion":"var(txn.host)","value":"-m str old.example","index":0}]""",
+            Rules = """[{"name":"be_old","cond":"if","cond_test":"h_shop { path_beg / }","index":0}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.DeleteRouteAsync(
+            "fe_https", "old.example", "/", "be_old", CancellationToken.None);
+
+        Assert.Equal("succeeded", result.Status);
+
+        var ruleDelete = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Delete &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/backend_switching_rules/0");
+        Assert.Contains("transaction_id=tx1", ruleDelete.Query);
+
+        var aclDelete = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Delete &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/acls/0");
+        Assert.Contains("transaction_id=tx1", aclDelete.Query);
+
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+    }
+
+    [Fact]
+    public async Task DeleteRoute_removes_host_from_shared_acl()
+    {
+        var handler = new RouteUpdateHandler
+        {
+            Frontends = """[{"name":"fe_https","mode":"http"}]""",
+            Backends = """[{"name":"be_old","mode":"http"}]""",
+            Acls = """[{"acl_name":"h_shop","criterion":"var(txn.host)","value":"-m str a.example b.example","index":0}]""",
+            Rules = """[{"name":"be_old","cond":"if","cond_test":"h_shop { path_beg / }","index":0}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.DeleteRouteAsync(
+            "fe_https", "a.example", "/", "be_old", CancellationToken.None);
+
+        Assert.Equal("succeeded", result.Status);
+
+        var aclPut = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/acls/0");
+        Assert.Contains("transaction_id=tx1", aclPut.Query);
+        var aclBody = Body(aclPut);
+        Assert.Equal("h_shop", aclBody.GetProperty("acl_name").GetString());
+        Assert.Equal("var(txn.host)", aclBody.GetProperty("criterion").GetString());
+        Assert.Equal("-m str b.example", aclBody.GetProperty("value").GetString());
+
+        Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+    }
+
+    [Fact]
+    public async Task DeleteRoute_keeps_acl_when_other_rules_reference_it()
+    {
+        var handler = new RouteUpdateHandler
+        {
+            Frontends = """[{"name":"fe_https","mode":"http"}]""",
+            Backends = """[{"name":"be_old","mode":"http"},{"name":"be_other","mode":"http"}]""",
+            Acls = """[{"acl_name":"h_shop","criterion":"var(txn.host)","value":"-m str a.example","index":0}]""",
+            Rules = """[{"name":"be_old","cond":"if","cond_test":"h_shop { path_beg /one }","index":0},{"name":"be_other","cond":"if","cond_test":"h_shop { path_beg /two }","index":1}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.DeleteRouteAsync(
+            "fe_https", "a.example", "/one", "be_old", CancellationToken.None);
+
+        Assert.Equal("succeeded", result.Status);
+
+        var ruleDelete = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Delete &&
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/backend_switching_rules/0");
+        Assert.Contains("transaction_id=tx1", ruleDelete.Query);
+
+        Assert.DoesNotContain(handler.Requests, x =>
+            x.Method == HttpMethod.Delete &&
+            x.Path.EndsWith("/acls/0", StringComparison.Ordinal));
+        Assert.DoesNotContain(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path.EndsWith("/acls/0", StringComparison.Ordinal));
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+    }
+
+    [Fact]
+    public async Task DeleteRoute_rejects_missing_route()
+    {
+        var handler = new RouteUpdateHandler
+        {
+            Frontends = """[{"name":"fe_https","mode":"http"}]""",
+            Backends = """[{"name":"be_old","mode":"http"}]""",
+            Acls = """[{"acl_name":"h_shop","criterion":"var(txn.host)","value":"-m str other.example","index":0}]""",
+            Rules = "[]"
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteRouteAsync(
+                "fe_https", "old.example", "/", "be_old",
+                CancellationToken.None));
+    }
+
     private static JsonElement Body(RecordedRequest request)
     {
         using var document = JsonDocument.Parse(request.Body);
