@@ -23,6 +23,22 @@ public sealed class HaproxyDataPlaneTests
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
         var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
+
+        var configuration = await client.ReadConfigurationAsync(
+            CancellationToken.None);
+        Assert.Contains(configuration.Frontends, item =>
+            item.GetProperty("name").GetString() == "fe_onestep_https");
+        Assert.Contains(configuration.Backends, item =>
+            item.GetProperty("name").GetString() == "be_onestep_portal");
+        Assert.Contains("http-request normalize-uri path-merge-slashes",
+            configuration.Raw);
+        Assert.NotEmpty(configuration.Reloads);
+
+        var refresh = await client.RefreshAsync(CancellationToken.None);
+        var configuredServer = Assert.Single(refresh.Servers,
+            item => item.Server.StartsWith("onestep-portal"));
+        Assert.True(configuredServer.Configured);
+
         var host = $"it-{Guid.NewGuid():N}.example";
         var input = new HaproxyConfigInput(
             "fe_onestep_https", false, null, null,

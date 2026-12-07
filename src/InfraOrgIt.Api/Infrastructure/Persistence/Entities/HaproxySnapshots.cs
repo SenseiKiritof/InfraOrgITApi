@@ -28,6 +28,10 @@ public sealed class HaproxyServerSnapshot : EntityBase
     public string Status { get; set; } = "";
     public string? CheckStatus { get; set; }
     public int? Weight { get; set; }
+    public bool Configured { get; set; } = true;
+    public bool Runtime { get; set; } = true;
+    public string? Check { get; set; }
+    public bool Backup { get; set; }
     public DateTime CollectedAt { get; set; }
 
     public HaproxyInstance? HaproxyInstance { get; set; }

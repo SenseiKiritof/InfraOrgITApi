@@ -310,6 +310,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.Property(x => x.Address).HasMaxLength(300);
             e.Property(x => x.Status).HasMaxLength(50);
             e.Property(x => x.CheckStatus).HasMaxLength(50);
+            e.Property(x => x.Check).HasMaxLength(50);
             e.HasIndex(x => new { x.HaproxyInstanceId, x.Backend, x.Server }).IsUnique();
             e.HasOne(x => x.HaproxyInstance).WithMany(x => x.Servers)
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.Cascade);

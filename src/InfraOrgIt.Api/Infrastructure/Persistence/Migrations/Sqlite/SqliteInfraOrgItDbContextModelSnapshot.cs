@@ -2776,6 +2776,13 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
                         .HasMaxLength(100)
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("Backup")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Check")
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("CheckStatus")
                         .HasMaxLength(50)
                         .HasColumnType("TEXT");
@@ -2783,10 +2790,16 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
                     b.Property<DateTime>("CollectedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("Configured")
+                        .HasColumnType("INTEGER");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("datetime(6)");
 
                     b.Property<int>("HaproxyInstanceId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("Runtime")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("Server")

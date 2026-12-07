@@ -99,7 +99,9 @@ public sealed class HaproxyRefreshRunner(
                     rows.Where(x => x.Kind == "server")
                         .Select(x => new HaproxyServerResult(
                             x.Proxy, x.Server, x.Address, x.Status,
-                            x.CheckStatus, (int)x.Weight))
+                            x.CheckStatus, (int)x.Weight,
+                            Configured: false, Runtime: true, Check: null,
+                            Backup: false))
                         .ToList(),
                     [],
                     null);
@@ -149,6 +151,10 @@ public sealed class HaproxyRefreshRunner(
                     Status = server.Status,
                     CheckStatus = server.CheckStatus,
                     Weight = server.Weight,
+                    Configured = server.Configured,
+                    Runtime = server.Runtime,
+                    Check = server.Check,
+                    Backup = server.Backup,
                     CollectedAt = now
                 });
             foreach (var certificate in result.Certificates)

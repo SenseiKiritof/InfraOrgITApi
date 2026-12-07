@@ -34,7 +34,22 @@ public sealed record HaproxyServerResult(
     string Address,
     string Status,
     string? CheckStatus,
-    int? Weight);
+    int? Weight,
+    bool Configured,
+    bool Runtime,
+    string? Check,
+    bool Backup);
+
+public sealed record HaproxyConfigurationResult(
+    string Raw,
+    JsonElement? Global,
+    IReadOnlyList<JsonElement> Defaults,
+    IReadOnlyList<JsonElement> Frontends,
+    IReadOnlyList<JsonElement> Backends,
+    IReadOnlyList<HaproxyReloadResult> Reloads);
+
+public sealed record HaproxyReloadResult(
+    string Id, long ReloadTimestamp, string Status, string? Response);
 
 public sealed record HaproxyRefreshResult(
     IReadOnlyList<HaproxyRouteResult> Routes,
@@ -202,6 +217,26 @@ public sealed class HaproxyClient : IAsyncDisposable
     {
         var version = await DetectVersionAsync(ct);
         return await ConfigurationVersionAsync(version, ct);
+    }
+
+    public async Task<HaproxyConfigurationResult> ReadConfigurationAsync(
+        CancellationToken ct)
+    {
+        var version = await DetectVersionAsync(ct);
+        instance.EffectiveApiVersion = version;
+        var global = await GetJsonAsync(version,
+            "services/haproxy/configuration/global", ct);
+        var defaults = await GetArrayAsync(version,
+            "services/haproxy/configuration/defaults?full_section=true", ct);
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends?full_section=true", ct);
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends?full_section=true", ct);
+        var raw = await GetTextAsync(version,
+            "services/haproxy/configuration/raw", ct);
+        var reloads = await ReloadsAsync(version, ct);
+        return new HaproxyConfigurationResult(
+            raw, global, defaults, frontends, backends, reloads);
     }
 
     /// <summary>
@@ -1373,9 +1408,50 @@ public sealed class HaproxyClient : IAsyncDisposable
         string version,
         CancellationToken ct)
     {
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends?full_section=true", ct);
+        var result = new List<HaproxyServerResult>();
+        var index = new Dictionary<(string Backend, string Server), int>();
+        foreach (var backend in backends)
+        {
+            var backendName = Text(backend, "name");
+            if (backendName.Length == 0) continue;
+            if (!backend.TryGetProperty("servers", out var servers) ||
+                servers.ValueKind != JsonValueKind.Object)
+                continue;
+            foreach (var server in servers.EnumerateObject())
+            {
+                var value = server.Value;
+                var name = Text(value, "name");
+                if (name.Length == 0) name = server.Name;
+                if (name.Length == 0) continue;
+                var address = Text(value, "address");
+                var port = Text(value, "port");
+                if (address.Length > 0 && port.Length > 0 &&
+                    !address.Contains(':'))
+                    address = $"{address}:{port}";
+                var check = Text(value, "check");
+                var key = (Trim(backendName, 100), Trim(name, 200));
+                if (index.ContainsKey(key)) continue;
+                index[key] = result.Count;
+                result.Add(new HaproxyServerResult(
+                    key.Item1,
+                    key.Item2,
+                    Trim(address, 300),
+                    "config",
+                    null,
+                    value.TryGetProperty("weight", out var weight) &&
+                    weight.TryGetInt32(out var parsedWeight) ? parsedWeight : null,
+                    Configured: true,
+                    Runtime: false,
+                    check.Length == 0 ? null : Trim(check, 50),
+                    value.TryGetProperty("backup", out var backup) &&
+                    backup.ValueKind == JsonValueKind.True));
+            }
+        }
+
         var stats = await GetArrayAsync(version,
             "services/haproxy/stats/native", ct);
-        var result = new List<HaproxyServerResult>();
         foreach (var row in stats)
         {
             if (!string.Equals(Text(row, "type"), "server",
@@ -1385,18 +1461,49 @@ public sealed class HaproxyClient : IAsyncDisposable
             var backend = Text(row, "backend_name");
             var name = Text(row, "name");
             if (backend.Length == 0 || name.Length == 0) continue;
+            var status = Trim(Text(values, "status"), 50);
+            var checkStatus = Text(values, "check_status");
+            var key = (Trim(backend, 100), Trim(name, 200));
+            if (index.TryGetValue(key, out var position))
+            {
+                var existing = result[position];
+                result[position] = existing with
+                {
+                    Address = existing.Address.Length == 0
+                        ? Trim(Text(values, "addr"), 300)
+                        : existing.Address,
+                    Status = status,
+                    CheckStatus = checkStatus.Length == 0
+                        ? null
+                        : Trim(checkStatus, 50),
+                    Weight = existing.Weight ?? (values.TryGetProperty(
+                        "weight", out var weight) &&
+                        weight.TryGetInt32(out var parsedWeight)
+                            ? parsedWeight
+                            : null),
+                    Runtime = true
+                };
+                continue;
+            }
+            index[key] = result.Count;
             result.Add(new HaproxyServerResult(
-                Trim(backend, 100),
-                Trim(name, 200),
+                key.Item1,
+                key.Item2,
                 Trim(Text(values, "addr"), 300),
-                Trim(Text(values, "status"), 50),
-                Trim(Text(values, "check_status"), 50),
-                values.TryGetProperty("weight", out var weight) &&
-                weight.TryGetInt32(out var value) ? value : null));
+                status,
+                checkStatus.Length == 0 ? null : Trim(checkStatus, 50),
+                values.TryGetProperty("weight", out var runtimeWeight) &&
+                runtimeWeight.TryGetInt32(out var runtimeWeightValue)
+                    ? runtimeWeightValue
+                    : null,
+                Configured: false,
+                Runtime: true,
+                Check: null,
+                Backup: false));
         }
         return result
-            .GroupBy(x => (x.Backend, x.Server))
-            .Select(x => x.First())
+            .OrderBy(x => x.Backend, StringComparer.Ordinal)
+            .ThenBy(x => x.Server, StringComparer.Ordinal)
             .ToList();
     }
 
@@ -1415,6 +1522,40 @@ public sealed class HaproxyClient : IAsyncDisposable
             stats.ValueKind == JsonValueKind.Array)
             return stats.EnumerateArray().ToList();
         return [];
+    }
+
+    private async Task<List<HaproxyReloadResult>> ReloadsAsync(
+        string version,
+        CancellationToken ct)
+    {
+        var items = await GetArrayAsync(version, "services/haproxy/reloads", ct);
+        var result = new List<HaproxyReloadResult>(items.Count);
+        foreach (var item in items)
+        {
+            var response = Text(item, "response");
+            result.Add(new HaproxyReloadResult(
+                Trim(Text(item, "id"), 200),
+                item.TryGetProperty("reload_timestamp", out var timestamp) &&
+                timestamp.TryGetInt64(out var value) ? value : 0,
+                Trim(Text(item, "status"), 50),
+                response.Length == 0 ? null : Trim(response, 500)));
+        }
+        return result;
+    }
+
+    private async Task<string> GetTextAsync(
+        string version,
+        string path,
+        CancellationToken ct)
+    {
+        var target = version == "v2" ? V2Path(path) : path;
+        using var response = await http.GetAsync(
+            $"{version}/{target}", ct);
+        if (response.StatusCode == HttpStatusCode.NotFound) return "";
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException(
+                $"Data Plane API HTTP {(int)response.StatusCode} su {path}");
+        return await response.Content.ReadAsStringAsync(ct);
     }
 
     private async Task<JsonElement?> GetJsonAsync(
