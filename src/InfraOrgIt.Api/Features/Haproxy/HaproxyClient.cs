@@ -167,6 +167,16 @@ public sealed record HaproxyBindInput(
 public sealed record HaproxyFrontendUpdateInput(
     string Mode, string? DefaultBackend);
 
+public sealed record HaproxyBackendUpdateInput(string Mode);
+
+public sealed record HaproxyServerInput(
+    string Name, string Address, int Port,
+    bool CheckEnabled, int? Weight, bool Backup);
+
+public sealed record HaproxyHealthCheckInput(
+    string Type, string? Method, string? Uri, string? Host,
+    string? ExpectedStatus);
+
 /// <summary>
 /// Per-instance HTTP client for the Data Plane API. Direct uses normal HTTPS;
 /// SshForward tunnels the HTTP connection through the server SSH session.
@@ -1117,6 +1127,297 @@ public sealed class HaproxyClient : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Updates the mode of a backend in a single Data Plane API transaction,
+    /// preserving unmodeled fields, then commits and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateBackendAsync(
+        string backendName, HaproxyBackendUpdateInput input,
+        CancellationToken ct)
+    {
+        var backend = Name(backendName, "BackendName");
+        var mode = Mode(input.Mode);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var existing = await GetJsonAsync(version,
+            $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
+            ct)
+            ?? throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il backend {backend} non esiste.");
+
+        var payload = CloneObject(existing);
+        payload["mode"] = mode;
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version,
+                    $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
+                    configVersion, transaction), payload, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Creates a server in a backend in a single Data Plane API transaction,
+    /// then commits and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> CreateServerAsync(
+        string backendName, HaproxyServerInput input, CancellationToken ct)
+    {
+        var backend = Name(backendName, "BackendName");
+        var (name, address, port) = ValidateServer(input);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var path =
+            $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}/servers";
+        var servers = await GetArrayAsync(version, path, ct);
+        if (servers.Any(server => string.Equals(Text(server, "name"), name,
+                StringComparison.Ordinal)))
+            throw Guard.Conflict(
+                $"Il server {name} esiste già nel backend {backend}.");
+
+        var body = new Dictionary<string, object?>
+        {
+            ["name"] = name,
+            ["address"] = address,
+            ["port"] = port,
+            ["check"] = Enabled(input.CheckEnabled),
+            ["backup"] = Enabled(input.Backup)
+        };
+        if (input.Weight is int weight) body["weight"] = weight;
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await PostOperationAsync(version, path, configVersion, transaction,
+                body, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Updates a server of a backend in a single Data Plane API transaction,
+    /// preserving unmodeled fields, then commits and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateServerAsync(
+        string backendName, string serverName, HaproxyServerInput input,
+        CancellationToken ct)
+    {
+        var backend = Name(backendName, "BackendName");
+        var server = Name(serverName, "ServerName");
+        var (name, address, port) = ValidateServer(input);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var path =
+            $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}/servers";
+        var servers = await GetArrayAsync(version, path, ct);
+        JsonElement? existing = null;
+        foreach (var item in servers)
+        {
+            if (!string.Equals(Text(item, "name"), server, StringComparison.Ordinal))
+                continue;
+            existing = item;
+            break;
+        }
+        if (existing is null)
+            throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il server {server} non esiste nel backend {backend}.");
+        if (!string.Equals(name, server, StringComparison.Ordinal) &&
+            servers.Any(item => string.Equals(Text(item, "name"), name,
+                StringComparison.Ordinal)))
+            throw Guard.Conflict(
+                $"Il server {name} esiste già nel backend {backend}.");
+
+        var body = CloneObject(existing.Value);
+        body["name"] = name;
+        body["address"] = address;
+        body["port"] = port;
+        body["check"] = Enabled(input.CheckEnabled);
+        body["backup"] = Enabled(input.Backup);
+        if (input.Weight is int weight) body["weight"] = weight;
+        else body.Remove("weight");
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version,
+                    $"{path}/{Uri.EscapeDataString(server)}",
+                    configVersion, transaction), body, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Deletes a server from a backend in a single Data Plane API transaction,
+    /// then commits and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> DeleteServerAsync(
+        string backendName, string serverName, CancellationToken ct)
+    {
+        var backend = Name(backendName, "BackendName");
+        var server = Name(serverName, "ServerName");
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var path =
+            $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}/servers";
+        var servers = await GetArrayAsync(version, path, ct);
+        if (!servers.Any(item => string.Equals(Text(item, "name"), server,
+                StringComparison.Ordinal)))
+            throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il server {server} non esiste nel backend {backend}.");
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Delete,
+                OperationTarget(version,
+                    $"{path}/{Uri.EscapeDataString(server)}",
+                    configVersion, transaction), null, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Sets the HTTP, TCP or disabled health check of a backend in a single
+    /// Data Plane API transaction, then commits and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> UpdateHealthCheckAsync(
+        string backendName, HaproxyHealthCheckInput input,
+        CancellationToken ct)
+    {
+        var backend = Name(backendName, "BackendName");
+        var (advCheck, httpChecks, tcpChecks) = HealthCheckPlan(input);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        var path =
+            $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}";
+        var existing = await GetJsonAsync(version, path, ct)
+            ?? throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il backend {backend} non esiste.");
+        await GetArrayAsync(version, $"{path}/http_checks", ct);
+        await GetArrayAsync(version, $"{path}/tcp_checks", ct);
+
+        var payload = CloneObject(existing);
+        payload["adv_check"] = advCheck;
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version, path, configVersion, transaction),
+                payload, ct);
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version, $"{path}/http_checks",
+                    configVersion, transaction), httpChecks, ct);
+            await SendJsonAsync(version, HttpMethod.Put,
+                OperationTarget(version, $"{path}/tcp_checks",
+                    configVersion, transaction), tcpChecks, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
     private async Task<List<JsonElement>> BindsAsync(
         string version, string frontend, CancellationToken ct) =>
         await GetArrayAsync(version,
@@ -1200,6 +1501,99 @@ public sealed class HaproxyClient : IAsyncDisposable
             throw Guard.Unprocessable(
                 "SslCertificate/Alpn richiedono SSL.");
         return (address, port, sslCertificate, alpn);
+    }
+
+    private static (string? AdvCheck, List<Dictionary<string, object?>> HttpChecks,
+        List<Dictionary<string, object?>> TcpChecks) HealthCheckPlan(
+        HaproxyHealthCheckInput input)
+    {
+        var type = (input.Type ?? "").Trim().ToLowerInvariant();
+        var httpChecks = new List<Dictionary<string, object?>>();
+        var tcpChecks = new List<Dictionary<string, object?>>();
+        switch (type)
+        {
+            case "http":
+                var method = string.IsNullOrWhiteSpace(input.Method)
+                    ? "GET"
+                    : input.Method.Trim().ToUpperInvariant();
+                if (method is not ("GET" or "HEAD"))
+                    throw Guard.Unprocessable(
+                        "Metodo del health check ammesso: GET, HEAD.");
+                var uri = (input.Uri ?? "").Trim();
+                if (!uri.StartsWith('/') || uri.Length > 255 ||
+                    uri.Any(char.IsWhiteSpace))
+                    throw Guard.Unprocessable(
+                        "Uri del health check non valido: deve iniziare con /.");
+                var status = (input.ExpectedStatus ?? "").Trim();
+                if (status.Length != 3 || !status.All(char.IsAsciiDigit))
+                    throw Guard.Unprocessable(
+                        "ExpectedStatus del health check deve avere 3 cifre.");
+                var host = string.IsNullOrWhiteSpace(input.Host)
+                    ? null
+                    : input.Host.Trim();
+                if (host is not null && host.Any(char.IsWhiteSpace))
+                    throw Guard.Unprocessable(
+                        "Host del health check non valido.");
+                var send = new Dictionary<string, object?>
+                {
+                    ["type"] = "send",
+                    ["method"] = method,
+                    ["uri"] = uri
+                };
+                if (host is not null)
+                    send["headers"] = new[]
+                    {
+                        new Dictionary<string, object?>
+                        {
+                            ["name"] = "Host",
+                            ["fmt"] = host
+                        }
+                    };
+                httpChecks.Add(send);
+                httpChecks.Add(new Dictionary<string, object?>
+                {
+                    ["type"] = "expect",
+                    ["match"] = "status",
+                    ["pattern"] = status
+                });
+                return ("httpchk", httpChecks, tcpChecks);
+            case "tcp":
+                tcpChecks.Add(new Dictionary<string, object?> { ["type"] = "connect" });
+                return ("tcp-check", httpChecks, tcpChecks);
+            case "none":
+                return (null, httpChecks, tcpChecks);
+            default:
+                throw Guard.Unprocessable(
+                    "Tipo health check ammesso: http, tcp, none.");
+        }
+    }
+
+    private static (string Name, string Address, int Port) ValidateServer(
+        HaproxyServerInput input)
+    {
+        var name = Name(input.Name, "ServerName");
+        var address = (input.Address ?? "").Trim();
+        if (!ServerAddressPattern.IsMatch(address))
+            throw Guard.Unprocessable(
+                "ServerAddress obbligatorio e valido (indirizzo IP o host).");
+        var port = Guard.Port(input.Port, "ServerPort");
+        return (name, address, port);
+    }
+
+    private static string Enabled(bool value) => value ? "enabled" : "disabled";
+
+    private static bool IsEnabled(JsonElement value) =>
+        value.ValueKind == JsonValueKind.True ||
+        (value.ValueKind == JsonValueKind.String &&
+         string.Equals(value.GetString(), "enabled",
+             StringComparison.OrdinalIgnoreCase));
+
+    private static Dictionary<string, object?> CloneObject(JsonElement element)
+    {
+        var payload = new Dictionary<string, object?>();
+        foreach (var property in element.EnumerateObject())
+            payload[property.Name] = property.Value.Clone();
+        return payload;
     }
 
     private sealed record RouteLocation(
@@ -1821,7 +2215,7 @@ public sealed class HaproxyClient : IAsyncDisposable
                     Runtime: false,
                     check.Length == 0 ? null : Trim(check, 50),
                     value.TryGetProperty("backup", out var backup) &&
-                    backup.ValueKind == JsonValueKind.True));
+                    IsEnabled(backup)));
             }
         }
 
