@@ -148,13 +148,14 @@ public sealed class HaproxyClientTests
                         !x.Path.EndsWith("/transactions", StringComparison.Ordinal))
             .ToList();
         Assert.All(posts, x => Assert.Contains("transaction_id=tx1", x.Query));
+        Assert.All(posts, x => Assert.DoesNotContain("version=", x.Query));
         Assert.Contains(posts, x => x.Path.EndsWith("/backends", StringComparison.Ordinal));
         Assert.Contains(posts, x => x.Path.EndsWith("/servers", StringComparison.Ordinal));
         Assert.Contains(posts, x => x.Path.EndsWith("/frontends", StringComparison.Ordinal));
         Assert.Contains(posts, x => x.Path.EndsWith("/binds", StringComparison.Ordinal));
-        Assert.Contains(posts, x => x.Path.EndsWith("/acls", StringComparison.Ordinal));
+        Assert.Contains(posts, x => x.Path.EndsWith("/acls/0", StringComparison.Ordinal));
         Assert.Contains(posts,
-            x => x.Path.EndsWith("/backend_switching_rules", StringComparison.Ordinal));
+            x => x.Path.EndsWith("/backend_switching_rules/0", StringComparison.Ordinal));
 
         var backend = Body(posts.Single(x =>
             x.Path.EndsWith("/backends", StringComparison.Ordinal)));
@@ -181,13 +182,13 @@ public sealed class HaproxyClientTests
         Assert.False(bind.TryGetProperty("address", out _));
 
         var acl = Body(posts.Single(x =>
-            x.Path.EndsWith("/acls", StringComparison.Ordinal)));
+            x.Path.EndsWith("/acls/0", StringComparison.Ordinal)));
         Assert.Equal("h_app_example", acl.GetProperty("acl_name").GetString());
         Assert.Equal("var(txn.host)", acl.GetProperty("criterion").GetString());
         Assert.Equal("-m str app.example", acl.GetProperty("value").GetString());
 
         var rule = Body(posts.Single(x =>
-            x.Path.EndsWith("/backend_switching_rules", StringComparison.Ordinal)));
+            x.Path.EndsWith("/backend_switching_rules/0", StringComparison.Ordinal)));
         Assert.Equal("be_test", rule.GetProperty("name").GetString());
         Assert.Equal("if", rule.GetProperty("cond").GetString());
         Assert.Equal("h_app_example { path_beg / }",
@@ -195,7 +196,7 @@ public sealed class HaproxyClientTests
 
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Put &&
-            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+            x.Path == "/v3/services/haproxy/transactions/tx1");
         Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
     }
 
@@ -288,6 +289,7 @@ public sealed class HaproxyClientTests
             x.Method == HttpMethod.Put &&
             x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/acls/0");
         Assert.Contains("transaction_id=tx1", aclPut.Query);
+        Assert.DoesNotContain("version=", aclPut.Query);
         var aclBody = Body(aclPut);
         Assert.Equal("h_shop", aclBody.GetProperty("acl_name").GetString());
         Assert.Equal("var(txn.host)", aclBody.GetProperty("criterion").GetString());
@@ -297,6 +299,7 @@ public sealed class HaproxyClientTests
             x.Method == HttpMethod.Put &&
             x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/backend_switching_rules/0");
         Assert.Contains("transaction_id=tx1", rulePut.Query);
+        Assert.DoesNotContain("version=", rulePut.Query);
         var ruleBody = Body(rulePut);
         Assert.Equal("be_new", ruleBody.GetProperty("name").GetString());
         Assert.Equal("if", ruleBody.GetProperty("cond").GetString());
@@ -305,7 +308,7 @@ public sealed class HaproxyClientTests
 
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Put &&
-            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+            x.Path == "/v3/services/haproxy/transactions/tx1");
         Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
     }
 
@@ -343,7 +346,7 @@ public sealed class HaproxyClientTests
 
         var aclPost = handler.Requests.Single(x =>
             x.Method == HttpMethod.Post &&
-            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/acls");
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/acls/1");
         var aclPostBody = Body(aclPost);
         Assert.Equal("h_a2_example",
             aclPostBody.GetProperty("acl_name").GetString());
@@ -352,7 +355,7 @@ public sealed class HaproxyClientTests
 
         var rulePost = handler.Requests.Single(x =>
             x.Method == HttpMethod.Post &&
-            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/backend_switching_rules");
+            x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/backend_switching_rules/1");
         var rulePostBody = Body(rulePost);
         Assert.Equal("be_new", rulePostBody.GetProperty("name").GetString());
         Assert.Equal("h_a2_example { path_beg /new }",
@@ -447,7 +450,7 @@ public sealed class HaproxyClientTests
 
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Put &&
-            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+            x.Path == "/v3/services/haproxy/transactions/tx1");
     }
 
     [Fact]
@@ -504,7 +507,7 @@ public sealed class HaproxyClientTests
 
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Put &&
-            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+            x.Path == "/v3/services/haproxy/transactions/tx1");
     }
 
     [Fact]
@@ -533,6 +536,7 @@ public sealed class HaproxyClientTests
             x.Method == HttpMethod.Put &&
             x.Path == "/v3/services/haproxy/configuration/frontends/fe_https/acls/0");
         Assert.Contains("transaction_id=tx1", aclPut.Query);
+        Assert.DoesNotContain("version=", aclPut.Query);
         var aclBody = Body(aclPut);
         Assert.Equal("h_shop", aclBody.GetProperty("acl_name").GetString());
         Assert.Equal("var(txn.host)", aclBody.GetProperty("criterion").GetString());
@@ -541,7 +545,7 @@ public sealed class HaproxyClientTests
         Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Put &&
-            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+            x.Path == "/v3/services/haproxy/transactions/tx1");
     }
 
     [Fact]
@@ -579,7 +583,7 @@ public sealed class HaproxyClientTests
             x.Path.EndsWith("/acls/0", StringComparison.Ordinal));
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Put &&
-            x.Path == "/v3/services/haproxy/configuration/transactions/tx1");
+            x.Path == "/v3/services/haproxy/transactions/tx1");
     }
 
     [Fact]
@@ -645,10 +649,10 @@ public sealed class HaproxyClientTests
                 path == "/v3/services/haproxy/configuration/defaults")
                 return Json("""[{"name":"http","mode":"http"}]""");
             if (request.Method == HttpMethod.Post &&
-                path == "/v3/services/haproxy/configuration/transactions")
+                path == "/v3/services/haproxy/transactions")
                 return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
             if (request.Method == HttpMethod.Put &&
-                path == "/v3/services/haproxy/configuration/transactions/tx1")
+                path == "/v3/services/haproxy/transactions/tx1")
             {
                 var response = new HttpResponseMessage(HttpStatusCode.Accepted)
                 {
@@ -660,6 +664,11 @@ public sealed class HaproxyClientTests
             if (request.Method == HttpMethod.Get &&
                 path == "/v3/services/haproxy/reloads/r1")
                 return Json("""{"id":"r1","status":"succeeded"}""");
+            if (uri.Query.Contains("version=", StringComparison.Ordinal) &&
+                uri.Query.Contains("transaction_id=", StringComparison.Ordinal))
+                return Json(
+                    """{"code":400,"message":"both version and transaction specified"}""",
+                    HttpStatusCode.BadRequest);
             if (request.Method == HttpMethod.Post)
                 return Json("{}", HttpStatusCode.Created);
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -711,8 +720,13 @@ public sealed class HaproxyClientTests
                 path == "/v3/services/haproxy/configuration/frontends/fe_https/backend_switching_rules")
                 return Json(Rules);
             if (request.Method == HttpMethod.Post &&
-                path == "/v3/services/haproxy/configuration/transactions")
+                path == "/v3/services/haproxy/transactions")
                 return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
+            if (uri.Query.Contains("version=", StringComparison.Ordinal) &&
+                uri.Query.Contains("transaction_id=", StringComparison.Ordinal))
+                return Json(
+                    """{"code":400,"message":"both version and transaction specified"}""",
+                    HttpStatusCode.BadRequest);
             if (request.Method == HttpMethod.Put &&
                 path == "/v3/services/haproxy/configuration/frontends/fe_https")
             {
@@ -720,7 +734,7 @@ public sealed class HaproxyClientTests
                 return Json(body);
             }
             if (request.Method == HttpMethod.Put &&
-                path == "/v3/services/haproxy/configuration/transactions/tx1")
+                path == "/v3/services/haproxy/transactions/tx1")
             {
                 var response = new HttpResponseMessage(HttpStatusCode.Accepted)
                 {

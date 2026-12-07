@@ -290,6 +290,8 @@ public sealed class HaproxyClient : IAsyncDisposable
         string? aclName = null;
         var coveredHost = false;
         var ruleTest = "";
+        var aclCount = 0;
+        var ruleCount = 0;
         if (plan.Host is not null)
         {
             var knownNames = new HashSet<string>(StringComparer.Ordinal);
@@ -298,6 +300,7 @@ public sealed class HaproxyClient : IAsyncDisposable
                 var encoded = Uri.EscapeDataString(plan.FrontendName);
                 var acls = await GetArrayAsync(version,
                     $"services/haproxy/configuration/frontends/{encoded}/acls", ct);
+                aclCount = acls.Count;
                 foreach (var acl in acls)
                 {
                     var name = Text(acl, "acl_name");
@@ -322,6 +325,7 @@ public sealed class HaproxyClient : IAsyncDisposable
                 var rules = await GetArrayAsync(version,
                     $"services/haproxy/configuration/frontends/{encoded}/backend_switching_rules",
                     ct);
+                ruleCount = rules.Count;
                 if (rules.Any(rule => string.Equals(Text(rule, "cond_test"),
                         ruleTest, StringComparison.Ordinal)))
                     throw Guard.Conflict(
@@ -338,7 +342,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         try
         {
             var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/configuration/transactions?version={configVersion}",
+                $"services/haproxy/transactions?version={configVersion}",
                 new { }, ct);
             transactionId = created is null ? "" : Text(created.Value, "id");
             if (transactionId.Length == 0)
@@ -396,7 +400,7 @@ public sealed class HaproxyClient : IAsyncDisposable
             {
                 if (!coveredHost)
                     await PostOperationAsync(version,
-                        $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/acls",
+                        $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/acls/{aclCount}",
                         configVersion, transaction,
                         new Dictionary<string, object?>
                         {
@@ -405,7 +409,7 @@ public sealed class HaproxyClient : IAsyncDisposable
                             ["value"] = $"-m str {plan.Host}"
                         }, ct);
                 await PostOperationAsync(version,
-                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/backend_switching_rules",
+                    $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(plan.FrontendName)}/backend_switching_rules/{ruleCount}",
                     configVersion, transaction,
                     new Dictionary<string, object?>
                     {
@@ -554,7 +558,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         try
         {
             var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/configuration/transactions?version={configVersion}",
+                $"services/haproxy/transactions?version={configVersion}",
                 new { }, ct);
             transactionId = created is null ? "" : Text(created.Value, "id");
             if (transactionId.Length == 0)
@@ -573,7 +577,8 @@ public sealed class HaproxyClient : IAsyncDisposable
                         ["value"] = "-m str " + string.Join(' ', putValues)
                     }, ct);
             if (postAcl)
-                await PostOperationAsync(version, aclPath, configVersion,
+                await PostOperationAsync(version,
+                    $"{aclPath}/{acls.Count}", configVersion,
                     transaction,
                     new Dictionary<string, object?>
                     {
@@ -593,7 +598,8 @@ public sealed class HaproxyClient : IAsyncDisposable
                         configVersion, transaction),
                     ruleBody, ct);
             else
-                await PostOperationAsync(version, rulePath, configVersion,
+                await PostOperationAsync(version,
+                    $"{rulePath}/{rules.Count}", configVersion,
                     transaction, ruleBody, ct);
 
             return await CommitAsync(version, configVersion, transaction, ct);
@@ -665,7 +671,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         try
         {
             var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/configuration/transactions?version={configVersion}",
+                $"services/haproxy/transactions?version={configVersion}",
                 new { }, ct);
             transactionId = created is null ? "" : Text(created.Value, "id");
             if (transactionId.Length == 0)
@@ -747,7 +753,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         try
         {
             var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/configuration/transactions?version={configVersion}",
+                $"services/haproxy/transactions?version={configVersion}",
                 new { }, ct);
             transactionId = created is null ? "" : Text(created.Value, "id");
             if (transactionId.Length == 0)
@@ -1479,8 +1485,10 @@ public sealed class HaproxyClient : IAsyncDisposable
     {
         var target = version == "v2" ? V2Path(path) : path;
         var separator = target.Contains('?') ? '&' : '?';
-        return target + separator + "version=" + configVersion +
-               "&transaction_id=" + Uri.EscapeDataString(transactionId);
+        return string.IsNullOrEmpty(transactionId)
+            ? target + separator + "version=" + configVersion
+            : target + separator + "transaction_id=" +
+              Uri.EscapeDataString(transactionId);
     }
 
     private async Task<JsonElement?> SendJsonAsync(
@@ -1519,7 +1527,7 @@ public sealed class HaproxyClient : IAsyncDisposable
             JsonSerializer.SerializeToUtf8Bytes(new { }));
         content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var response = await http.PutAsync(
-            $"{version}/services/haproxy/configuration/transactions/{Uri.EscapeDataString(transactionId)}?version={configVersion}",
+            $"{version}/services/haproxy/transactions/{Uri.EscapeDataString(transactionId)}?version={configVersion}",
             content, ct);
         var text = await response.Content.ReadAsStringAsync(ct);
         if (!response.IsSuccessStatusCode)
@@ -1563,7 +1571,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         try
         {
             using var response = await http.DeleteAsync(
-                $"{version}/services/haproxy/configuration/transactions/{Uri.EscapeDataString(transactionId)}",
+                $"{version}/services/haproxy/transactions/{Uri.EscapeDataString(transactionId)}",
                 CancellationToken.None);
         }
         catch (Exception)
