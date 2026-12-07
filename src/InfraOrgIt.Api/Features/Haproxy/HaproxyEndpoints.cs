@@ -48,6 +48,7 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("remote-run");
         group.MapGet("/instances/{id:int}/routes", ListRoutesAsync);
         group.MapGet("/instances/{id:int}/servers", ListServersAsync);
+        group.MapGet("/instances/{id:int}/deployments", DeploymentsAsync);
         group.MapGet("/instances/{id:int}/configuration", ConfigurationAsync);
         group.MapGet("/instances/{id:int}/live", LiveAsync);
         group.MapGet("/instances/{id:int}/metrics", MetricsAsync);
@@ -981,6 +982,39 @@ public static class HaproxyEndpoints
         return Results.Ok(items);
     }
 
+    private static async Task<IResult> DeploymentsAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances.AsNoTracking()
+            .Include(x => x.Server)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireOperatorAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var deployments = await db.ServerApplications.AsNoTracking()
+            .Where(x => x.Server!.ProviderEnvironmentId ==
+                instance.Server.ProviderEnvironmentId)
+            .Include(x => x.Server)
+            .Include(x => x.ApplicationVersion).ThenInclude(x => x!.Application)
+            .ToListAsync(ct);
+        var items = deployments
+            .Where(x => x.Server is not null)
+            .Select(x => new HaproxyDeploymentDto(
+                x.ServerId,
+                x.Server!.Name,
+                x.Server.IpAddress,
+                x.HostPort,
+                x.ApplicationVersion?.Application?.Name))
+            .OrderBy(x => x.ServerName, StringComparer.Ordinal)
+            .ThenBy(x => x.HostPort)
+            .ToList();
+        return Results.Ok(items);
+    }
+
     internal static IReadOnlyList<string> MatchApplicationsByAddress(
         List<ServerApplication> deployments, string? address,
         string? haproxyHostIp)
@@ -1627,6 +1661,13 @@ public sealed record HaproxyServerDto(
     bool Backup,
     DateTime CollectedAt,
     IReadOnlyList<string> ApplicationNames);
+
+public sealed record HaproxyDeploymentDto(
+    int ServerId,
+    string ServerName,
+    string ServerAddress,
+    int? HostPort,
+    string? ApplicationName);
 
 public sealed record HaproxyMetricPointDto(
     DateTime Timestamp,
