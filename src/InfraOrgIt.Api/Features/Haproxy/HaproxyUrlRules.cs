@@ -1,3 +1,4 @@
+using System.Net;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 
@@ -26,6 +27,49 @@ public static class HaproxyUrlRules
         Same(uri.Host, server.IpAddress) ||
         Same(uri.Host, server.Hostname) ||
         Same(uri.Host, server.PublicIpAddress);
+
+    /// <summary>
+    /// SshForward targets are reached from the managed server, so only the
+    /// server itself or loopback are allowed.
+    /// </summary>
+    public static bool HostMatchesServerOrLoopback(Uri uri, Server server) =>
+        HostMatchesServer(uri, server) || IsLoopback(uri.Host);
+
+    public static bool HostMatchesServerOrLoopback(string host, Server server) =>
+        Same(host, server.IpAddress) ||
+        Same(host, server.Hostname) ||
+        Same(host, server.PublicIpAddress) ||
+        IsLoopback(host);
+
+    public static bool AddressesMatchServer(
+        IReadOnlyCollection<IPAddress> addresses, Server server)
+    {
+        var allowed = new List<IPAddress>();
+        AddAddress(allowed, server.IpAddress);
+        AddAddress(allowed, server.PublicIpAddress);
+        return allowed.Count > 0 &&
+               addresses.Any(address => allowed.Any(equal =>
+                   NormalizeAddress(address).Equals(NormalizeAddress(equal))));
+    }
+
+    public static bool IsLoopback(string host)
+    {
+        var normalized = Normalize(host);
+        return string.Equals(normalized, "localhost",
+                   StringComparison.OrdinalIgnoreCase) ||
+               IPAddress.TryParse(normalized, out var address) &&
+               IPAddress.IsLoopback(address);
+    }
+
+    private static void AddAddress(List<IPAddress> addresses, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value) &&
+            IPAddress.TryParse(Normalize(value), out var address))
+            addresses.Add(address);
+    }
+
+    private static IPAddress NormalizeAddress(IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 
     private static bool Same(string host, string? candidate) =>
         !string.IsNullOrWhiteSpace(candidate) &&

@@ -912,6 +912,34 @@ public sealed class HaproxyClientTests
     }
 
     [Fact]
+    public async Task ReadConfiguration_can_skip_raw_for_operators()
+    {
+        var handler = new FakeHandler(new Dictionary<string, string>
+        {
+            ["/v3/info"] = """{"api":{"version":"v3.0"}}""",
+            ["/v3/services/haproxy/configuration/global"] =
+                """{"daemon":true}""",
+            ["/v3/services/haproxy/configuration/defaults"] = "[]",
+            ["/v3/services/haproxy/configuration/frontends"] = "[]",
+            ["/v3/services/haproxy/configuration/backends"] = "[]",
+            ["/v3/services/haproxy/reloads"] = "[]"
+        });
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.ReadConfigurationAsync(
+            includeRaw: false, CancellationToken.None);
+
+        Assert.Equal("", result.Raw);
+        Assert.DoesNotContain(handler.Requests, request =>
+            request.Path.EndsWith("/configuration/raw", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Refresh_merges_configured_and_runtime_servers()
     {
         var handler = new FakeHandler(new Dictionary<string, string>

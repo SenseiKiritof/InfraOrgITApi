@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -243,8 +244,12 @@ public sealed class HaproxyClient : IAsyncDisposable
         return await ConfigurationVersionAsync(version, ct);
     }
 
+    public Task<HaproxyConfigurationResult> ReadConfigurationAsync(
+        CancellationToken ct) =>
+        ReadConfigurationAsync(includeRaw: true, ct);
+
     public async Task<HaproxyConfigurationResult> ReadConfigurationAsync(
-        CancellationToken ct)
+        bool includeRaw, CancellationToken ct)
     {
         var version = await DetectVersionAsync(ct);
         instance.EffectiveApiVersion = version;
@@ -256,8 +261,10 @@ public sealed class HaproxyClient : IAsyncDisposable
             "services/haproxy/configuration/frontends?full_section=true", ct);
         var backends = await GetArrayAsync(version,
             "services/haproxy/configuration/backends?full_section=true", ct);
-        var raw = await GetTextAsync(version,
-            "services/haproxy/configuration/raw", ct);
+        var raw = includeRaw
+            ? await GetTextAsync(version,
+                "services/haproxy/configuration/raw", ct)
+            : "";
         var reloads = await ReloadsAsync(version, ct);
         return new HaproxyConfigurationResult(
             raw, global, defaults, frontends, backends, reloads);
@@ -2847,8 +2854,40 @@ public sealed class HaproxyClientFactory(
                 await session.OpenForwardAsync(
                     instance.ApiHost, instance.ApiPort, token);
         }
-        else if (!string.Equals(instance.Transport, "Direct",
+        else if (string.Equals(instance.Transport, "Direct",
                      StringComparison.OrdinalIgnoreCase))
+        {
+            if (new Uri(instance.BaseUrl).Scheme == Uri.UriSchemeHttps)
+                handler.ConnectCallback = async (context, token) =>
+                {
+                    var addresses = IPAddress.TryParse(
+                        context.DnsEndPoint.Host, out var literal)
+                        ? new[] { literal }
+                        : await Dns.GetHostAddressesAsync(
+                            context.DnsEndPoint.Host, token);
+                    var allowed = addresses.FirstOrDefault(address =>
+                        HaproxyUrlRules.AddressesMatchServer(
+                            [address], server));
+                    if (allowed is null)
+                        throw new HttpRequestException(
+                            "Il target Direct non risolve all'IP del server.");
+                    var socket = new Socket(
+                        allowed.AddressFamily, SocketType.Stream,
+                        ProtocolType.Tcp);
+                    try
+                    {
+                        await socket.ConnectAsync(
+                            allowed, context.DnsEndPoint.Port, token);
+                        return new NetworkStream(socket, ownsSocket: true);
+                    }
+                    catch
+                    {
+                        socket.Dispose();
+                        throw;
+                    }
+                };
+        }
+        else
         {
             throw new InvalidOperationException(
                 $"Trasporto {instance.Transport} non ancora supportato.");
