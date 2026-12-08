@@ -24,7 +24,7 @@ public sealed class ApplicationActionRunner(
     EnvironmentAccessService access,
     InfraOrgItDbContext db)
 {
-    private const string FreeCommandTemplateName = "Comando libero";
+    internal const string FreeCommandTemplateName = "Comando libero";
 
     public sealed record PreparedAction(
         CommandExecution Execution,
@@ -47,47 +47,8 @@ public sealed class ApplicationActionRunner(
         var prepared = await PrepareAsync(
             user, deploymentId, actionId, idempotencyKey, confirm, ct,
             command, requireCommand);
-        string? sudoPassword = null;
-        if (prepared.RequiresSudo)
-        {
-            var credential = prepared.Server.Credential
-                ?? throw Guard.Unprocessable(
-                    "Serve una credenziale SSH per eseguire l'azione con sudo.");
-            sudoPassword = credentials.ResolveSudo(credential);
-        }
-        try
-        {
-            await using var session = await ssh.ConnectAsync(prepared.Server, ct);
-            await db.SaveChangesAsync(ct);
-
-            var timeout = TimeSpan.FromMinutes(options.Value.CommandTimeoutMinutes);
-            var result = prepared.RequiresSudo
-                ? await session.RunSudoAsync(
-                    prepared.Script,
-                    sudoPassword,
-                    timeout,
-                    ct)
-                : await session.RunAsync(prepared.Script, timeout, ct);
-
-            CommandAudit.Complete(
-                prepared.Execution,
-                result,
-                options.Value,
-                prepared.CustomValues);
-            await db.SaveChangesAsync(ct);
-            return new CommandResultDto(
-                result.ExitCode, result.Output, result.TimedOut);
-        }
-        catch (Exception exception)
-        {
-            CommandAudit.Complete(
-                prepared.Execution,
-                new SshCommandResult(null, exception.Message),
-                options.Value,
-                prepared.CustomValues);
-            await db.SaveChangesAsync(CancellationToken.None);
-            throw;
-        }
+        return await ActionExecution.RunAsync(
+            ssh, credentials, options, db, prepared, ct);
     }
 
     /// <summary>

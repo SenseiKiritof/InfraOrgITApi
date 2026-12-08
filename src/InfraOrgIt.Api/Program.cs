@@ -249,6 +249,7 @@ builder.Services.AddHttpClient<AuditAnchorPublisher>(
 builder.Services.AddHostedService<AuditAnchorService>();
 builder.Services.AddScoped<ReachabilityRunner>();
 builder.Services.AddScoped<ApplicationActionRunner>();
+builder.Services.AddScoped<ServerActionRunner>();
 builder.Services.AddScoped<McpGrantService>();
 builder.Services.AddScoped<McpAgentService>();
 builder.Services.AddScoped<ApiTokenService>();
@@ -707,6 +708,7 @@ ServerCredentialsEndpoints.Map(app);
 CommandTemplateEndpoints.Map(app);
 RemoteClientEndpoints.Map(app);
 ApplicationActionsEndpoints.Map(app);
+ServerActionsEndpoints.Map(app);
 DatabaseQueryEndpoints.Map(app);
 ReachabilityEndpoints.Map(app);
 CommandExecutionEndpoints.Map(app);

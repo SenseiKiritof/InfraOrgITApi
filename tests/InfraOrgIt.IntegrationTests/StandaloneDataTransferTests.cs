@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using InfraOrgIt.Api.Features.Data;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using Microsoft.AspNetCore.Hosting;
@@ -161,6 +163,62 @@ public sealed class StandaloneDataTransferTests : IAsyncLifetime
         var dependency = await targetDb.ServerApplicationDependencies.SingleAsync();
         Assert.Equal("https://app.example.test/api", dependency.Url);
         Assert.Equal((await targetDb.ServerApplications.SingleAsync()).Id, dependency.SourceServerApplicationId);
+    }
+
+    [Fact]
+    public async Task Inventory_import_accepts_v1_documents_without_server_actions()
+    {
+        using var source = _factory.CreateClient();
+        await LocalLoginAsync(source);
+
+        var exported = await source.GetAsync("/api/data/export");
+        Assert.Equal(HttpStatusCode.OK, exported.StatusCode);
+        var node = System.Text.Json.Nodes.JsonNode.Parse(
+            await exported.Content.ReadAsStringAsync())!;
+        node.AsObject()["formatVersion"] = 1;
+        node.AsObject()["data"]!.AsObject().Remove("serverActions");
+
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            WriteIndented = true,
+        };
+        var doc = JsonSerializer.Deserialize<InventoryExportDocument>(
+            node.ToJsonString(), options)!;
+        var checksum = Convert.ToHexString(
+                SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                    new { data = doc.Data, credentialRefs = doc.CredentialRefs },
+                    options)))
+            .ToLowerInvariant();
+        var v1 = doc with { FormatVersion = 1, Checksum = checksum };
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(v1, options));
+
+        using var targetFactory = NewFactory(Path.Combine(_directory, "v1-target.db"));
+        using var target = targetFactory.CreateClient();
+        await LocalLoginAsync(target);
+        var targetCsrf = await CsrfAsync(target);
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(bytes), "file", "inventory-v1.json");
+        using var previewRequest = new HttpRequestMessage(
+            HttpMethod.Post, "/api/data/import") { Content = form };
+        previewRequest.Headers.Add("X-CSRF-Token", targetCsrf);
+        previewRequest.Headers.Add("Origin", "http://localhost");
+        var preview = await target.SendAsync(previewRequest);
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        using var previewJson = JsonDocument.Parse(await preview.Content.ReadAsStringAsync());
+        var token = previewJson.RootElement.GetProperty("token").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(token));
+
+        using var confirm = new HttpRequestMessage(
+            HttpMethod.Post,
+            "/api/data/import/confirm")
+        {
+            Content = JsonContent.Create(new { token, mode = "replace" }),
+        };
+        confirm.Headers.Add("X-CSRF-Token", targetCsrf);
+        confirm.Headers.Add("Origin", "http://localhost");
+        var applied = await target.SendAsync(confirm);
+        Assert.Equal(HttpStatusCode.OK, applied.StatusCode);
     }
 
     [Fact]
