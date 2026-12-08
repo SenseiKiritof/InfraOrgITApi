@@ -56,6 +56,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<ServerCredential> ServerCredentials => Set<ServerCredential>();
     public DbSet<CommandTemplate> CommandTemplates => Set<CommandTemplate>();
     public DbSet<ApplicationAction> ApplicationActions => Set<ApplicationAction>();
+    public DbSet<ServerAction> ServerActions => Set<ServerAction>();
     public DbSet<ReachabilityTest> ReachabilityTests => Set<ReachabilityTest>();
     public DbSet<CommandExecution> CommandExecutions => Set<CommandExecution>();
     public DbSet<SessionRecord> Sessions => Set<SessionRecord>();
@@ -772,6 +773,16 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => x.Order);
             e.HasOne(x => x.Application).WithMany()
                 .HasForeignKey(x => x.ApplicationId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.CommandTemplate).WithMany()
+                .HasForeignKey(x => x.CommandTemplateId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<ServerAction>(e =>
+        {
+            e.Property(x => x.Label).HasMaxLength(100);
+            e.Property(x => x.CustomScript).HasColumnType("longtext");
+            e.Property(x => x.ParameterValuesJson).HasColumnType("json");
+            e.HasIndex(x => x.Order);
             e.HasOne(x => x.CommandTemplate).WithMany()
                 .HasForeignKey(x => x.CommandTemplateId).OnDelete(DeleteBehavior.Restrict);
         });

@@ -148,6 +148,119 @@ public static class ActionTools
     }
 
     [ModelContextProtocol.Server.McpServerTool(
+        Name = "run_server_action")]
+    [Description("Run a global server action on a server. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin. For 'Comando libero' actions pass the custom command in 'command' (required); fixed actions reject it.")]
+    public static async Task<string> RunServerAction(
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        McpGrantService grants,
+        McpAgentService agents,
+        EnvironmentAccessService access,
+        ServerActionRunner runner,
+        ClaimsPrincipal user,
+        CancellationToken ct,
+        [Description("Server id")] int serverId,
+        [Description("Server action id")] int actionId,
+        [Description("Pass true to confirm the request")] bool confirm,
+        [Description("Optional idempotency key")] string? idempotencyKey = null,
+        [Description("Optional custom command for 'Comando libero' actions; required for them, forbidden for fixed actions")] string? command = null)
+    {
+        if (!McpToolAudit.HasScope(user, "mcp:operate"))
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "run_server_action", "Denied",
+                new { serverId, actionId }, "missing_scope", ct,
+                targetType: "Server", targetId: serverId);
+            throw new McpException("Serve lo scope mcp:operate.");
+        }
+
+        if (!confirm)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "run_server_action", "Error",
+                new { serverId, actionId }, "confirmation_required", ct,
+                targetType: "Server", targetId: serverId);
+            throw new McpException("Passa confirm=true per eseguire l'azione.");
+        }
+
+        var agent = await agents.ResolveAsync(user, ct);
+        if (agent.Status != McpAgentStatuses.Approved)
+            return await AgentRequiredAsync(
+                audit, user, agent, "run_server_action",
+                new { serverId, actionId }, ct,
+                serverId: serverId, targetType: "Server", targetId: serverId);
+
+        var server = await db.Servers
+            .Include(x => x.ProviderEnvironment)
+            .Include(x => x.Credential)
+            .SingleOrDefaultAsync(x => x.Id == serverId, ct);
+        if (server is null)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "run_server_action", "Error",
+                new { serverId, actionId }, "not_found", ct,
+                targetType: "Server", targetId: serverId);
+            throw new McpException($"Server {serverId} non trovato.");
+        }
+
+        var environmentDefinitionId = server.ProviderEnvironment!.EnvironmentDefinitionId;
+        if (!await agents.HasPermissionAsync(
+                agent.Id, "actions.run", environmentDefinitionId, ct) &&
+            !await grants.HasAsync(
+                user, "actions.run", server.ProviderEnvironmentId, ct))
+        {
+            var request = await agents.RequestPermissionAsync(
+                agent.Id, "actions.run", environmentDefinitionId, null, ct);
+            return await PermissionRequiredAsync(
+                audit, user, agent, request, "run_server_action",
+                new { serverId, actionId }, ct,
+                serverId: server.Id, targetType: "Server", targetId: serverId);
+        }
+
+        var environmentAccess = await access.GetAsync(user, ct);
+        if (!environmentAccess.OperatorEnvironmentIds.Contains(
+                server.ProviderEnvironmentId))
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "run_server_action", "Denied",
+                new { serverId, actionId }, "forbidden", ct,
+                server.Id, "Server", serverId);
+            throw new McpException(
+                "Serve ServerOperator o ServerAdmin sull'ambiente del server.");
+        }
+
+        CommandResultDto result;
+        try
+        {
+            result = await runner.RunAsync(
+                user, serverId, actionId, idempotencyKey,
+                confirm: true, ct, command, requireCommand: true);
+        }
+        catch (ApiException exception)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "run_server_action", "Error",
+                new { serverId, actionId }, "action_rejected", ct,
+                server.Id, "Server", serverId);
+            throw new McpException(exception.Message);
+        }
+        await McpToolAudit.RecordAsync(
+            audit, user, "run_server_action", "Ok",
+            new { serverId, actionId, result.ExitCode },
+            null, ct, server.Id, "Server", serverId);
+
+        var output = result.Output.Length > 4000
+            ? result.Output[..4000]
+            : result.Output;
+        return JsonSerializer.Serialize(new
+        {
+            exitCode = result.ExitCode,
+            timedOut = result.TimedOut,
+            output
+        }, JsonOptions);
+    }
+
+    [ModelContextProtocol.Server.McpServerTool(
         Name = "run_reachability_tests")]
     [Description("Run the reachability tests of a server. Requires mcp:operate, an approved MCP agent with the reachability.run permission, confirm=true and ServerOperator/ServerAdmin.")]
     public static async Task<string> RunReachabilityTests(

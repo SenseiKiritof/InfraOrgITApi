@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
@@ -17,7 +18,8 @@ namespace InfraOrgIt.Api.Features.Data;
 public static class DataTransferEndpoints
 {
     private const string Format = "infraorgit.inventory";
-    private const int FormatVersion = 1;
+    private const int FormatVersion = 2;
+    private const int MinFormatVersion = 1;
     private const long MaxImportBytes = 20 * 1024 * 1024;
     private const string PreviewKeyPrefix = "data-import:";
 
@@ -78,6 +80,8 @@ public static class DataTransferEndpoints
             CommandTemplates = await db.CommandTemplates.AsNoTracking()
                 .OrderBy(x => x.Id).ToListAsync(ct),
             ApplicationActions = await db.ApplicationActions.AsNoTracking()
+                .OrderBy(x => x.Id).ToListAsync(ct),
+            ServerActions = await db.ServerActions.AsNoTracking()
                 .OrderBy(x => x.Id).ToListAsync(ct),
             ApplicationEnvironments = await db.ApplicationEnvironments.AsNoTracking()
                 .OrderBy(x => x.Id).ToListAsync(ct),
@@ -203,7 +207,8 @@ public static class DataTransferEndpoints
         if (document.Data is null || document.CredentialRefs is null)
             throw Guard.Unprocessable("Il file non contiene dati di inventario validi.");
         if (!string.Equals(document.Format, Format, StringComparison.Ordinal) ||
-            document.FormatVersion != FormatVersion)
+            document.FormatVersion < MinFormatVersion ||
+            document.FormatVersion > FormatVersion)
             throw Guard.Unprocessable("Formato o versione di import non supportati.");
         if (!string.Equals(document.Checksum, Checksum(document.Data, document.CredentialRefs),
                 StringComparison.Ordinal))
@@ -424,6 +429,7 @@ public static class DataTransferEndpoints
         }
         db.TunnelServices.AddRange(data.TunnelServices);
         db.CommandTemplates.AddRange(data.CommandTemplates);
+        db.ServerActions.AddRange(data.ServerActions ?? []);
         db.ApplicationActions.AddRange(data.ApplicationActions);
         db.ApplicationEnvironments.AddRange(data.ApplicationEnvironments);
         db.Diagrams.AddRange(data.Diagrams);
@@ -475,6 +481,10 @@ public static class DataTransferEndpoints
                 (x.CommandTemplateId is int templateId &&
                  !data.CommandTemplates.Any(t => t.Id == templateId))))
             throw Guard.Unprocessable("Azione applicazione con riferimenti mancanti.");
+        if ((data.ServerActions ?? []).Any(x =>
+                x.CommandTemplateId is int serverTemplateId &&
+                !data.CommandTemplates.Any(t => t.Id == serverTemplateId)))
+            throw Guard.Unprocessable("Azione server con riferimenti mancanti.");
         if (data.ServerApplications.Any(x =>
                 !data.Servers.Any(s => s.Id == x.ServerId) ||
                 !data.ApplicationVersions.Any(v => v.Id == x.ApplicationVersionId)))
@@ -536,6 +546,7 @@ public static class DataTransferEndpoints
         await db.ProxyRoutes.CountAsync(ct) +
         await db.TunnelServices.CountAsync(ct) +
         await db.CommandTemplates.CountAsync(ct) +
+        await db.ServerActions.CountAsync(ct) +
         await db.ApplicationActions.CountAsync(ct) +
         await db.ApplicationEnvironments.CountAsync(ct) +
         await db.Diagrams.CountAsync(ct) +
@@ -580,6 +591,10 @@ public sealed class InventoryData
     public List<TunnelService> TunnelServices { get; set; } = [];
     public List<CommandTemplate> CommandTemplates { get; set; } = [];
     public List<ApplicationAction> ApplicationActions { get; set; } = [];
+    // v1 exports predate ServerActions; keeping the property nullable and
+    // omitting it when null lets their checksum verify after deserialization.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ServerAction>? ServerActions { get; set; }
     public List<ApplicationEnvironment> ApplicationEnvironments { get; set; } = [];
     public List<Diagram> Diagrams { get; set; } = [];
     public List<DiagramScopeItem> DiagramScopeItems { get; set; } = [];

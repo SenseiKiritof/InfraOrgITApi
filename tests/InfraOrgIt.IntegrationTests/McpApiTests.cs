@@ -106,6 +106,8 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Contains("list_reachability_tests", toolNames);
         Assert.Contains("get_topology", toolNames);
         Assert.Contains("list_executions", toolNames);
+        Assert.Contains("list_server_actions", toolNames);
+        Assert.Contains("run_server_action", toolNames);
         Assert.Contains("get_mcp_agent", toolNames);
         Assert.Contains("request_mcp_permission", toolNames);
 
@@ -1046,6 +1048,120 @@ public sealed class McpApiTests : IAsyncLifetime
             });
         Assert.True(forbiddenCommand.GetProperty("isError").GetBoolean());
         Assert.Contains("Comando libero", ToolErrorText(forbiddenCommand));
+    }
+
+    [Fact]
+    public async Task Mcp_runs_a_configured_server_action()
+    {
+        var seeded = await SeedServerAsync();
+        int actionId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var action = new ServerAction
+            {
+                Label = "Ping",
+                Order = 0,
+                CustomScript = "echo ok",
+                ParameterValuesJson = "{}",
+                RequiresConfirmation = true,
+                RequiresSudo = false
+            };
+            db.ServerActions.Add(action);
+            await db.SaveChangesAsync();
+            actionId = action.Id;
+        }
+
+        using var userSession = await SessionClientAsync("mcp.server.actions.user");
+        var created = await SendAsync(userSession, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "server-actions", scopes = "mcp:read mcp:operate" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        int userId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            userId = await db.Users
+                .Where(x => x.Username == "mcp.server.actions.user")
+                .Select(x => x.Id)
+                .SingleAsync();
+            var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+            var group = new Group
+            {
+                Name = "MCP server action operators " +
+                       Guid.NewGuid().ToString("N")[..8]
+            };
+            db.Groups.Add(group);
+            await db.SaveChangesAsync();
+            db.GroupUsers.Add(new GroupUser
+            {
+                GroupsId = group.Id,
+                UsersId = userId
+            });
+            db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+            {
+                ProviderEnvironmentId = seeded.ProviderEnvironmentId,
+                GroupId = group.Id,
+                RoleId = role.Id
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // The read-only listing does not need an approved agent.
+        var listed = await CallTool(mcp, "list_server_actions", new { q = "Ping" });
+        var listedAction = ToolPayload(listed).GetProperty("items")
+            .EnumerateArray()
+            .Single(x => x.GetProperty("id").GetInt32() == actionId);
+        Assert.True(listedAction.GetProperty("requiresConfirmation").GetBoolean());
+
+        var idempotencyKey = "mcp-server-action-" + Guid.NewGuid().ToString("N");
+        var pending = await CallTool(mcp, "run_server_action",
+            new
+            {
+                serverId = seeded.Id,
+                actionId,
+                confirm = true,
+                idempotencyKey
+            });
+        var agentId = ToolPayload(pending).GetProperty("agentId").GetInt32();
+
+        var approved = await ApproveAgentAsync(
+            userSession, agentId,
+            [new
+            {
+                action = "actions.run",
+                environmentDefinitionId = seeded.EnvironmentDefinitionId
+            }]);
+        Assert.Equal("Approved", approved.GetProperty("status").GetString());
+
+        var run = await CallTool(mcp, "run_server_action",
+            new
+            {
+                serverId = seeded.Id,
+                actionId,
+                confirm = true,
+                idempotencyKey
+            });
+        Assert.False(
+            run.TryGetProperty("isError", out var isError) &&
+            isError.GetBoolean());
+        var payload = JsonDocument.Parse(
+            run.GetProperty("content").EnumerateArray().Single()
+                .GetProperty("text").GetString()!);
+        Assert.Equal(0, payload.RootElement.GetProperty("exitCode").GetInt32());
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var audit = await db.AuditEvents
+                .Where(x => x.Action == "run_server_action")
+                .OrderByDescending(x => x.Id)
+                .FirstAsync();
+            Assert.Equal("Ok", audit.Outcome);
+            Assert.Equal(seeded.Id, audit.ServerId);
+        }
     }
 
     private async Task<JsonElement> ApproveAgentAsync(
