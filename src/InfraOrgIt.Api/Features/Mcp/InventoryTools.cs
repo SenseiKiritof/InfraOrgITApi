@@ -63,6 +63,44 @@ public static class InventoryTools
         return JsonSerializer.Serialize(new { items }, JsonOptions);
     }
 
+    [McpServerTool(Name = "list_server_actions")]
+    [Description("List the global server actions available on every server (id, label, flags).")]
+    public static async Task<string> ListServerActions(
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        ClaimsPrincipal user,
+        CancellationToken ct,
+        [Description("Optional text filter on label")] string? q = null,
+        [Description("Maximum rows, 1-200")] int limit = 50)
+    {
+        limit = Math.Clamp(limit, 1, 200);
+        var query = db.ServerActions.AsNoTracking();
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var text = q.Trim();
+            query = query.Where(x => x.Label.Contains(text));
+        }
+
+        var items = await query
+            .OrderBy(x => x.Order)
+            .ThenBy(x => x.Id)
+            .Take(limit)
+            .Select(x => new
+            {
+                id = x.Id,
+                label = x.Label,
+                order = x.Order,
+                requiresConfirmation = x.RequiresConfirmation,
+                requiresSudo = x.RequiresSudo ||
+                               (x.CommandTemplate != null &&
+                                x.CommandTemplate.RequiresSudo)
+            })
+            .ToListAsync(ct);
+
+        await McpToolAudit.OkAsync(audit, user, "list_server_actions", new { q, limit, count = items.Count }, ct);
+        return JsonSerializer.Serialize(new { items }, JsonOptions);
+    }
+
     [McpServerTool(Name = "list_providers")]
     [Description("List the providers with their provider environments (id and name labels).")]
     public static async Task<string> ListProviders(
