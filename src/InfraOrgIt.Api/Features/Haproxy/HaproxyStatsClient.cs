@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using InfraOrgIt.Api.Infrastructure.Ssh;
@@ -105,11 +106,16 @@ public sealed class HaproxyStatsClientFactory(
                 await session.OpenForwardAsync(
                     baseUri.Host, baseUri.Port, token);
         }
-        else if (!string.Equals(instance.Transport, "Direct",
+        else if (string.Equals(instance.Transport, "Direct",
                      StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException(
-                $"Trasporto {instance.Transport} non supportato per stats.");
+            if (baseUri.Scheme == Uri.UriSchemeHttps)
+                handler.ConnectCallback = HaproxyUrlRules.DirectConnect(server);
+        }
+        else
+        {
+            throw new ApiException(StatusCodes.Status422UnprocessableEntity,
+                "haproxy_transport_unsupported", "Trasporto non supportato.");
         }
 
         var client = new HttpClient(handler)

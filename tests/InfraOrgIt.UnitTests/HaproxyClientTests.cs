@@ -1239,7 +1239,7 @@ public sealed class HaproxyClientTests
 
         var raw = await client.GetRawConfigurationAsync(CancellationToken.None);
 
-        Assert.Contains("normalize-uri path-merge-slashes", raw);
+        Assert.Contains("normalize-uri path-merge-slashes", raw.Raw);
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Get &&
             x.Path == "/v3/services/haproxy/configuration/raw");
@@ -1315,6 +1315,28 @@ public sealed class HaproxyClientTests
         Assert.Contains(handler.Requests, x =>
             x.Method == HttpMethod.Get &&
             x.Path == "/v3/services/haproxy/reloads/r1");
+    }
+
+    [Fact]
+    public async Task ApplyRaw_rejects_a_stale_expected_version()
+    {
+        var handler = new RawConfigHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyRawConfigurationAsync(
+                "global\n", CancellationToken.None, expectedVersion: 2));
+
+        Assert.Equal(409, exception.StatusCode);
+        Assert.Equal("configuration_drift", exception.Code);
+        Assert.DoesNotContain(handler.Requests, x =>
+            x.Method == HttpMethod.Post &&
+            x.Path == "/v3/services/haproxy/configuration/raw");
     }
 
     private static JsonElement Body(RecordedRequest request)
