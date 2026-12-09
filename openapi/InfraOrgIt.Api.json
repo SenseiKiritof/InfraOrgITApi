@@ -11766,7 +11766,8 @@
           "credentialId",
           "jumps",
           "hostKeyFingerprint",
-          "fileTransferProtocol"
+          "fileTransferProtocol",
+          "consoleSessionPrefix"
         ],
         "type": "object",
         "properties": {
@@ -11824,6 +11825,9 @@
               "null",
               "string"
             ]
+          },
+          "consoleSessionPrefix": {
+            "type": "string"
           }
         }
       },
