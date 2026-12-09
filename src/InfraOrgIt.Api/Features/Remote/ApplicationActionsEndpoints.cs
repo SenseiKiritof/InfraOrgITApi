@@ -93,6 +93,7 @@ public static class ApplicationActionsEndpoints
         entity.CustomScript = validated.CustomScript;
         entity.ParameterValuesJson = validated.ParameterValuesJson;
         entity.RequiresConfirmation = validated.RequiresConfirmation;
+        entity.RequiresSudo = validated.RequiresSudo;
         await db.SaveChangesAsync(ct);
         return Results.NoContent();
     }
