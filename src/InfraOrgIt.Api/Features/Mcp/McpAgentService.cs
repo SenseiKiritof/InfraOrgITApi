@@ -14,10 +14,10 @@ namespace InfraOrgIt.Api.Features.Mcp;
 public sealed class McpAgentService(InfraOrgItDbContext db)
 {
     public static readonly string[] ActionPermissions =
-        ["reachability.run", "actions.run", "*"];
+        ["reachability.run", "actions.run", "haproxy.server-state", "*"];
 
     public static readonly string[] SelectableActions =
-        ["reachability.run", "actions.run"];
+        ["reachability.run", "actions.run", "haproxy.server-state"];
 
     public Task<int?> UserIdAsync(ClaimsPrincipal user, CancellationToken ct)
     {

@@ -864,7 +864,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 t.HasCheckConstraint("CK_McpGrants_Subject",
                     "((`UserId` IS NULL) + (`GroupId` IS NULL)) = 1");
                 t.HasCheckConstraint("CK_McpGrants_Action",
-                    "`Action` IN ('reachability.run','actions.run','*')");
+                    "`Action` IN ('reachability.run','actions.run','haproxy.server-state','*')");
             });
             e.HasOne(x => x.User).WithMany()
                 .HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
@@ -897,7 +897,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => x.AgentId);
             e.HasIndex(x => new { x.Action, x.EnvironmentDefinitionId });
             e.ToTable(t => t.HasCheckConstraint("CK_McpAgentPermissions_Action",
-                "`Action` IN ('reachability.run','actions.run','*')"));
+                "`Action` IN ('reachability.run','actions.run','haproxy.server-state','*')"));
             e.HasOne(x => x.Agent).WithMany(x => x.Permissions)
                 .HasForeignKey(x => x.AgentId).OnDelete(DeleteBehavior.Cascade);
             e.HasOne(x => x.EnvironmentDefinition).WithMany()

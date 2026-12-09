@@ -2067,67 +2067,17 @@ public static class HaproxyEndpoints
         int id,
         HaproxyServerActionInput input,
         ClaimsPrincipal user,
-        EnvironmentAccessService access,
-        InfraOrgItDbContext db,
-        HaproxyClientFactory clients,
-        HaproxyStatsClientFactory statsClients,
-        IAuditService audit,
+        HaproxyServerActionRunner runner,
         CancellationToken ct)
     {
-        var instance = await db.HaproxyInstances
-            .Include(x => x.Server).ThenInclude(x => x!.Credential)
-            .SingleOrDefaultAsync(x => x.Id == id, ct)
-            ?? throw Guard.NotFound("Istanza HAProxy", id);
-        await access.RequireOperatorAsync(
-            user, [instance.Server!.ProviderEnvironmentId], ct);
-        var action = input.Action?.Trim().ToLowerInvariant() ?? "";
-        var stateActions = action is "ready" or "drain" or "maint";
-        if (!stateActions &&
-            action is not ("check-on" or "check-off" or "force-up" or "force-nolb"
-                or "force-down" or "shutdown"))
-            throw Guard.Unprocessable(
-                "Azione ammessa: ready, drain, maint, check-on, check-off, " +
-                "force-up, force-nolb, force-down, shutdown.");
-        var backend = Guard.Text(input.Backend, "Backend", 100);
-        var server = Guard.Text(input.Server, "Server", 200);
-        var statsOnly = instance.ApiVersion == "stats";
-        var useStats = statsOnly || !stateActions;
-        if (!stateActions && string.IsNullOrWhiteSpace(instance.StatsBaseUrl))
-            throw Guard.Unprocessable(
-                "Azione disponibile solo con la pagina stats configurata.");
         try
         {
-            if (useStats)
-            {
-                await using var statsClient = await statsClients.CreateAsync(
-                    instance, instance.Server, ct);
-                await statsClient.SetServerActionAsync(
-                    backend, server, action, ct);
-            }
-            else
-            {
-                await using var client = await clients.CreateAsync(
-                    instance, instance.Server, ct);
-                await client.SetServerStateAsync(backend, server, action, ct);
-            }
-            await audit.RecordAsync(AuditEntries.Change(
-                user, "haproxy.server-action", "HaproxyInstance", id,
-                detail: new { backend, server, action }), ct);
+            await runner.ExecuteAsync(
+                user, id, input.Backend, input.Server, input.Action, ct);
             return Results.NoContent();
         }
-        catch (Exception)
+        catch (Exception exception) when (exception is not ApiException)
         {
-            var (actorUserId, actorUsername, clientId) =
-                AuditEntries.Actor(user);
-            await audit.RecordAsync(new AuditEntry(
-                "AdminChange", "haproxy.server-action", "Error",
-                ActorUserId: actorUserId,
-                ActorUsername: actorUsername,
-                ClientId: clientId,
-                TargetType: "HaproxyInstance",
-                TargetId: id,
-                ErrorCode: "downstream_error",
-                Detail: new { backend, server, action }), ct);
             return Results.Json(
                 new { message = "Errore nella comunicazione con la Data Plane API." },
                 statusCode: 502);
