@@ -2289,8 +2289,7 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("ServerApplicationId");
 
-                    b.HasIndex("ServerId")
-                        .IsUnique();
+                    b.HasIndex("ServerId");
 
                     b.ToTable("HaproxyInstances", t =>
                         {
