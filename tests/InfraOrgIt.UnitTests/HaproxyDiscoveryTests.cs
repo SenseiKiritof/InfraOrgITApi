@@ -98,4 +98,16 @@ public sealed class HaproxyDiscoveryTests
 
         Assert.Equal(5555, info.ApiPort);
     }
+
+    [Theory]
+    [InlineData("Ready", true)]
+    [InlineData("CredentialsRequired", true)]
+    [InlineData("Found", false)]
+    [InlineData("Inactive", false)]
+    [InlineData("Unreachable", false)]
+    public void Discovery_keeps_ready_or_pending_credentials(
+        string status, bool expected)
+    {
+        Assert.Equal(expected, HaproxyDiscoveryRunner.KeepsDiscoveryStatus(status));
+    }
 }

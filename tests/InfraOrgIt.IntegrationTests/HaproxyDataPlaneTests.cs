@@ -156,7 +156,8 @@ public sealed class HaproxyDataPlaneTests
         var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
-        var raw = await client.GetRawConfigurationAsync(CancellationToken.None);
+        var raw = (await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw;
         Assert.Contains("normalize-uri path-merge-slashes", raw);
 
         await client.ValidateRawConfigurationAsync(raw, CancellationToken.None);
@@ -176,7 +177,8 @@ public sealed class HaproxyDataPlaneTests
             raw, CancellationToken.None);
         Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
 
-        var after = await client.GetRawConfigurationAsync(CancellationToken.None);
+        var after = (await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw;
         Assert.Contains("normalize-uri path-merge-slashes", after);
     }
 

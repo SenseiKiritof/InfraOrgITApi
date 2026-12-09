@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -48,7 +47,8 @@ public sealed record HaproxyConfigurationResult(
     IReadOnlyList<JsonElement> Defaults,
     IReadOnlyList<JsonElement> Frontends,
     IReadOnlyList<JsonElement> Backends,
-    IReadOnlyList<HaproxyReloadResult> Reloads);
+    IReadOnlyList<HaproxyReloadResult> Reloads,
+    int? ConfigurationVersion = null);
 
 public sealed record HaproxyReloadResult(
     string Id, long ReloadTimestamp, string Status, string? Response);
@@ -162,7 +162,7 @@ public sealed record HaproxyRouteUpdateInput(
 
 public sealed record HaproxyConfigResult(string? ReloadId, string Status);
 
-public sealed record HaproxyRawConfigResult(string Raw);
+public sealed record HaproxyRawConfigResult(string Raw, int? ConfigurationVersion);
 
 public sealed record HaproxyRawConfigInput(string? Raw);
 
@@ -266,11 +266,13 @@ public sealed class HaproxyClient : IAsyncDisposable
                 "services/haproxy/configuration/raw", ct)
             : "";
         var reloads = await ReloadsAsync(version, ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct);
         return new HaproxyConfigurationResult(
-            raw, global, defaults, frontends, backends, reloads);
+            raw, global, defaults, frontends, backends, reloads, configVersion);
     }
 
-    public async Task<string> GetRawConfigurationAsync(CancellationToken ct)
+    public async Task<HaproxyRawConfigResult> GetRawConfigurationAsync(
+        CancellationToken ct)
     {
         var version = await DetectVersionAsync(ct);
         instance.EffectiveApiVersion = version;
@@ -279,7 +281,8 @@ public sealed class HaproxyClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(raw))
             throw new InvalidOperationException(
                 "La configurazione raw non è disponibile.");
-        return raw;
+        var configVersion = await ConfigurationVersionAsync(version, ct);
+        return new HaproxyRawConfigResult(raw, configVersion);
     }
 
     public async Task ValidateRawConfigurationAsync(
@@ -297,12 +300,14 @@ public sealed class HaproxyClient : IAsyncDisposable
 
     public async Task<HaproxyConfigResult> ApplyRawConfigurationAsync(
         string raw,
-        CancellationToken ct)
+        CancellationToken ct,
+        int? expectedVersion = null)
     {
         var version = await DetectVersionAsync(ct);
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         using var response = await SendRawAsync(version, HttpMethod.Post,
             $"services/haproxy/configuration/raw?version={configVersion}&force_reload=true",
             raw, ct);
@@ -325,13 +330,15 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> ApplyConfigAsync(
         HaproxyConfigInput input,
-        CancellationToken ct)
+        CancellationToken ct,
+        int? expectedVersion = null)
     {
         var plan = ConfigPlan.Validate(input);
         var version = await DetectVersionAsync(ct);
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var frontends = await GetArrayAsync(version,
             "services/haproxy/configuration/frontends?full_section=true", ct);
         var backends = await GetArrayAsync(version,
@@ -574,7 +581,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateRouteAsync(
         string frontendName, string oldHost, string oldPath, string oldBackend,
-        HaproxyRouteUpdateInput input, CancellationToken ct)
+        HaproxyRouteUpdateInput input, CancellationToken ct,
+        int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var backend = Name(input.BackendName, "BackendName");
@@ -595,6 +603,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var location = await FindRouteAsync(
             version, frontend, oldHostValue, oldPathValue, oldBackend, ct);
 
@@ -756,7 +765,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// transaction, commits it and waits for the reload.
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateDefaultBackendAsync(
-        string frontendName, string backendName, CancellationToken ct)
+        string frontendName, string backendName, CancellationToken ct,
+        int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var backend = Name(backendName, "BackendName");
@@ -765,6 +775,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var frontends = await GetArrayAsync(version,
             "services/haproxy/configuration/frontends", ct);
         var backends = await GetArrayAsync(version,
@@ -840,7 +851,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteRouteAsync(
         string frontendName, string oldHost, string oldPath, string oldBackend,
-        CancellationToken ct)
+        CancellationToken ct, int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var oldHostValue = (oldHost ?? "").Trim().ToLowerInvariant();
@@ -856,6 +867,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
 
         var location = await FindRouteAsync(
             version, frontend, oldHostValue, oldPathValue, oldBackend, ct);
@@ -936,7 +948,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// commits it and waits for the reload.
     /// </summary>
     public async Task<HaproxyConfigResult> CreateBindAsync(
-        string frontendName, HaproxyBindInput input, CancellationToken ct)
+        string frontendName, HaproxyBindInput input, CancellationToken ct,
+        int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var (address, port, sslCertificate, alpn) = ValidateBind(input);
@@ -945,6 +958,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var binds = await BindsAsync(version, frontend, ct);
         await EnsureBindAvailableAsync(
             version, frontend, address, port, null, ct);
@@ -994,7 +1008,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateBindAsync(
         string frontendName, string bindName, HaproxyBindInput input,
-        CancellationToken ct)
+        CancellationToken ct, int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var name = BindName(bindName);
@@ -1004,6 +1018,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var binds = await BindsAsync(version, frontend, ct);
         var found = binds.Any(bind =>
             string.Equals(Text(bind, "name"), name, StringComparison.Ordinal));
@@ -1058,7 +1073,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// commits it and waits for the reload. The last bind is kept.
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteBindAsync(
-        string frontendName, string bindName, CancellationToken ct)
+        string frontendName, string bindName, CancellationToken ct,
+        int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var name = BindName(bindName);
@@ -1067,6 +1083,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var binds = await BindsAsync(version, frontend, ct);
         if (!binds.Any(bind => string.Equals(Text(bind, "name"), name,
                 StringComparison.Ordinal)))
@@ -1111,7 +1128,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateFrontendAsync(
         string frontendName, HaproxyFrontendUpdateInput input,
-        CancellationToken ct)
+        CancellationToken ct, int? expectedVersion = null)
     {
         var frontend = Name(frontendName, "FrontendName");
         var mode = Mode(input.Mode);
@@ -1120,6 +1137,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var existing = await GetJsonAsync(version,
             $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(frontend)}",
             ct)
@@ -1193,7 +1211,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateBackendAsync(
         string backendName, HaproxyBackendUpdateInput input,
-        CancellationToken ct)
+        CancellationToken ct, int? expectedVersion = null)
     {
         var backend = Name(backendName, "BackendName");
         var mode = Mode(input.Mode);
@@ -1202,6 +1220,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var existing = await GetJsonAsync(version,
             $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
             ct)
@@ -1244,7 +1263,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// then commits and waits for the reload.
     /// </summary>
     public async Task<HaproxyConfigResult> CreateServerAsync(
-        string backendName, HaproxyServerInput input, CancellationToken ct)
+        string backendName, HaproxyServerInput input, CancellationToken ct,
+        int? expectedVersion = null)
     {
         var backend = Name(backendName, "BackendName");
         var (name, address, port) = ValidateServer(input);
@@ -1253,6 +1273,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var path =
             $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}/servers";
         var servers = await GetArrayAsync(version, path, ct);
@@ -1302,7 +1323,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateServerAsync(
         string backendName, string serverName, HaproxyServerInput input,
-        CancellationToken ct)
+        CancellationToken ct, int? expectedVersion = null)
     {
         var backend = Name(backendName, "BackendName");
         var server = Name(serverName, "ServerName");
@@ -1312,6 +1333,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var path =
             $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}/servers";
         var servers = await GetArrayAsync(version, path, ct);
@@ -1374,7 +1396,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// then commits and waits for the reload.
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteServerAsync(
-        string backendName, string serverName, CancellationToken ct)
+        string backendName, string serverName, CancellationToken ct,
+        int? expectedVersion = null)
     {
         var backend = Name(backendName, "BackendName");
         var server = Name(serverName, "ServerName");
@@ -1383,6 +1406,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var path =
             $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}/servers";
         var servers = await GetArrayAsync(version, path, ct);
@@ -1425,7 +1449,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateHealthCheckAsync(
         string backendName, HaproxyHealthCheckInput input,
-        CancellationToken ct)
+        CancellationToken ct, int? expectedVersion = null)
     {
         var backend = Name(backendName, "BackendName");
         var (advCheck, httpChecks, tcpChecks) = HealthCheckPlan(input);
@@ -1434,6 +1458,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         var configVersion = await ConfigurationVersionAsync(version, ct)
                             ?? throw new InvalidOperationException(
                                 "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
         var path =
             $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}";
         var existing = await GetJsonAsync(version, path, ct)
@@ -2127,6 +2152,14 @@ public sealed class HaproxyClient : IAsyncDisposable
         {
             return null;
         }
+    }
+
+    private static void EnsureExpectedVersion(int currentVersion, int? expectedVersion)
+    {
+        if (expectedVersion is int expected && expected != currentVersion)
+            throw new ApiException(
+                StatusCodes.Status409Conflict, "configuration_drift",
+                "La configurazione HAProxy è cambiata: ricaricare e riprovare.");
     }
 
     private async Task<List<HaproxyRouteResult>> RoutesAsync(
@@ -2858,39 +2891,12 @@ public sealed class HaproxyClientFactory(
                      StringComparison.OrdinalIgnoreCase))
         {
             if (new Uri(instance.BaseUrl).Scheme == Uri.UriSchemeHttps)
-                handler.ConnectCallback = async (context, token) =>
-                {
-                    var addresses = IPAddress.TryParse(
-                        context.DnsEndPoint.Host, out var literal)
-                        ? new[] { literal }
-                        : await Dns.GetHostAddressesAsync(
-                            context.DnsEndPoint.Host, token);
-                    var allowed = addresses.FirstOrDefault(address =>
-                        HaproxyUrlRules.AddressesMatchServer(
-                            [address], server));
-                    if (allowed is null)
-                        throw new HttpRequestException(
-                            "Il target Direct non risolve all'IP del server.");
-                    var socket = new Socket(
-                        allowed.AddressFamily, SocketType.Stream,
-                        ProtocolType.Tcp);
-                    try
-                    {
-                        await socket.ConnectAsync(
-                            allowed, context.DnsEndPoint.Port, token);
-                        return new NetworkStream(socket, ownsSocket: true);
-                    }
-                    catch
-                    {
-                        socket.Dispose();
-                        throw;
-                    }
-                };
+                handler.ConnectCallback = HaproxyUrlRules.DirectConnect(server);
         }
         else
         {
-            throw new InvalidOperationException(
-                $"Trasporto {instance.Transport} non ancora supportato.");
+            throw new ApiException(StatusCodes.Status422UnprocessableEntity,
+                "haproxy_transport_unsupported", "Trasporto non supportato.");
         }
 
         var password = Decrypt(instance.EncryptedPassword,

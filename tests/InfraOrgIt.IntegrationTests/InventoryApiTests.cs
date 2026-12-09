@@ -1134,6 +1134,58 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Haproxy_apply_rate_limit_returns_429()
+    {
+        using var admin = await ClientForAsync("hap.rate", systemAdmin: true);
+        var seeded = await SeedEnvironmentAsync("rate");
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-rate",
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "SshForward",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "auto",
+                MonitoringChoice = "Undecided",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        for (var attempt = 1; attempt <= 11; attempt++)
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/config")
+            {
+                Content = JsonContent.Create(new
+                {
+                    frontendName = "fe_rate",
+                    newFrontend = false,
+                    backendName = "be_rate",
+                    newBackend = false
+                })
+            };
+            request.Headers.Add("X-CSRF-Token", "csrf");
+            request.Headers.Add("Origin", "http://localhost:3000");
+            request.Headers.Add("If-Match", "\"1\"");
+            using var response = await admin.SendAsync(request);
+            if (attempt < 11)
+                Assert.NotEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
+            else
+                Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+        }
+    }
+
+    [Fact]
     public async Task Haproxy_timestamps_are_serialized_as_utc()
     {
         using var system = await ClientForAsync(

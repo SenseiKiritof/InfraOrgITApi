@@ -109,9 +109,10 @@ public sealed class HaproxyDiscoveryRunner(
                 db.HaproxyInstances.Add(instance);
             }
 
-            instance.DiscoveryStatus = info.HasHaproxy
-                ? info.ApiPort is not null ? "Found" : "Inactive"
-                : "Inactive";
+            if (!KeepsDiscoveryStatus(instance.DiscoveryStatus))
+                instance.DiscoveryStatus = info.HasHaproxy
+                    ? info.ApiPort is not null ? "Found" : "Inactive"
+                    : "Inactive";
             instance.LastSeenAt = DateTime.UtcNow;
             instance.DetectedVersion = info.Version ?? instance.DetectedVersion;
             instance.DetectedConfigPath = info.ConfigPath ?? instance.DetectedConfigPath;
@@ -140,6 +141,13 @@ public sealed class HaproxyDiscoveryRunner(
             running.TryRemove(serverId, out _);
         }
     }
+
+    /// <summary>
+    /// A working connection (Ready) or a pending credential (CredentialsRequired)
+    /// must not be downgraded by a read-only discovery pass.
+    /// </summary>
+    public static bool KeepsDiscoveryStatus(string status) =>
+        status is "Ready" or "CredentialsRequired";
 
     private static string NameFor(Server server)
     {
