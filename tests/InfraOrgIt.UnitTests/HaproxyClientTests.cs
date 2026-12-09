@@ -1339,6 +1339,77 @@ public sealed class HaproxyClientTests
             x.Path == "/v3/services/haproxy/configuration/raw");
     }
 
+    [Fact]
+    public async Task SetServerState_v3_puts_admin_state_on_backend_server()
+    {
+        var handler = new FakeHandler(new Dictionary<string, string>
+        {
+            ["/v3/info"] = """{"api":{"version":"v3.0"}}""",
+            ["/v3/services/haproxy/runtime/backends/be_shop/servers/web01"] = "{}"
+        });
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await client.SetServerStateAsync(
+            "be_shop", "web01", "drain", CancellationToken.None);
+
+        var put = handler.Requests.Single(x => x.Method == HttpMethod.Put);
+        Assert.Equal(
+            "/v3/services/haproxy/runtime/backends/be_shop/servers/web01",
+            put.Path);
+        Assert.Equal("", put.Query);
+        Assert.Equal("""{"admin_state":"drain"}""", put.Body);
+    }
+
+    [Fact]
+    public async Task SetServerState_v2_puts_admin_state_with_backend_query()
+    {
+        var handler = new FakeHandler(new Dictionary<string, string>
+        {
+            ["/v2/info"] = """{"api":{"version":"v2.0"}}""",
+            ["/v2/services/haproxy/runtime/servers/web01"] = "{}"
+        });
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v2" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await client.SetServerStateAsync(
+            "be_shop", "web01", "drain", CancellationToken.None);
+
+        var put = handler.Requests.Single(x => x.Method == HttpMethod.Put);
+        Assert.Equal("/v2/services/haproxy/runtime/servers/web01", put.Path);
+        Assert.Equal("?backend=be_shop", put.Query);
+        Assert.Equal("""{"admin_state":"drain"}""", put.Body);
+    }
+
+    [Fact]
+    public async Task SetServerState_rejects_unsupported_state_without_http()
+    {
+        var handler = new FakeHandler(new Dictionary<string, string>
+        {
+            ["/v3/info"] = """{"api":{"version":"v3.0"}}"""
+        });
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.SetServerStateAsync(
+                "be_shop", "web01", "reload", CancellationToken.None));
+
+        Assert.Empty(handler.Requests);
+    }
+
     private static JsonElement Body(RecordedRequest request)
     {
         using var document = JsonDocument.Parse(request.Body);
@@ -1709,20 +1780,23 @@ public sealed class HaproxyClientTests
     {
         public List<RecordedRequest> Requests { get; } = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var path = request.RequestUri?.AbsolutePath ?? "";
+            var body = request.Content is null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
             Requests.Add(new RecordedRequest(
                 request.Method, path,
-                request.RequestUri?.Query ?? "", ""));
-            if (!responses.TryGetValue(path, out var body))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                request.RequestUri?.Query ?? "", body));
+            if (!responses.TryGetValue(path, out var response))
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent(body, Encoding.UTF8, "application/json")
-            });
+                Content = new StringContent(response, Encoding.UTF8, "application/json")
+            };
         }
     }
 }
