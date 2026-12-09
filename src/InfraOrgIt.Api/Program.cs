@@ -361,8 +361,9 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("auth-callback", context => Partition(ClientKey(context), 30));
     options.AddPolicy("auth-desktop-session", context => Partition(ClientKey(context), 30));
     options.AddPolicy("remote-run", context => Partition(UserKey(context), 30));
-    options.AddPolicy("haproxy-read", context => Partition(UserKey(context), 120));
-    options.AddPolicy("haproxy-action", context => Partition(UserKey(context), 120));
+    // 22 istanze e due tab: il bulk manda una richiesta per server.
+    options.AddPolicy("haproxy-read", context => Partition(UserKey(context), 600));
+    options.AddPolicy("haproxy-action", context => Partition(UserKey(context), 240));
     options.AddPolicy("haproxy-apply", context => Partition(UserKey(context), 10));
     options.AddPolicy("reachability", context => Partition(UserKey(context), 10));
     options.AddPolicy("console", context => Partition(UserKey(context), 5));

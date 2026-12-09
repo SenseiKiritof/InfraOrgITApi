@@ -301,7 +301,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     public async Task<HaproxyConfigResult> ApplyRawConfigurationAsync(
         string raw,
         CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var version = await DetectVersionAsync(ct);
         var configVersion = await ConfigurationVersionAsync(version, ct)
@@ -331,7 +331,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     public async Task<HaproxyConfigResult> ApplyConfigAsync(
         HaproxyConfigInput input,
         CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var plan = ConfigPlan.Validate(input);
         var version = await DetectVersionAsync(ct);
@@ -582,7 +582,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     public async Task<HaproxyConfigResult> UpdateRouteAsync(
         string frontendName, string oldHost, string oldPath, string oldBackend,
         HaproxyRouteUpdateInput input, CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var backend = Name(input.BackendName, "BackendName");
@@ -766,7 +766,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateDefaultBackendAsync(
         string frontendName, string backendName, CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var backend = Name(backendName, "BackendName");
@@ -851,7 +851,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteRouteAsync(
         string frontendName, string oldHost, string oldPath, string oldBackend,
-        CancellationToken ct, int? expectedVersion = null)
+        CancellationToken ct, int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var oldHostValue = (oldHost ?? "").Trim().ToLowerInvariant();
@@ -949,7 +949,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> CreateBindAsync(
         string frontendName, HaproxyBindInput input, CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var (address, port, sslCertificate, alpn) = ValidateBind(input);
@@ -1008,7 +1008,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateBindAsync(
         string frontendName, string bindName, HaproxyBindInput input,
-        CancellationToken ct, int? expectedVersion = null)
+        CancellationToken ct, int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var name = BindName(bindName);
@@ -1074,7 +1074,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteBindAsync(
         string frontendName, string bindName, CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var name = BindName(bindName);
@@ -1128,7 +1128,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateFrontendAsync(
         string frontendName, HaproxyFrontendUpdateInput input,
-        CancellationToken ct, int? expectedVersion = null)
+        CancellationToken ct, int expectedVersion)
     {
         var frontend = Name(frontendName, "FrontendName");
         var mode = Mode(input.Mode);
@@ -1211,7 +1211,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateBackendAsync(
         string backendName, HaproxyBackendUpdateInput input,
-        CancellationToken ct, int? expectedVersion = null)
+        CancellationToken ct, int expectedVersion)
     {
         var backend = Name(backendName, "BackendName");
         var mode = Mode(input.Mode);
@@ -1264,7 +1264,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> CreateServerAsync(
         string backendName, HaproxyServerInput input, CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var backend = Name(backendName, "BackendName");
         var (name, address, port) = ValidateServer(input);
@@ -1323,7 +1323,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateServerAsync(
         string backendName, string serverName, HaproxyServerInput input,
-        CancellationToken ct, int? expectedVersion = null)
+        CancellationToken ct, int expectedVersion)
     {
         var backend = Name(backendName, "BackendName");
         var server = Name(serverName, "ServerName");
@@ -1397,7 +1397,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteServerAsync(
         string backendName, string serverName, CancellationToken ct,
-        int? expectedVersion = null)
+        int expectedVersion)
     {
         var backend = Name(backendName, "BackendName");
         var server = Name(serverName, "ServerName");
@@ -1449,7 +1449,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// </summary>
     public async Task<HaproxyConfigResult> UpdateHealthCheckAsync(
         string backendName, HaproxyHealthCheckInput input,
-        CancellationToken ct, int? expectedVersion = null)
+        CancellationToken ct, int expectedVersion)
     {
         var backend = Name(backendName, "BackendName");
         var (advCheck, httpChecks, tcpChecks) = HealthCheckPlan(input);
@@ -2156,9 +2156,9 @@ public sealed class HaproxyClient : IAsyncDisposable
         }
     }
 
-    private static void EnsureExpectedVersion(int currentVersion, int? expectedVersion)
+    private static void EnsureExpectedVersion(int currentVersion, int expectedVersion)
     {
-        if (expectedVersion is int expected && expected != currentVersion)
+        if (expectedVersion != currentVersion)
             throw new ApiException(
                 StatusCodes.Status409Conflict, "configuration_drift",
                 "La configurazione HAProxy è cambiata: ricaricare e riprovare.");
