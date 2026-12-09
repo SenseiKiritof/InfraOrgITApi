@@ -991,6 +991,23 @@ public sealed class InventoryApiTests : IAsyncLifetime
 
         var deniedList = await SendAsync(admin, HttpMethod.Get, "/api/command-executions");
         Assert.Equal(HttpStatusCode.OK, deniedList.StatusCode);
+
+        var updated = await SendAsync(admin, HttpMethod.Put,
+            $"/api/application-actions/{actionId}", new
+            {
+                label = "Esegui",
+                order = 1,
+                commandTemplateId = template.GetProperty("id").GetInt32(),
+                parameterValues = new Dictionary<string, string> { ["Value"] = "secret-value" },
+                requiresConfirmation = true,
+                requiresSudo = true
+            });
+        Assert.Equal(HttpStatusCode.NoContent, updated.StatusCode);
+        var configured = await ReadAsync(await admin.GetAsync(
+            $"/api/applications/{catalog.ApplicationId}/actions"));
+        var stored = configured.EnumerateArray()
+            .Single(x => x.GetProperty("id").GetInt32() == actionId);
+        Assert.True(stored.GetProperty("requiresSudo").GetBoolean());
     }
 
     [Fact]
