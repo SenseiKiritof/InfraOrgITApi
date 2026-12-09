@@ -278,6 +278,7 @@ builder.Services.AddSingleton<HaproxyDiscoveryRunner>();
 builder.Services.AddHostedService<HaproxyDiscoveryService>();
 builder.Services.AddScoped<HaproxyClientFactory>();
 builder.Services.AddScoped<HaproxyStatsClientFactory>();
+builder.Services.AddScoped<HaproxyServerActionRunner>();
 builder.Services.AddSingleton<HaproxyClientCache>();
 builder.Services.AddSingleton<HaproxyMetricsCache>();
 builder.Services.AddSingleton<HaproxyMetricsRunner>();

@@ -109,6 +109,12 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Contains("list_server_actions", toolNames);
         Assert.Contains("list_application_actions", toolNames);
         Assert.Contains("run_server_action", toolNames);
+        Assert.Contains("set_haproxy_server_state", toolNames);
+        Assert.Contains("list_haproxy_certificates", toolNames);
+        Assert.Contains("get_haproxy_metrics", toolNames);
+        Assert.Contains("list_haproxy_servers", toolNames);
+        Assert.Contains("list_haproxy_routes", toolNames);
+        Assert.Contains("list_haproxy_instances", toolNames);
         Assert.Contains("get_mcp_agent", toolNames);
         Assert.Contains("request_mcp_permission", toolNames);
 
@@ -1255,6 +1261,275 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Unauthorized, afterDelete.StatusCode);
     }
 
+
+
+    [Fact]
+    public async Task Mcp_lists_haproxy_inventory_filtered_by_environment()
+    {
+        var first = await SeedServerAsync();
+        using var userSession = await SessionClientAsync("mcp.haproxy.read");
+        var created = await SendAsync(userSession, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "haproxy-read", scopes = "mcp:read" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        int firstInstance;
+        int secondInstance;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var user = await db.Users.SingleAsync(x => x.Username == "mcp.haproxy.read");
+            var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+            var group = new Group
+            {
+                Name = "MCP HAProxy readers " + Guid.NewGuid().ToString("N")[..8]
+            };
+            db.Groups.Add(group);
+            await db.SaveChangesAsync();
+            db.GroupUsers.Add(new GroupUser { GroupsId = group.Id, UsersId = user.Id });
+            db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+            {
+                ProviderEnvironmentId = first.ProviderEnvironmentId,
+                GroupId = group.Id,
+                RoleId = role.Id
+            });
+            await db.SaveChangesAsync();
+
+            var suffix = Guid.NewGuid().ToString("N")[..8];
+            var secondProvider = new Provider { Name = "MCP Provider 2 " + suffix };
+            var secondEnvironment = new EnvironmentDefinition
+            {
+                Name = "MCP Env 2 " + suffix,
+                Description = ""
+            };
+            db.Providers.Add(secondProvider);
+            db.EnvironmentDefinitions.Add(secondEnvironment);
+            await db.SaveChangesAsync();
+            var secondProviderEnvironment = new ProviderEnvironment
+            {
+                ProviderId = secondProvider.Id,
+                EnvironmentDefinitionId = secondEnvironment.Id
+            };
+            db.ProviderEnvironments.Add(secondProviderEnvironment);
+            await db.SaveChangesAsync();
+            var secondServer = new Server
+            {
+                ProviderEnvironmentId = secondProviderEnvironment.Id,
+                Name = "mcp-server-2-" + suffix,
+                IpAddress = "10.30.0.2",
+                Hostname = "mcp2.local"
+            };
+            db.Servers.Add(secondServer);
+            await db.SaveChangesAsync();
+            var second = new SeededServer(secondServer.Id, secondServer.Name,
+                secondProviderEnvironment.Id, secondEnvironment.Id);
+
+            var one = new HaproxyInstance
+            {
+                ServerId = first.Id,
+                Name = "haproxy-read-" + Guid.NewGuid().ToString("N")[..8],
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                MonitoringChoice = "Enabled"
+            };
+            var two = new HaproxyInstance
+            {
+                ServerId = second.Id,
+                Name = "haproxy-hidden-" + Guid.NewGuid().ToString("N")[..8],
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.AddRange(one, two);
+            await db.SaveChangesAsync();
+            firstInstance = one.Id;
+            secondInstance = two.Id;
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = one.Id,
+                Frontend = "fe_read",
+                Bind = ":443",
+                Mode = "http",
+                Host = "read.example",
+                Path = "/",
+                Backend = "be_read",
+                CollectedAt = DateTime.UtcNow
+            });
+            db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
+            {
+                HaproxyInstanceId = one.Id,
+                Backend = "be_read",
+                Server = "srv_read",
+                Address = "10.0.0.1:8080",
+                Status = "UP",
+                Weight = 10,
+                CollectedAt = DateTime.UtcNow
+            });
+            db.HaproxyCertificateSnapshots.Add(new HaproxyCertificateSnapshot
+            {
+                HaproxyInstanceId = one.Id,
+                StorageName = "read.pem",
+                Path = "/etc/haproxy/certs/read.pem",
+                Domains = "read.example",
+                Issuer = "Test CA",
+                NotAfter = DateTime.UtcNow.AddDays(30),
+                CollectedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var instances = ToolPayload(await CallTool(mcp, "list_haproxy_instances", new { }));
+        var instanceItems = instances.GetProperty("items").EnumerateArray().ToList();
+        Assert.Single(instanceItems);
+        Assert.Equal(firstInstance,
+            instanceItems[0].GetProperty("id").GetInt32());
+        var instanceJson = instances.GetRawText();
+        Assert.DoesNotContain("username", instanceJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("password", instanceJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("caPem", instanceJson, StringComparison.OrdinalIgnoreCase);
+
+        var routes = ToolPayload(await CallTool(mcp, "list_haproxy_routes",
+            new { instanceId = firstInstance }));
+        Assert.Single(routes.GetProperty("items").EnumerateArray());
+        var hiddenRoutes = await CallTool(mcp, "list_haproxy_routes",
+            new { instanceId = secondInstance });
+        Assert.True(hiddenRoutes.GetProperty("isError").GetBoolean());
+
+        var servers = ToolPayload(await CallTool(mcp, "list_haproxy_servers",
+            new { instanceId = firstInstance }));
+        Assert.Single(servers.GetProperty("items").EnumerateArray());
+        var metrics = ToolPayload(await CallTool(mcp, "get_haproxy_metrics",
+            new { instanceId = firstInstance }));
+        Assert.Equal(firstInstance, metrics.GetProperty("instanceId").GetInt32());
+        var certificates = ToolPayload(await CallTool(mcp, "list_haproxy_certificates", new { }));
+        var certificateItems = certificates.GetProperty("items").EnumerateArray().ToList();
+        Assert.Single(certificateItems);
+        Assert.Equal(firstInstance,
+            certificateItems[0].GetProperty("instanceId").GetInt32());
+    }
+
+    [Fact]
+    public async Task Mcp_sets_haproxy_server_state_with_agent_permission()
+    {
+        var seeded = await SeedServerAsync();
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.Id,
+                Name = "mcp-haproxy-" + Guid.NewGuid().ToString("N")[..8],
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                StatsBaseUrl = $"http://127.0.0.1:{port}",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        try
+        {
+            using var userSession = await SessionClientAsync("mcp.haproxy.user");
+            var created = await SendAsync(userSession, HttpMethod.Post,
+                "/api/api-tokens",
+                new { name = "haproxy-state", scopes = "mcp:read mcp:operate" });
+            var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+            using var mcp = McpClientFor(rawToken);
+
+            var pending = await CallTool(mcp, "set_haproxy_server_state",
+                new { instanceId, backend = "be_shop", server = "web01", action = "check-on", confirm = true });
+            var agentId = ToolPayload(pending).GetProperty("agentId").GetInt32();
+            var approved = await ApproveAgentAsync(
+                userSession, agentId,
+                [new
+                {
+                    action = "haproxy.server-state",
+                    environmentDefinitionId = seeded.EnvironmentDefinitionId
+                }]);
+            Assert.Equal("Approved", approved.GetProperty("status").GetString());
+
+            var noRole = await CallTool(mcp, "set_haproxy_server_state",
+                new { instanceId, backend = "be_shop", server = "web01", action = "check-on", confirm = true });
+            Assert.True(noRole.GetProperty("isError").GetBoolean());
+            Assert.Contains("ServerOperator", ToolErrorText(noRole));
+
+            int userId;
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+                userId = await db.Users
+                    .Where(x => x.Username == "mcp.haproxy.user")
+                    .Select(x => x.Id)
+                    .SingleAsync();
+                var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+                var group = new Group
+                {
+                    Name = "MCP HAProxy operators " + Guid.NewGuid().ToString("N")[..8]
+                };
+                db.Groups.Add(group);
+                await db.SaveChangesAsync();
+                db.GroupUsers.Add(new GroupUser
+                {
+                    GroupsId = group.Id,
+                    UsersId = userId
+                });
+                db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+                {
+                    ProviderEnvironmentId = seeded.ProviderEnvironmentId,
+                    GroupId = group.Id,
+                    RoleId = role.Id
+                });
+                await db.SaveChangesAsync();
+            }
+
+            var answered = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.Headers["Location"] =
+                    $"http://127.0.0.1:{port}/;st=DONE";
+                context.Response.StatusCode = 303;
+                context.Response.Close();
+            });
+
+            var run = await CallTool(mcp, "set_haproxy_server_state",
+                new { instanceId, backend = "be_shop", server = "web01", action = "check-on", confirm = true });
+            await answered;
+            Assert.False(
+                run.TryGetProperty("isError", out var isError) &&
+                isError.GetBoolean());
+
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+                var audit = await db.AuditEvents.AsNoTracking()
+                    .Where(x => x.Action == "haproxy.server-action" &&
+                                x.TargetId == instanceId)
+                    .OrderByDescending(x => x.Id)
+                    .FirstAsync();
+                Assert.Equal("Ok", audit.Outcome);
+                Assert.Equal("AdminChange", audit.Kind);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
     [Fact]
     public async Task Mcp_runs_a_configured_server_action()
     {
@@ -1367,6 +1642,16 @@ public sealed class McpApiTests : IAsyncLifetime
             Assert.Equal("Ok", audit.Outcome);
             Assert.Equal(seeded.Id, audit.ServerId);
         }
+    }
+
+
+    private static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
     }
 
     private async Task<JsonElement> ApproveAgentAsync(

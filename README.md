@@ -23,8 +23,9 @@ use fictitious demo data.
   Data Plane API or stats endpoint, one- and five-minute metrics with 90-day
   retention, routes, servers, protocol counters, certificate metadata and
   backend-to-application reconciliation.
-- **MCP**: inventory tools, resources and prompts over `/mcp` (Streamable
-  HTTP), for IDE assistants and agents.
+- **MCP**: inventory and HAProxy read tools, the HAProxy runtime-state action,
+  resources and prompts over `/mcp` (Streamable HTTP), for IDE assistants and
+  agents.
 - **Desktop tunnels**: the tunnel API accepts the authenticated BFF session as
   well as a personal token with `tunnels:operate`, so the desktop reuses the
   Web login.

@@ -2925,7 +2925,7 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
 
                     b.ToTable("McpAgentPermissions", t =>
                         {
-                            t.HasCheckConstraint("CK_McpAgentPermissions_Action", "`Action` IN ('reachability.run','actions.run','*')");
+                            t.HasCheckConstraint("CK_McpAgentPermissions_Action", "`Action` IN ('reachability.run','actions.run','haproxy.server-state','*')");
                         });
                 });
 
@@ -2964,7 +2964,7 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations.Sqlite
 
                     b.ToTable("McpGrants", t =>
                         {
-                            t.HasCheckConstraint("CK_McpGrants_Action", "`Action` IN ('reachability.run','actions.run','*')");
+                            t.HasCheckConstraint("CK_McpGrants_Action", "`Action` IN ('reachability.run','actions.run','haproxy.server-state','*')");
 
                             t.HasCheckConstraint("CK_McpGrants_Subject", "((`UserId` IS NULL) + (`GroupId` IS NULL)) = 1");
                         });

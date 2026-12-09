@@ -11,7 +11,8 @@ namespace InfraOrgIt.Api.Features.Mcp;
 /// </summary>
 public sealed class McpGrantService(InfraOrgItDbContext db)
 {
-    public static readonly string[] Actions = ["reachability.run", "actions.run", "*"];
+    public static readonly string[] Actions =
+        ["reachability.run", "actions.run", "haproxy.server-state", "*"];
 
     public async Task<bool> HasAsync(
         ClaimsPrincipal user,
