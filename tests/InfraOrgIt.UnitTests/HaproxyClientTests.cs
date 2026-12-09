@@ -137,7 +137,7 @@ public sealed class HaproxyClientTests
             null, "10.0.0.5", 8080,
             "app.example", "/");
 
-        var result = await client.ApplyConfigAsync(input, CancellationToken.None);
+        var result = await client.ApplyConfigAsync(input, CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
         Assert.Equal("succeeded", result.Status);
@@ -217,7 +217,7 @@ public sealed class HaproxyClientTests
             "app.example", "/");
 
         await Assert.ThrowsAsync<ApiException>(() =>
-            client.ApplyConfigAsync(input, CancellationToken.None));
+            client.ApplyConfigAsync(input, CancellationToken.None, 1));
     }
 
     [Fact]
@@ -237,7 +237,7 @@ public sealed class HaproxyClientTests
             "app.example", null);
 
         await Assert.ThrowsAsync<ApiException>(() =>
-            client.ApplyConfigAsync(input, CancellationToken.None));
+            client.ApplyConfigAsync(input, CancellationToken.None, 1));
     }
 
     [Fact]
@@ -257,7 +257,7 @@ public sealed class HaproxyClientTests
             "app.example", "/");
 
         await Assert.ThrowsAsync<ApiException>(() =>
-            client.ApplyConfigAsync(input, CancellationToken.None));
+            client.ApplyConfigAsync(input, CancellationToken.None, 1));
     }
 
     [Fact]
@@ -281,7 +281,7 @@ public sealed class HaproxyClientTests
             "app.example", "/");
 
         await Assert.ThrowsAsync<ApiException>(() =>
-            client.ApplyConfigAsync(input, CancellationToken.None));
+            client.ApplyConfigAsync(input, CancellationToken.None, 1));
 
         Assert.DoesNotContain(handler.Requests, x =>
             x.Method == HttpMethod.Post &&
@@ -305,7 +305,7 @@ public sealed class HaproxyClientTests
             "app.example", "/",
             true, "/etc/haproxy/certs/test.pem", "h2,http/1.1");
 
-        var result = await client.ApplyConfigAsync(input, CancellationToken.None);
+        var result = await client.ApplyConfigAsync(input, CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -337,7 +337,7 @@ public sealed class HaproxyClientTests
             true);
 
         await Assert.ThrowsAsync<ApiException>(() =>
-            client.ApplyConfigAsync(input, CancellationToken.None));
+            client.ApplyConfigAsync(input, CancellationToken.None, 1));
     }
 
     [Fact]
@@ -360,7 +360,7 @@ public sealed class HaproxyClientTests
         var result = await client.UpdateRouteAsync(
             "fe_https", "old.example", "/old", "be_old",
             new HaproxyRouteUpdateInput("new.example", "/new", "be_new"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
         Assert.Equal("succeeded", result.Status);
@@ -412,7 +412,7 @@ public sealed class HaproxyClientTests
         var result = await client.UpdateRouteAsync(
             "fe_https", "a.example", "/", "be_old",
             new HaproxyRouteUpdateInput("a2.example", "/new", "be_new"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -465,7 +465,7 @@ public sealed class HaproxyClientTests
             client.UpdateRouteAsync(
                 "fe_https", "old.example", "/", "be_old",
                 new HaproxyRouteUpdateInput("new.example", "/", "be_old"),
-                CancellationToken.None));
+                CancellationToken.None, 1));
     }
 
     [Fact]
@@ -488,7 +488,7 @@ public sealed class HaproxyClientTests
         var result = await client.UpdateRouteAsync(
             "fe_https", "shop.example", "/", "be_shop",
             new HaproxyRouteUpdateInput("shop.example", "/", "be_shop"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("unchanged", result.Status);
         Assert.DoesNotContain(handler.Requests, x =>
@@ -512,7 +512,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var result = await client.UpdateDefaultBackendAsync(
-            "fe_https", "be_new", CancellationToken.None);
+            "fe_https", "be_new", CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
         Assert.Equal("succeeded", result.Status);
@@ -550,7 +550,7 @@ public sealed class HaproxyClientTests
 
         await Assert.ThrowsAsync<ApiException>(() =>
             client.UpdateDefaultBackendAsync(
-                "fe_https", "be_missing", CancellationToken.None));
+                "fe_https", "be_missing", CancellationToken.None, 1));
     }
 
     [Fact]
@@ -566,7 +566,7 @@ public sealed class HaproxyClientTests
 
         var result = await client.CreateBindAsync(
             "fe_https", new HaproxyBindInput(null, 19443, false, null, null),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
         Assert.Equal("succeeded", result.Status);
@@ -606,7 +606,7 @@ public sealed class HaproxyClientTests
         var exception = await Assert.ThrowsAsync<ApiException>(() =>
             client.CreateBindAsync(
                 "fe_https", new HaproxyBindInput(null, 19443, false, null, null),
-                CancellationToken.None));
+                CancellationToken.None, 1));
 
         Assert.Equal(409, exception.StatusCode);
         Assert.DoesNotContain(handler.Requests, x =>
@@ -631,7 +631,7 @@ public sealed class HaproxyClientTests
         var result = await client.UpdateBindAsync(
             "fe_https", "bind_1",
             new HaproxyBindInput("0.0.0.0", 8080, false, null, null),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
 
@@ -666,7 +666,7 @@ public sealed class HaproxyClientTests
             "fe_https", ":8443",
             new HaproxyBindInput(
                 null, 8443, true, "/etc/haproxy/certs/test.pem", "h2"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
         var put = handler.Requests.Single(x =>
@@ -691,7 +691,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var exception = await Assert.ThrowsAsync<ApiException>(() =>
-            client.DeleteBindAsync("fe_https", "bind_1", CancellationToken.None));
+            client.DeleteBindAsync("fe_https", "bind_1", CancellationToken.None, 1));
 
         Assert.Equal(422, exception.StatusCode);
         Assert.Contains("almeno un bind", exception.Message);
@@ -717,7 +717,7 @@ public sealed class HaproxyClientTests
 
         var result = await client.UpdateFrontendAsync(
             "fe_https", new HaproxyFrontendUpdateInput("http", "be_new"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
 
@@ -750,7 +750,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var result = await client.DeleteRouteAsync(
-            "fe_https", "old.example", "/", "be_old", CancellationToken.None);
+            "fe_https", "old.example", "/", "be_old", CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -787,7 +787,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var result = await client.DeleteRouteAsync(
-            "fe_https", "a.example", "/", "be_old", CancellationToken.None);
+            "fe_https", "a.example", "/", "be_old", CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -825,7 +825,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var result = await client.DeleteRouteAsync(
-            "fe_https", "a.example", "/one", "be_old", CancellationToken.None);
+            "fe_https", "a.example", "/one", "be_old", CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -865,7 +865,7 @@ public sealed class HaproxyClientTests
         await Assert.ThrowsAsync<ApiException>(() =>
             client.DeleteRouteAsync(
                 "fe_https", "old.example", "/", "be_old",
-                CancellationToken.None));
+                CancellationToken.None, 1));
     }
 
     [Fact]
@@ -1004,7 +1004,7 @@ public sealed class HaproxyClientTests
 
         var result = await client.UpdateBackendAsync(
             "be_shop", new HaproxyBackendUpdateInput("tcp"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
         Assert.Equal("succeeded", result.Status);
@@ -1039,7 +1039,7 @@ public sealed class HaproxyClientTests
         var result = await client.CreateServerAsync(
             "be_shop",
             new HaproxyServerInput("srv_new", "10.0.0.9", 8080, true, 20, true),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
 
@@ -1076,7 +1076,7 @@ public sealed class HaproxyClientTests
         var result = await client.UpdateServerAsync(
             "be_shop", "srv_a",
             new HaproxyServerInput("srv_a", "10.0.0.2", 9090, false, 5, false),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -1111,7 +1111,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var result = await client.DeleteServerAsync(
-            "be_shop", "srv_a", CancellationToken.None);
+            "be_shop", "srv_a", CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -1137,7 +1137,7 @@ public sealed class HaproxyClientTests
 
         var exception = await Assert.ThrowsAsync<ApiException>(() =>
             client.DeleteServerAsync("be_shop", "srv_missing",
-                CancellationToken.None));
+                CancellationToken.None, 1));
 
         Assert.Equal(404, exception.StatusCode);
         Assert.DoesNotContain(handler.Requests, x => x.Method == HttpMethod.Delete);
@@ -1158,7 +1158,7 @@ public sealed class HaproxyClientTests
             "be_shop",
             new HaproxyHealthCheckInput(
                 "http", "GET", "/health", "phase5.example", "200"),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -1205,7 +1205,7 @@ public sealed class HaproxyClientTests
         var result = await client.UpdateHealthCheckAsync(
             "be_shop",
             new HaproxyHealthCheckInput("none", null, null, null, null),
-            CancellationToken.None);
+            CancellationToken.None, 1);
 
         Assert.Equal("succeeded", result.Status);
 
@@ -1300,7 +1300,7 @@ public sealed class HaproxyClientTests
         await using var client = new HaproxyClient(http, instance);
 
         var result = await client.ApplyRawConfigurationAsync(
-            "global\n", CancellationToken.None);
+            "global\n", CancellationToken.None, 1);
 
         Assert.Equal("r1", result.ReloadId);
         Assert.Equal("succeeded", result.Status);
