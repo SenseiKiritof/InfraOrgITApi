@@ -1449,6 +1449,51 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Haproxy_server_action_requires_stats_page()
+    {
+        using var system = await ClientForAsync("hap.act.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.act.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.act.manager", "ServerAdmin", manager);
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-" + suffix,
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "SshForward",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                MonitoringChoice = "Enabled",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        var rejected = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/instances/{instanceId}/server-actions",
+            new { backend = "be_shop", server = "web01", action = "check-on" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        Assert.Contains("pagina stats",
+            await rejected.Content.ReadAsStringAsync());
+
+        var unknown = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/instances/{instanceId}/server-actions",
+            new { backend = "be_shop", server = "web01", action = "reload" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, unknown.StatusCode);
+    }
+
+    [Fact]
     public async Task Server_os_update_check_runs_manually_in_background()
     {
         using var admin = await ClientForAsync("os.manual", systemAdmin: true);

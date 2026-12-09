@@ -1869,6 +1869,8 @@ public sealed class HaproxyClient : IAsyncDisposable
         string state,
         CancellationToken ct)
     {
+        if (state is not ("ready" or "drain" or "maint"))
+            throw new ArgumentException("Azione Data Plane non supportata.");
         var version = await DetectVersionAsync(ct);
         var path = version == "v2"
             ? $"services/haproxy/runtime/servers/{Uri.EscapeDataString(server)}?backend={Uri.EscapeDataString(backend)}"

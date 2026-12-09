@@ -2018,17 +2018,27 @@ public static class HaproxyEndpoints
         await access.RequireOperatorAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var action = input.Action?.Trim().ToLowerInvariant() ?? "";
-        if (action is not ("ready" or "drain" or "maint"))
-            throw Guard.Unprocessable("Azione ammessa: ready, drain, maint.");
+        var stateActions = action is "ready" or "drain" or "maint";
+        if (!stateActions &&
+            action is not ("check-on" or "check-off" or "force-up" or "force-nolb"
+                or "force-down" or "shutdown"))
+            throw Guard.Unprocessable(
+                "Azione ammessa: ready, drain, maint, check-on, check-off, " +
+                "force-up, force-nolb, force-down, shutdown.");
         var backend = Guard.Text(input.Backend, "Backend", 100);
         var server = Guard.Text(input.Server, "Server", 200);
+        var statsOnly = instance.ApiVersion == "stats";
+        var useStats = statsOnly || !stateActions;
+        if (!stateActions && string.IsNullOrWhiteSpace(instance.StatsBaseUrl))
+            throw Guard.Unprocessable(
+                "Azione disponibile solo con la pagina stats configurata.");
         try
         {
-            if (instance.ApiVersion == "stats")
+            if (useStats)
             {
                 await using var statsClient = await statsClients.CreateAsync(
                     instance, instance.Server, ct);
-                await statsClient.SetServerStateAsync(
+                await statsClient.SetServerActionAsync(
                     backend, server, action, ct);
             }
             else

@@ -50,16 +50,32 @@ public sealed class HaproxyStatsClient(
         return await response.Content.ReadAsStringAsync(ct);
     }
 
-    public async Task SetServerStateAsync(
+    private static readonly Dictionary<string, string> Actions = new(
+        StringComparer.Ordinal)
+    {
+        ["ready"] = "ready",
+        ["drain"] = "drain",
+        ["maint"] = "maint",
+        ["check-on"] = "ehlth",
+        ["check-off"] = "dhlth",
+        ["force-up"] = "hrunn",
+        ["force-nolb"] = "hnolb",
+        ["force-down"] = "hdown",
+        ["shutdown"] = "shutdown"
+    };
+
+    public async Task SetServerActionAsync(
         string backend,
         string server,
-        string state,
+        string action,
         CancellationToken ct)
     {
+        if (!Actions.TryGetValue(action, out var mapped))
+            throw new ArgumentException("Azione stats non supportata.");
         using var content = new FormUrlEncodedContent(
         [
             new("s", server),
-            new("action", state),
+            new("action", mapped),
             new("b", backend)
         ]);
         using var response = await http.PostAsync("", content, ct);
