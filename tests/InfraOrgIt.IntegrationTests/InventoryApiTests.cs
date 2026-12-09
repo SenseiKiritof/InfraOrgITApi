@@ -1900,6 +1900,109 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Console_with_tmux_hit_closes_the_shell_after_socket_close()
+    {
+        using var admin = await ClientForAsync("console.hit", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.hit", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=hit\u0007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.NotEqual(sessionId, await ReadSessionIdAsync(second));
+        Assert.Equal(2, _ssh.Shells.Count);
+        second.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_tmux_miss_resumes_after_socket_close()
+    {
+        using var admin = await ClientForAsync("console.miss", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.miss", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=miss\u0007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.Equal(sessionId, await ReadSessionIdAsync(second));
+        second.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_tmux_hit_then_miss_resumes_last_marker_wins()
+    {
+        using var admin = await ClientForAsync("console.hitmiss", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.hitmiss", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=hit\u0007");
+        await Task.Delay(200);
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=miss\u0007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.Equal(sessionId, await ReadSessionIdAsync(second));
+        second.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_literal_escape_text_stays_unknown_and_resumes()
+    {
+        using var admin = await ClientForAsync("console.literal", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.literal", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($@"\033]1337;InfraOrgITTmux={token}=hit\007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.Equal(sessionId, await ReadSessionIdAsync(second));
+        second.Abort();
+    }
+
+    [Fact]
     public async Task Console_rejects_non_websocket_and_foreign_origin()
     {
         using var admin = await ClientForAsync("console.admin", systemAdmin: true);
@@ -3169,6 +3272,16 @@ public sealed class InventoryApiTests : IAsyncLifetime
         return document.RootElement.GetProperty("id").GetString()!;
     }
 
+    private static string MarkerToken(string bootstrap)
+    {
+        const string marker = "InfraOrgITTmux=";
+        var start = bootstrap.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(start >= 0, "token del marker non trovato nel bootstrap");
+        var rest = bootstrap[(start + marker.Length)..];
+        var end = rest.IndexOf('=');
+        return rest[..end];
+    }
+
     private static async Task<string> ReadBinaryAsync(WebSocket socket)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -3294,6 +3407,14 @@ public sealed class InventoryApiTests : IAsyncLifetime
         public void Emit(string text) =>
             _output.Writer.WriteAsync(Encoding.UTF8.GetBytes(text))
                 .AsTask().GetAwaiter().GetResult();
+
+        public async Task<string> ReadInputAsync()
+        {
+            var buffer = new byte[16 * 1024];
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var read = await _input.Reader.AsStream().ReadAsync(buffer, cts.Token);
+            return Encoding.UTF8.GetString(buffer, 0, read);
+        }
 
         public void Resize(uint columns, uint rows)
         {

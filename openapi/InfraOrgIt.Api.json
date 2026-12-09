@@ -11767,7 +11767,7 @@
           "jumps",
           "hostKeyFingerprint",
           "fileTransferProtocol",
-          "consoleSession"
+          "consoleSessionPrefix"
         ],
         "type": "object",
         "properties": {
@@ -11826,7 +11826,7 @@
               "string"
             ]
           },
-          "consoleSession": {
+          "consoleSessionPrefix": {
             "type": "string"
           }
         }
