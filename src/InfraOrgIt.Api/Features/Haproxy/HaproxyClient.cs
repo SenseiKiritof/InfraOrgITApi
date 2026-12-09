@@ -160,6 +160,19 @@ public sealed record HaproxyConfigInput(
 public sealed record HaproxyRouteUpdateInput(
     string? Host, string? Path, string? BackendName);
 
+public sealed record HaproxyRouteKey(
+    string Frontend,
+    string Bind,
+    string Mode,
+    string Host,
+    string Path,
+    string Backend,
+    bool IsDefault,
+    string? RawCondition);
+
+public sealed record HaproxyRouteUpdateRequest(
+    HaproxyRouteKey Key, HaproxyRouteUpdateInput Input);
+
 public sealed record HaproxyConfigResult(string? ReloadId, string Status);
 
 public sealed record HaproxyRawConfigResult(string Raw, int? ConfigurationVersion);

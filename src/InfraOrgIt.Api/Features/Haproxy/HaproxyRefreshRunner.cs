@@ -137,10 +137,10 @@ public sealed class HaproxyRefreshRunner(
         {
             instance.LastRefreshAt = now;
             instance.LastRefreshStatus = "Error";
-            instance.LastRefreshDetail = Trim(exception.Message, 500);
+            instance.LastRefreshDetail = "Aggiornamento non riuscito.";
             instance.LastTestAt = now;
             instance.LastTestStatus = "Error";
-            instance.LastTestDetail = Trim(exception.Message, 500);
+            instance.LastTestDetail = "Test di connessione non riuscito.";
             instance.DiscoveryStatus = "Unreachable";
             await db.SaveChangesAsync(CancellationToken.None);
             logger.LogWarning(exception,
@@ -305,9 +305,6 @@ public sealed class HaproxyRefreshRunner(
         foreach (var item in items) index[key(item)] = item;
         return index;
     }
-
-    private static string Trim(string value, int max) =>
-        value.Length <= max ? value : value[..max];
 }
 
 public sealed record HaproxyRefreshOutcome(
@@ -359,6 +356,7 @@ public sealed class HaproxyRefreshService(
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
         var ids = await db.HaproxyInstances.AsNoTracking()
             .Where(x => x.MonitoringChoice == "Enabled" &&
+                        x.Transport != "DesktopRelay" &&
                         (x.ApiVersion == "stats"
                             ? x.StatsBaseUrl != null
                             : x.EncryptedPassword != null &&

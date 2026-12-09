@@ -11,6 +11,7 @@ using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
 namespace InfraOrgIt.Api.Features.Haproxy;
@@ -41,9 +42,9 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-action");
         group.MapPost("/instances/{id:int}/config", ApplyConfigAsync)
             .RequireRateLimiting("haproxy-apply");
-        group.MapPut("/instances/{id:int}/routes/{routeId:int}", UpdateRouteAsync)
+        group.MapPut("/instances/{id:int}/routes", UpdateRouteAsync)
             .RequireRateLimiting("haproxy-apply");
-        group.MapDelete("/instances/{id:int}/routes/{routeId:int}", DeleteRouteAsync)
+        group.MapDelete("/instances/{id:int}/routes", DeleteRouteAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapPut("/instances/{id:int}/frontends/{frontend}", UpdateFrontendAsync)
             .RequireRateLimiting("haproxy-apply");
@@ -658,7 +659,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.config.apply", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.config.apply", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -675,6 +679,7 @@ public static class HaproxyEndpoints
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
+        IAuditService audit,
         HttpContext http,
         CancellationToken ct)
     {
@@ -718,7 +723,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.config.invalid", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.config.invalid", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -803,7 +811,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.raw.read", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.raw.read", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -821,6 +832,8 @@ public static class HaproxyEndpoints
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
+        IAuditService audit,
+        HttpContext http,
         CancellationToken ct)
     {
         var target = await LoadDataPlaneTargetAsync(
@@ -841,7 +854,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.config.invalid", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.config.invalid", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -895,7 +911,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.raw.apply", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.raw.apply", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -908,8 +927,7 @@ public static class HaproxyEndpoints
 
     private static async Task<IResult> UpdateRouteAsync(
         int id,
-        int routeId,
-        HaproxyRouteUpdateInput input,
+        HaproxyRouteUpdateRequest request,
         HttpContext http,
         ClaimsPrincipal user,
         EnvironmentAccessService access,
@@ -934,10 +952,17 @@ public static class HaproxyEndpoints
             throw Guard.Unprocessable(
                 "Credenziali Data Plane API non configurate.");
 
+        var key = request.Key;
+        var input = request.Input;
         var snapshot = await db.HaproxyRouteSnapshots.AsNoTracking()
             .SingleOrDefaultAsync(
-                x => x.Id == routeId && x.HaproxyInstanceId == id, ct)
-            ?? throw Guard.NotFound("Rotta HAProxy", routeId);
+                x => x.HaproxyInstanceId == id &&
+                     x.Frontend == key.Frontend && x.Bind == key.Bind &&
+                     x.Mode == key.Mode && x.Host == key.Host &&
+                     x.Path == key.Path && x.Backend == key.Backend &&
+                     x.IsDefault == key.IsDefault &&
+                     x.RawCondition == key.RawCondition, ct)
+            ?? throw RouteNotFound(key);
         if (!snapshot.IsDefault && (snapshot.Mode != "http" ||
             string.IsNullOrEmpty(snapshot.Host) || snapshot.RawCondition != null))
             throw Guard.Unprocessable(
@@ -959,8 +984,8 @@ public static class HaproxyEndpoints
                 {
                     Old = new
                     {
-                        snapshot.Frontend,
-                        snapshot.Backend
+                        key.Frontend,
+                        key.Backend
                     },
                     New = new
                     {
@@ -973,10 +998,10 @@ public static class HaproxyEndpoints
                 {
                     Old = new
                     {
-                        snapshot.Frontend,
-                        snapshot.Host,
-                        snapshot.Path,
-                        snapshot.Backend
+                        key.Frontend,
+                        key.Host,
+                        key.Path,
+                        key.Backend
                     },
                     New = new
                     {
@@ -998,7 +1023,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.route.update", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.route.update", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1011,7 +1039,7 @@ public static class HaproxyEndpoints
 
     private static async Task<IResult> DeleteRouteAsync(
         int id,
-        int routeId,
+        [FromBody] HaproxyRouteKey key,
         HttpContext http,
         ClaimsPrincipal user,
         EnvironmentAccessService access,
@@ -1038,8 +1066,13 @@ public static class HaproxyEndpoints
 
         var snapshot = await db.HaproxyRouteSnapshots.AsNoTracking()
             .SingleOrDefaultAsync(
-                x => x.Id == routeId && x.HaproxyInstanceId == id, ct)
-            ?? throw Guard.NotFound("Rotta HAProxy", routeId);
+                x => x.HaproxyInstanceId == id &&
+                     x.Frontend == key.Frontend && x.Bind == key.Bind &&
+                     x.Mode == key.Mode && x.Host == key.Host &&
+                     x.Path == key.Path && x.Backend == key.Backend &&
+                     x.IsDefault == key.IsDefault &&
+                     x.RawCondition == key.RawCondition, ct)
+            ?? throw RouteNotFound(key);
         if (snapshot.IsDefault || snapshot.Mode != "http" ||
             string.IsNullOrEmpty(snapshot.Host) || snapshot.RawCondition != null)
             throw Guard.Unprocessable(
@@ -1057,10 +1090,10 @@ public static class HaproxyEndpoints
                 user, "haproxy.route.delete", "HaproxyInstance", id,
                 detail: new
                 {
-                    snapshot.Frontend,
-                    snapshot.Host,
-                    snapshot.Path,
-                    snapshot.Backend,
+                    key.Frontend,
+                    key.Host,
+                    key.Path,
+                    key.Backend,
                     result.ReloadId,
                     result.Status
                 }), ct);
@@ -1072,7 +1105,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.route.delete", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.route.delete", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1136,7 +1172,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.frontend.update", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.frontend.update", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1203,7 +1242,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.bind.create", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.bind.create", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1272,7 +1314,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.bind.update", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.bind.update", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1335,7 +1380,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.bind.delete", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.bind.delete", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1398,7 +1446,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.backend.update", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.backend.update", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1466,7 +1517,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.server.create", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.server.create", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1536,7 +1590,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.server.update", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.server.update", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1599,7 +1656,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.server.delete", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.server.delete", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -1666,7 +1726,10 @@ public static class HaproxyEndpoints
         }
         catch (ArgumentException exception)
         {
-            throw Guard.Unprocessable(Trim(exception.Message, 500));
+            LogInvalidConfig(http, "haproxy.healthcheck.update", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.healthcheck.update", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -2458,6 +2521,42 @@ public static class HaproxyEndpoints
 
     private static string Trim(string value, int max) =>
         value.Length <= max ? value : value[..max];
+
+    private const string LogCategory =
+        "InfraOrgIt.Api.Features.Haproxy.HaproxyEndpoints";
+
+    private static void LogInvalidConfig(
+        HttpContext http, string action, int id, ArgumentException exception) =>
+        http.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger(LogCategory)
+            .LogWarning(exception,
+                "HAProxy {Action} failed for instance {InstanceId}", action, id);
+
+    private static Task AuditConfigErrorAsync(
+        IAuditService audit,
+        ClaimsPrincipal user,
+        string action,
+        int id,
+        Exception exception,
+        CancellationToken ct)
+    {
+        var (userId, username, clientId) = AuditEntries.Actor(user);
+        return audit.RecordAsync(new AuditEntry(
+            "AdminChange",
+            action,
+            "Error",
+            ActorUserId: userId,
+            ActorUsername: username,
+            ClientId: clientId,
+            TargetType: "HaproxyInstance",
+            TargetId: id,
+            ErrorCode: "invalid_config",
+            Detail: new { error = Trim(exception.Message, 500) }), ct);
+    }
+
+    private static ApiException RouteNotFound(HaproxyRouteKey key) =>
+        new(StatusCodes.Status404NotFound, "not_found",
+            $"Rotta HAProxy {key.Host}{key.Path} non trovata.");
 
     private static int RequireConfigurationVersion(HttpContext http)
     {
