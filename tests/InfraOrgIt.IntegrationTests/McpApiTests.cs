@@ -107,6 +107,7 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Contains("get_topology", toolNames);
         Assert.Contains("list_executions", toolNames);
         Assert.Contains("list_server_actions", toolNames);
+        Assert.Contains("list_application_actions", toolNames);
         Assert.Contains("run_server_action", toolNames);
         Assert.Contains("get_mcp_agent", toolNames);
         Assert.Contains("request_mcp_permission", toolNames);
@@ -624,6 +625,14 @@ public sealed class McpApiTests : IAsyncLifetime
 
     private sealed record SeededCatalog(int ApplicationId, int ProjectId);
 
+    private sealed record SeededActions(
+        int DeploymentId,
+        int ApplicationId,
+        string ApplicationName,
+        int CustomActionId,
+        int TemplateActionId,
+        int FreeActionId);
+
     [Fact]
     public async Task Mcp_action_requires_scope_and_agent_approval_then_runs()
     {
@@ -1051,6 +1060,202 @@ public sealed class McpApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Mcp_lists_application_actions()
+    {
+        var seeded = await SeedServerAsync();
+        var app = await SeedApplicationActionsAsync(seeded.Id);
+
+        using var session = await SessionClientAsync("mcp.app.actions.read");
+        var created = await SendAsync(session, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "app-actions", scopes = "mcp:read" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        var result = await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = app.DeploymentId });
+        var text = result.GetProperty("content").EnumerateArray().Single()
+            .GetProperty("text").GetString()!;
+        Assert.DoesNotContain("script", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("customScript", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("parameterValuesJson", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("hidden-script", text);
+        Assert.DoesNotContain("hidden-param", text);
+
+        var payload = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(app.ApplicationId, payload.GetProperty("applicationId").GetInt32());
+        Assert.Equal(app.ApplicationName,
+            payload.GetProperty("applicationName").GetString());
+
+        var items = payload.GetProperty("items").EnumerateArray().ToList();
+        Assert.Equal(3, items.Count);
+        Assert.Equal(new[] { "Custom action", "Restart service", "Comando libero" },
+            items.Select(x => x.GetProperty("label").GetString()).ToArray());
+        Assert.Equal(new[] { 0, 1, 2 },
+            items.Select(x => x.GetProperty("order").GetInt32()).ToArray());
+
+        var custom = items.Single(x => x.GetProperty("id").GetInt32() == app.CustomActionId);
+        Assert.Equal("Custom action", custom.GetProperty("label").GetString());
+        Assert.False(custom.GetProperty("requiresConfirmation").GetBoolean());
+        Assert.False(custom.GetProperty("requiresSudo").GetBoolean());
+        Assert.Equal(JsonValueKind.Null,
+            custom.GetProperty("commandTemplateName").ValueKind);
+        Assert.False(custom.GetProperty("requiresCommand").GetBoolean());
+
+        var templated = items.Single(
+            x => x.GetProperty("id").GetInt32() == app.TemplateActionId);
+        Assert.Equal("Restart", templated.GetProperty("commandTemplateName").GetString());
+        Assert.True(templated.GetProperty("requiresSudo").GetBoolean());
+        Assert.True(templated.GetProperty("requiresConfirmation").GetBoolean());
+        Assert.False(templated.GetProperty("requiresCommand").GetBoolean());
+
+        var free = items.Single(x => x.GetProperty("id").GetInt32() == app.FreeActionId);
+        Assert.Equal("Comando libero",
+            free.GetProperty("commandTemplateName").GetString());
+        Assert.True(free.GetProperty("requiresCommand").GetBoolean());
+
+        var filtered = ToolPayload(await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = app.DeploymentId, q = "Restart" }));
+        var filteredItems = filtered.GetProperty("items").EnumerateArray().ToList();
+        Assert.Single(filteredItems);
+        Assert.Equal("Restart service",
+            filteredItems[0].GetProperty("label").GetString());
+
+        var limited = ToolPayload(await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = app.DeploymentId, limit = 1 }));
+        Assert.Single(limited.GetProperty("items").EnumerateArray());
+
+        var missing = await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = 999999 });
+        Assert.True(missing.GetProperty("isError").GetBoolean());
+        Assert.Contains("non trovato", ToolErrorText(missing));
+    }
+
+    [Fact]
+    public async Task Mcp_permissions_follow_the_user()
+    {
+        var seeded = await SeedServerAsync();
+        var (deploymentId, actionId) = await SeedActionAsync(seeded.Id);
+        using var userSession = await SessionClientAsync("mcp.permissions.user");
+        var created = await SendAsync(userSession, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "permissions", scopes = "mcp:read mcp:operate" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        int userId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            userId = await db.Users
+                .Where(x => x.Username == "mcp.permissions.user")
+                .Select(x => x.Id)
+                .SingleAsync();
+        }
+
+        var pending = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-" + Guid.NewGuid().ToString("N")
+            });
+        var agentId = ToolPayload(pending).GetProperty("agentId").GetInt32();
+        var approved = await ApproveAgentAsync(
+            userSession, agentId,
+            [new
+            {
+                action = "actions.run",
+                environmentDefinitionId = seeded.EnvironmentDefinitionId
+            }]);
+        Assert.Equal("Approved", approved.GetProperty("status").GetString());
+
+        // Approved agent and permission, but no environment role yet.
+        var noRole = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-a-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.True(noRole.GetProperty("isError").GetBoolean());
+        Assert.Contains("ServerOperator", ToolErrorText(noRole));
+
+        int permissionId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+            var group = new Group
+            {
+                Name = "MCP permission operators " +
+                       Guid.NewGuid().ToString("N")[..8]
+            };
+            db.Groups.Add(group);
+            await db.SaveChangesAsync();
+            db.GroupUsers.Add(new GroupUser
+            {
+                GroupsId = group.Id,
+                UsersId = userId
+            });
+            var permission = new ProviderEnvironmentGroupRole
+            {
+                ProviderEnvironmentId = seeded.ProviderEnvironmentId,
+                GroupId = group.Id,
+                RoleId = role.Id
+            };
+            db.ProviderEnvironmentGroupRoles.Add(permission);
+            await db.SaveChangesAsync();
+            permissionId = permission.Id;
+        }
+
+        var allowed = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-b-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.False(
+            allowed.TryGetProperty("isError", out var allowedError) &&
+            allowedError.GetBoolean());
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var permission = await db.ProviderEnvironmentGroupRoles
+                .SingleAsync(x => x.Id == permissionId);
+            db.ProviderEnvironmentGroupRoles.Remove(permission);
+            await db.SaveChangesAsync();
+        }
+
+        var removedRole = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-c-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.True(removedRole.GetProperty("isError").GetBoolean());
+        Assert.Contains("ServerOperator", ToolErrorText(removedRole));
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var user = await db.Users.SingleAsync(x => x.Id == userId);
+            db.Users.Remove(user);
+            await db.SaveChangesAsync();
+        }
+
+        var afterDelete = await mcp.PostAsJsonAsync("/mcp", InitializeBody(500));
+        Assert.Equal(HttpStatusCode.Unauthorized, afterDelete.StatusCode);
+    }
+
+    [Fact]
     public async Task Mcp_runs_a_configured_server_action()
     {
         var seeded = await SeedServerAsync();
@@ -1224,6 +1429,95 @@ public sealed class McpApiTests : IAsyncLifetime
         db.ApplicationActions.Add(action);
         await db.SaveChangesAsync();
         return (deploy.Id, action.Id);
+    }
+
+    private async Task<SeededActions> SeedApplicationActionsAsync(int serverId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+
+        var application = new Application
+        {
+            Name = "MCP Actions App " + Guid.NewGuid().ToString("N")[..8],
+            Description = "",
+            BasePath = "/mcp-actions",
+            ListeningOnPort = 8080
+        };
+        db.Applications.Add(application);
+        await db.SaveChangesAsync();
+
+        var version = new ApplicationVersion
+        {
+            ApplicationId = application.Id,
+            VersionNumber = "1.0.0"
+        };
+        db.ApplicationVersions.Add(version);
+        await db.SaveChangesAsync();
+
+        var deploy = new ServerApplication
+        {
+            ServerId = serverId,
+            ApplicationVersionId = version.Id,
+            ExposedPort = 8080
+        };
+        db.ServerApplications.Add(deploy);
+
+        var restartTemplate = new CommandTemplate
+        {
+            Name = "Restart",
+            Description = "",
+            Script = "systemctl restart {{ApplicationName}}",
+            RequiresSudo = true
+        };
+        var freeTemplate = new CommandTemplate
+        {
+            Name = "Comando libero",
+            Description = "",
+            Script = "sh -c {{cmd}}",
+            RequiresSudo = false
+        };
+        db.CommandTemplates.AddRange(restartTemplate, freeTemplate);
+        await db.SaveChangesAsync();
+
+        var custom = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Custom action",
+            Order = 0,
+            CustomScript = "echo hidden-script",
+            ParameterValuesJson = "{\"secret\":\"hidden-param\"}",
+            RequiresConfirmation = false,
+            RequiresSudo = false
+        };
+        var templated = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Restart service",
+            Order = 1,
+            CommandTemplateId = restartTemplate.Id,
+            ParameterValuesJson = "{}",
+            RequiresConfirmation = true,
+            RequiresSudo = false
+        };
+        var free = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Comando libero",
+            Order = 2,
+            CommandTemplateId = freeTemplate.Id,
+            ParameterValuesJson = "{}",
+            RequiresConfirmation = true
+        };
+        db.ApplicationActions.AddRange(custom, templated, free);
+        await db.SaveChangesAsync();
+
+        return new SeededActions(
+            deploy.Id,
+            application.Id,
+            application.Name,
+            custom.Id,
+            templated.Id,
+            free.Id);
     }
 
     private async Task<(int DeploymentId, int ActionId)> SeedFreeCommandActionAsync(
