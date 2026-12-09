@@ -4,6 +4,7 @@ using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
+using InfraOrgIt.Api.Features.Remote;
 using InfraOrgIt.Api.Features.Topology;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -99,6 +100,74 @@ public static class InventoryTools
 
         await McpToolAudit.OkAsync(audit, user, "list_server_actions", new { q, limit, count = items.Count }, ct);
         return JsonSerializer.Serialize(new { items }, JsonOptions);
+    }
+
+    [McpServerTool(Name = "list_application_actions")]
+    [Description("List the configured actions of an application deployment with their flags and command template (never the script).")]
+    public static async Task<string> ListApplicationActions(
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        ClaimsPrincipal user,
+        CancellationToken ct,
+        [Description("Server application deployment id")] int serverApplicationId,
+        [Description("Optional text filter on label")] string? q = null,
+        [Description("Maximum rows, 1-200")] int limit = 50)
+    {
+        limit = Math.Clamp(limit, 1, 200);
+        var deployment = await db.ServerApplications.AsNoTracking()
+            .Where(x => x.Id == serverApplicationId)
+            .Select(x => new
+            {
+                applicationId = x.ApplicationVersion!.ApplicationId,
+                applicationName = x.ApplicationVersion!.Application!.Name
+            })
+            .SingleOrDefaultAsync(ct);
+        if (deployment is null)
+        {
+            await McpToolAudit.RecordAsync(audit, user, "list_application_actions",
+                "Error", new { serverApplicationId }, "not_found", ct,
+                targetType: "ServerApplication", targetId: serverApplicationId);
+            throw new McpException($"Deployment {serverApplicationId} non trovato.");
+        }
+
+        var query = db.ApplicationActions.AsNoTracking()
+            .Where(x => x.ApplicationId == deployment.applicationId);
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var text = q.Trim();
+            query = query.Where(x => x.Label.Contains(text));
+        }
+
+        var items = await query
+            .OrderBy(x => x.Order)
+            .ThenBy(x => x.Id)
+            .Take(limit)
+            .Select(x => new
+            {
+                id = x.Id,
+                label = x.Label,
+                order = x.Order,
+                requiresConfirmation = x.RequiresConfirmation,
+                requiresSudo = x.RequiresSudo ||
+                               (x.CommandTemplate != null &&
+                                x.CommandTemplate.RequiresSudo),
+                commandTemplateName = x.CommandTemplate == null
+                    ? null
+                    : x.CommandTemplate.Name,
+                requiresCommand = x.CommandTemplate != null &&
+                                  x.CommandTemplate.Name ==
+                                  ApplicationActionRunner.FreeCommandTemplateName
+            })
+            .ToListAsync(ct);
+
+        await McpToolAudit.OkAsync(audit, user, "list_application_actions",
+            new { serverApplicationId, q, limit, count = items.Count }, ct);
+        return JsonSerializer.Serialize(new
+        {
+            applicationId = deployment.applicationId,
+            applicationName = deployment.applicationName,
+            items
+        }, JsonOptions);
     }
 
     [McpServerTool(Name = "list_providers")]
