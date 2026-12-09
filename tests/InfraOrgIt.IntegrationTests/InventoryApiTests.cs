@@ -1589,6 +1589,73 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
 
+
+    [Fact]
+    public async Task Haproxy_instances_can_be_created_listed_and_deleted()
+    {
+        using var system = await ClientForAsync("hap.p5.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.p5.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.p5.manager", "ServerAdmin", manager);
+
+        var createBody = new
+        {
+            serverId = seeded.ServerId,
+            name = "p5-" + suffix,
+            baseUrl = "https://127.0.0.1:5555",
+            transport = "SshForward",
+            apiHost = "127.0.0.1",
+            apiPort = 5555,
+            apiVersion = "auto",
+            username = "",
+            statsUsername = "",
+            statsBaseUrl = "",
+            caPem = "",
+            allowSelfSigned = true,
+            serverApplicationId = (int?)null,
+            clusterId = (int?)null
+        };
+
+        int firstId;
+        using (var response = await SendAsync(manager, HttpMethod.Post,
+                   "/api/haproxy/instances", createBody))
+        {
+            Assert.True(response.IsSuccessStatusCode,
+                await response.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            var created = await ReadAsync(response);
+            firstId = created.GetProperty("id").GetInt32();
+            Assert.Equal(JsonValueKind.Null,
+                created.GetProperty("monitoringChangedAt").ValueKind);
+        }
+
+        using (var second = await SendAsync(manager, HttpMethod.Post,
+                   "/api/haproxy/instances", createBody))
+        {
+            Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        }
+
+        var listed = await ReadAsync(await manager.GetAsync(
+            $"/api/haproxy/instances?serverId={seeded.ServerId}"));
+        var items = listed.EnumerateArray().ToList();
+        Assert.Equal(2, items.Count);
+        Assert.All(items, item =>
+            Assert.True(item.TryGetProperty("monitoringChangedAt", out _)));
+
+        var discovery = await ReadAsync(await manager.GetAsync("/api/haproxy/discovery"));
+        Assert.Equal(2, discovery.EnumerateArray().Count());
+
+        using (var deleted = await SendAsync(manager, HttpMethod.Delete,
+                   $"/api/haproxy/instances/{firstId}"))
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+
+        using (var missing = await SendAsync(manager, HttpMethod.Delete,
+                   $"/api/haproxy/instances/{firstId}"))
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+    }
+
     [Fact]
     public async Task Haproxy_route_by_natural_key_returns_not_found_for_stale_key()
     {

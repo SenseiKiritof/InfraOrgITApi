@@ -32,6 +32,12 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/clusters/{id:int}", DeleteClusterAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances", CreateAsync)
+            .RequireRateLimiting("haproxy-apply");
+        group.MapDelete("/instances/{id:int}", DeleteAsync)
+            .RequireRateLimiting("haproxy-apply");
+        group.MapGet("/discovery", DiscoveryAsync)
+            .RequireRateLimiting("haproxy-read");
         group.MapPut("/instances/{id:int}", UpdateAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapPut("/instances/{id:int}/secrets", UpdateSecretsAsync)
@@ -166,14 +172,16 @@ public static class HaproxyEndpoints
                 x.CaPem,
                 x.Username != null && x.EncryptedPassword != null,
                 x.AllowSelfSigned,
-                x.ConfigurationVersion))
+                x.ConfigurationVersion,
+                x.MonitoringChangedAt))
             .ToListAsync(ct);
 
         return Results.Ok(items.Select(x => x with
         {
             LastSeenAt = AsUtc(x.LastSeenAt),
             LastTestAt = AsUtc(x.LastTestAt),
-            LastRefreshAt = AsUtc(x.LastRefreshAt)
+            LastRefreshAt = AsUtc(x.LastRefreshAt),
+            MonitoringChangedAt = AsUtc(x.MonitoringChangedAt)
         }).ToList());
     }
 
@@ -305,7 +313,130 @@ public static class HaproxyEndpoints
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        await ApplySettingsAsync(instance, input, user, db, ct);
+        await db.SaveChangesAsync(ct);
+        await clientCache.InvalidateAsync(instance.Id);
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.instance", "HaproxyInstance", instance.Id,
+            detail: new { instance.Name, instance.Transport, instance.ApiPort }), ct);
+        return Results.NoContent();
+    }
 
+    private static async Task<IResult> CreateAsync(
+        HaproxyInstanceCreateInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        HaproxyClientCache clientCache,
+        CancellationToken ct)
+    {
+        var serverId = input.ServerId
+                       ?? throw Guard.Unprocessable("ServerId è obbligatorio.");
+        var server = await db.Servers
+            .Include(x => x.ProviderEnvironment!)
+            .ThenInclude(x => x.Provider)
+            .Include(x => x.ProviderEnvironment!)
+            .ThenInclude(x => x.EnvironmentDefinition)
+            .SingleOrDefaultAsync(x => x.Id == serverId, ct)
+            ?? throw Guard.NotFound("Server", serverId);
+        await access.RequireAdminAsync(user, [server.ProviderEnvironmentId], ct);
+
+        var instance = new HaproxyInstance
+        {
+            ServerId = server.Id,
+            Name = "",
+            MonitoringChoice = "Undecided",
+            DiscoverySource = "Manual",
+            DiscoveryStatus = "CredentialsRequired"
+        };
+        instance.Server = server;
+        await ApplySettingsAsync(instance, input.ToSettings(), user, db, ct);
+        if (instance.ApiVersion == "stats" && instance.StatsBaseUrl is not null)
+            instance.DiscoveryStatus = "Found";
+        db.HaproxyInstances.Add(instance);
+        await db.SaveChangesAsync(ct);
+        await clientCache.InvalidateAsync(instance.Id);
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.instance.create", "HaproxyInstance", instance.Id,
+            serverId: server.Id,
+            detail: new { instance.Name, instance.Transport, instance.ApiPort }), ct);
+        return Results.Created(
+            $"/api/haproxy/instances/{instance.Id}", ToDto(instance));
+    }
+
+    private static async Task<IResult> DeleteAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        HaproxyClientCache clientCache,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        db.HaproxyInstances.Remove(instance);
+        await db.SaveChangesAsync(ct);
+        await clientCache.InvalidateAsync(instance.Id);
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.instance.delete", "HaproxyInstance", id,
+            serverId: instance.ServerId,
+            detail: new { instance.Name }), ct);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> DiscoveryAsync(
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var info = await access.GetAsync(user, ct);
+        if (info.OperatorEnvironmentIds.Count == 0)
+            return Results.Ok(Array.Empty<HaproxyDiscoveryItemDto>());
+        var ids = info.OperatorEnvironmentIds.ToList();
+        var items = await db.HaproxyInstances.AsNoTracking()
+            .Where(x => ids.Contains(x.Server!.ProviderEnvironmentId))
+            .OrderBy(x => x.MonitoringChoice == "Undecided" ? 0 : 1)
+            .ThenBy(x => x.Server!.Name)
+            .ThenBy(x => x.Id)
+            .Select(x => new HaproxyDiscoveryItemDto(
+                x.Id,
+                x.ServerId,
+                x.Server!.Name,
+                x.Server.ProviderEnvironmentId,
+                x.Server.ProviderEnvironment!.Provider!.Name + " / " +
+                x.Server.ProviderEnvironment.EnvironmentDefinition!.Name,
+                x.Name,
+                x.BaseUrl,
+                x.Transport,
+                x.ApiVersion,
+                x.MonitoringChoice,
+                x.DiscoveryStatus,
+                x.DetectedVersion,
+                x.DetectedConfigPath,
+                x.LastSeenAt,
+                x.MonitoringChangedAt))
+            .ToListAsync(ct);
+        return Results.Ok(items.Select(x => x with
+        {
+            LastSeenAt = AsUtc(x.LastSeenAt),
+            MonitoringChangedAt = AsUtc(x.MonitoringChangedAt)
+        }).ToList());
+    }
+
+    private static async Task ApplySettingsAsync(
+        HaproxyInstance instance,
+        HaproxySettingsInput input,
+        ClaimsPrincipal user,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
         var name = Guard.Text(input.Name, "Name", 64);
         var apiVersion = input.ApiVersion?.Trim().ToLowerInvariant() ?? "auto";
         if (apiVersion is not ("auto" or "v2" or "v3" or "stats"))
@@ -389,7 +520,7 @@ public static class HaproxyEndpoints
             var cluster = await db.HaproxyClusters.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.Id == input.ClusterId.Value, ct)
                 ?? throw Guard.NotFound("Cluster HAProxy", input.ClusterId.Value);
-            if (cluster.ProviderEnvironmentId != instance.Server.ProviderEnvironmentId)
+            if (cluster.ProviderEnvironmentId != instance.Server!.ProviderEnvironmentId)
                 throw Guard.Unprocessable(
                     "Il cluster appartiene a un altro ambiente.");
         }
@@ -410,12 +541,6 @@ public static class HaproxyEndpoints
         instance.ClusterId = input.ClusterId;
         if (instance.EncryptedPassword is null && !statsOnly)
             instance.DiscoveryStatus = "CredentialsRequired";
-        await db.SaveChangesAsync(ct);
-        await clientCache.InvalidateAsync(instance.Id);
-        await audit.RecordAsync(AuditEntries.Change(
-            user, "haproxy.instance", "HaproxyInstance", instance.Id,
-            detail: new { instance.Name, instance.Transport, instance.ApiPort }), ct);
-        return Results.NoContent();
     }
 
     private static async Task<IResult> UpdateSecretsAsync(
@@ -2519,6 +2644,47 @@ public static class HaproxyEndpoints
         return version;
     }
 
+    private static HaproxyInstanceDto ToDto(HaproxyInstance instance) =>
+        new(
+            instance.Id,
+            instance.ServerId,
+            instance.Server?.Name ?? "",
+            instance.Server?.ProviderEnvironmentId ?? 0,
+            (instance.Server?.ProviderEnvironment?.Provider?.Name ?? "") + " / " +
+            (instance.Server?.ProviderEnvironment?.EnvironmentDefinition?.Name ?? ""),
+            instance.ServerApplicationId,
+            instance.ClusterId,
+            instance.Cluster?.Name,
+            instance.Name,
+            instance.BaseUrl,
+            instance.Transport,
+            instance.ApiHost,
+            instance.ApiPort,
+            instance.ApiVersion,
+            instance.EffectiveApiVersion,
+            instance.MonitoringChoice,
+            instance.DiscoveryStatus,
+            instance.DetectedVersion,
+            instance.DetectedConfigPath,
+            instance.LastSeenAt,
+            instance.LastTestAt,
+            instance.LastTestStatus,
+            instance.LastTestDetail,
+            instance.LastRefreshAt,
+            instance.LastRefreshStatus,
+            instance.LastRefreshDetail,
+            0,
+            0,
+            0,
+            instance.Username,
+            instance.StatsUsername,
+            instance.StatsBaseUrl,
+            instance.CaPem,
+            !string.IsNullOrEmpty(instance.EncryptedPassword),
+            instance.AllowSelfSigned,
+            instance.ConfigurationVersion,
+            instance.MonitoringChangedAt);
+
     private static string? OptionalUrl(string? value, string field)
     {
         var text = Guard.OptionalText(value, field, 300);
@@ -2544,6 +2710,45 @@ public sealed record HaproxySettingsInput(
     int? ServerApplicationId,
     int? ClusterId = null,
     string? StatsBaseUrl = null);
+
+public sealed record HaproxyInstanceCreateInput(
+    int? ServerId,
+    string? Name,
+    string? BaseUrl,
+    string? Transport,
+    string? ApiHost,
+    int? ApiPort,
+    string? ApiVersion,
+    string? Username,
+    string? StatsUsername,
+    string? CaPem,
+    bool? AllowSelfSigned,
+    int? ServerApplicationId,
+    int? ClusterId = null,
+    string? StatsBaseUrl = null)
+{
+    public HaproxySettingsInput ToSettings() => new(
+        Name, BaseUrl, Transport, ApiHost, ApiPort, ApiVersion, Username,
+        StatsUsername, CaPem, AllowSelfSigned, ServerApplicationId, ClusterId,
+        StatsBaseUrl);
+}
+
+public sealed record HaproxyDiscoveryItemDto(
+    int Id,
+    int ServerId,
+    string ServerName,
+    int ProviderEnvironmentId,
+    string EnvironmentLabel,
+    string Name,
+    string BaseUrl,
+    string Transport,
+    string ApiVersion,
+    string MonitoringChoice,
+    string DiscoveryStatus,
+    string? DetectedVersion,
+    string? DetectedConfigPath,
+    DateTime? LastSeenAt,
+    DateTime? MonitoringChangedAt);
 
 public sealed record HaproxyClusterInput(
     int? ProviderEnvironmentId,
@@ -2601,7 +2806,8 @@ public sealed record HaproxyInstanceDto(
     string? CaPem,
     bool HasCredentials,
     bool AllowSelfSigned,
-    int? ConfigurationVersion);
+    int? ConfigurationVersion,
+    DateTime? MonitoringChangedAt);
 
 public sealed record HaproxyRouteDto(
     int Id,

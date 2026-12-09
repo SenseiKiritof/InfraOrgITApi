@@ -252,7 +252,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.Property(x => x.LastRefreshDetail).HasMaxLength(500);
             e.Property(x => x.LastTestStatus).HasMaxLength(20);
             e.Property(x => x.LastTestDetail).HasMaxLength(500);
-            e.HasIndex(x => x.ServerId).IsUnique();
+            e.HasIndex(x => x.ServerId);
             e.HasIndex(x => x.ServerApplicationId);
             e.HasIndex(x => x.ClusterId);
             e.ToTable(t =>
