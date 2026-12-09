@@ -11,9 +11,9 @@ namespace InfraOrgIt.IntegrationTests;
 /// Runs against the disposable HAProxy 3.2 / Data Plane API 3.2.20 stack in
 /// tools/haproxy-test. Skipped when HAPROXY_TEST_URL is not set.
 /// </summary>
-public sealed class HaproxyDataPlaneFactAttribute : FactAttribute
+public sealed class HaproxyLiveFactAttribute : FactAttribute
 {
-    public HaproxyDataPlaneFactAttribute()
+    public HaproxyLiveFactAttribute()
     {
         if (string.IsNullOrWhiteSpace(
                 Environment.GetEnvironmentVariable("HAPROXY_TEST_URL")))
@@ -23,7 +23,7 @@ public sealed class HaproxyDataPlaneFactAttribute : FactAttribute
 
 public sealed class HaproxyDataPlaneTests
 {
-    [HaproxyDataPlaneFact]
+    [HaproxyLiveFact]
     public async Task Client_applies_and_deletes_a_route_preserving_fixture_directives()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
@@ -94,7 +94,7 @@ public sealed class HaproxyDataPlaneTests
             client.ApplyConfigAsync(conflict, CancellationToken.None, conflictVersion));
     }
 
-    [HaproxyDataPlaneFact]
+    [HaproxyLiveFact]
     public async Task Client_creates_and_deletes_a_bind_preserving_fixture_directives()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
@@ -154,7 +154,7 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("8443", rawAfterDelete);
     }
 
-    [HaproxyDataPlaneFact]
+    [HaproxyLiveFact]
     public async Task Client_reads_validates_and_applies_raw_configuration()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
@@ -193,7 +193,7 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("normalize-uri path-merge-slashes", after);
     }
 
-    [HaproxyDataPlaneFact]
+    [HaproxyLiveFact]
     public async Task Client_updates_server_and_health_check_of_a_dedicated_backend()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
