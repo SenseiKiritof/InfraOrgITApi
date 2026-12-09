@@ -85,6 +85,7 @@ public sealed class HaproxyMetricsRunner(
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
         var ids = await db.HaproxyInstances.AsNoTracking()
             .Where(x => x.MonitoringChoice == "Enabled" &&
+                        x.Transport != "DesktopRelay" &&
                         (x.ApiVersion == "stats"
                             ? x.StatsBaseUrl != null
                             : x.EncryptedPassword != null &&
