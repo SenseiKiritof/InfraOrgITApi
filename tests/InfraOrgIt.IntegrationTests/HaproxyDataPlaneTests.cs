@@ -11,20 +11,29 @@ namespace InfraOrgIt.IntegrationTests;
 /// Runs against the disposable HAProxy 3.2 / Data Plane API 3.2.20 stack in
 /// tools/haproxy-test. Skipped when HAPROXY_TEST_URL is not set.
 /// </summary>
+public sealed class HaproxyLiveFactAttribute : FactAttribute
+{
+    public HaproxyLiveFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("HAPROXY_TEST_URL")))
+            Skip = "HAPROXY_TEST_URL non impostata";
+    }
+}
+
 public sealed class HaproxyDataPlaneTests
 {
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_applies_and_deletes_a_route_preserving_fixture_directives()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
         var configuration = await client.ReadConfigurationAsync(
@@ -35,7 +44,6 @@ public sealed class HaproxyDataPlaneTests
             item.GetProperty("name").GetString() == "be_onestep_portal");
         Assert.Contains("http-request normalize-uri path-merge-slashes",
             configuration.Raw);
-        Assert.NotEmpty(configuration.Reloads);
 
         var refresh = await client.RefreshAsync(CancellationToken.None);
         var configuredServer = Assert.Single(refresh.Servers,
@@ -51,6 +59,10 @@ public sealed class HaproxyDataPlaneTests
 
         var applied = await client.ApplyConfigAsync(input, CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", applied.Status);
+
+        var reloadsAfterApply = await client.ReadConfigurationAsync(
+            CancellationToken.None);
+        Assert.NotEmpty(reloadsAfterApply.Reloads);
 
         var rawAfterCreate = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
@@ -82,18 +94,17 @@ public sealed class HaproxyDataPlaneTests
             client.ApplyConfigAsync(conflict, CancellationToken.None, conflictVersion));
     }
 
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_creates_and_deletes_a_bind_preserving_fixture_directives()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
         try
@@ -143,18 +154,17 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("8443", rawAfterDelete);
     }
 
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_reads_validates_and_applies_raw_configuration()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
         var raw = (await client.GetRawConfigurationAsync(
@@ -183,37 +193,43 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("normalize-uri path-merge-slashes", after);
     }
 
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_updates_server_and_health_check_of_a_dedicated_backend()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var frontend = $"fe_phase5_{suffix}";
+        var backend = $"be_phase5_{suffix}";
+        var server = $"srv_phase5_{suffix}";
+        var port = Random.Shared.Next(20000, 30000);
+        var updatedPort = port + 1;
+
         await client.ApplyConfigAsync(new HaproxyConfigInput(
-            "fe_phase5_test", true, "http", ":19445",
-            "be_phase5_test", true, "http",
-            "srv_phase5", "127.0.0.1", 59998,
+            frontend, true, "http", $":{port}",
+            backend, true, "http",
+            server, "127.0.0.1", port,
             "phase5.example", "/"), CancellationToken.None, await CurrentVersionAsync(client));
 
         var updatedServer = await client.UpdateServerAsync(
-            "be_phase5_test", "srv_phase5",
-            new HaproxyServerInput("srv_phase5", "127.0.0.1", 59999, true, null, false),
+            backend, server,
+            new HaproxyServerInput(server, "127.0.0.1", updatedPort, true, null, false),
             CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", updatedServer.Status);
         var rawAfterServerUpdate = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
-        Assert.Contains("59999", rawAfterServerUpdate);
+        Assert.Contains(updatedPort.ToString(), rawAfterServerUpdate);
 
         var healthCheck = await client.UpdateHealthCheckAsync(
-            "be_phase5_test",
+            backend,
             new HaproxyHealthCheckInput(
                 "http", "GET", "/health", "phase5.example", "200"),
             CancellationToken.None, await CurrentVersionAsync(client));
@@ -225,22 +241,22 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("http-check expect", rawAfterHealthCheck);
 
         var deleted = await client.DeleteServerAsync(
-            "be_phase5_test", "srv_phase5", CancellationToken.None, await CurrentVersionAsync(client));
+            backend, server, CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", deleted.Status);
         var rawAfterDelete = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
-        Assert.DoesNotContain("59999", rawAfterDelete);
+        Assert.DoesNotContain(updatedPort.ToString(), rawAfterDelete);
 
         var cleared = await client.UpdateHealthCheckAsync(
-            "be_phase5_test",
+            backend,
             new HaproxyHealthCheckInput("none", null, null, null, null),
             CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", cleared.Status);
-        var backend = await http.GetFromJsonAsync<JsonElement>(
-            "/v3/services/haproxy/configuration/backends/be_phase5_test");
-        Assert.False(backend.TryGetProperty("adv_check", out _));
+        var backendJson = await http.GetFromJsonAsync<JsonElement>(
+            $"/v3/services/haproxy/configuration/backends/{backend}");
+        Assert.False(backendJson.TryGetProperty("adv_check", out _));
         var checks = await http.GetStringAsync(
-            "/v3/services/haproxy/configuration/backends/be_phase5_test/http_checks");
+            $"/v3/services/haproxy/configuration/backends/{backend}/http_checks");
         Assert.Equal("[]", checks.Trim());
     }
 

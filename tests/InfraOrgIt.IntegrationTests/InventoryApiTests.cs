@@ -1511,6 +1511,92 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Haproxy_server_action_succeeds_through_stats_and_is_audited()
+    {
+        using var system = await ClientForAsync("hap.ok.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.ok.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.ok.manager", "ServerAdmin", manager);
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-ok-" + suffix,
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "Direct",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                StatsBaseUrl = $"http://127.0.0.1:{port}",
+                MonitoringChoice = "Enabled",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        try
+        {
+            var answered = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.Headers["Location"] =
+                    $"http://127.0.0.1:{port}/;st=DONE";
+                context.Response.StatusCode = 303;
+                context.Response.Close();
+            });
+
+            var response = await SendAsync(manager, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/server-actions",
+                new { backend = "be_shop", server = "web01", action = "check-on" });
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            await answered;
+
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var audit = await db.AuditEvents.AsNoTracking().SingleAsync(x =>
+                x.Action == "haproxy.server-action" && x.TargetId == instanceId);
+            Assert.Equal("AdminChange", audit.Kind);
+            Assert.Equal("Ok", audit.Outcome);
+            Assert.Null(audit.ErrorCode);
+            using var detail = JsonDocument.Parse(audit.DetailJson!);
+            Assert.Equal("be_shop",
+                detail.RootElement.GetProperty("backend").GetString());
+            Assert.Equal("web01",
+                detail.RootElement.GetProperty("server").GetString());
+            Assert.Equal("check-on",
+                detail.RootElement.GetProperty("action").GetString());
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+    private static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
+    [Fact]
     public async Task Server_os_update_check_runs_manually_in_background()
     {
         using var admin = await ClientForAsync("os.manual", systemAdmin: true);
