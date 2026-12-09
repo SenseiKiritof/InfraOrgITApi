@@ -79,6 +79,26 @@ public static class ConsoleEndpoints
                     Math.Clamp(rows ?? 24, 5, 200),
                     ct);
 
+                try
+                {
+                    var bootstrap = Encoding.UTF8.GetBytes(
+                        TmuxConsole.Command(TmuxConsole.SessionName(username)) + "\n");
+                    await shell.Stream.WriteAsync(bootstrap, ct);
+                    await shell.Stream.FlushAsync(ct);
+                }
+                catch (Exception exception)
+                {
+                    await shell.DisposeAsync();
+                    await sshSession.DisposeAsync();
+                    CommandAudit.Complete(
+                        execution,
+                        new SshCommandResult(null, exception.Message),
+                        accessOptions.Value);
+                    await db.SaveChangesAsync(CancellationToken.None);
+                    await SendErrorAsync(socket, exception.Message);
+                    return;
+                }
+
                 console = sessions.Create(id, username, sshSession, shell, execution.Id);
                 sshSession = null; // la proprietà passa alla console
             }

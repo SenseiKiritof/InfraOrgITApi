@@ -84,7 +84,8 @@ public static class RemoteClientEndpoints
             server.CredentialId,
             jumps,
             server.HostKeyFingerprint,
-            server.FileTransferProtocol));
+            server.FileTransferProtocol,
+            TmuxConsole.SessionName(user.Identity?.Name)));
     }
 
     private static async Task<IResult> StartConsoleAsync(
@@ -298,7 +299,9 @@ public sealed record RemoteTargetDto(
     int? CredentialId,
     IReadOnlyList<RemoteJumpDto> Jumps,
     string? HostKeyFingerprint,
-    string? FileTransferProtocol);
+    string? FileTransferProtocol,
+    // Nome della sessione tmux della console: la shell remota ci si aggancia.
+    string ConsoleSession);
 
 public sealed record RemoteJumpDto(
     string Host,
