@@ -120,6 +120,8 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapPut("/instances/{id:int}/certificates/{name}", ReplaceCertificateAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/certificates/{name}/adopt", AdoptCertificateAsync)
+            .RequireRateLimiting("haproxy-action");
         group.MapDelete("/instances/{id:int}/certificates/{name}", DeleteCertificateAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapPost("/discovery/run", RunDiscoveryAsync)
@@ -2470,6 +2472,137 @@ public static class HaproxyEndpoints
                 x.NotAfter, now, CertificateExpiry.CriticalDays)
         }).ToList());
     }
+
+    private static async Task<IResult> AdoptCertificateAsync(
+        int id,
+        string name,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var loaded = await LoadCertificateTargetAsync(
+            id, user, access, db, ct);
+        var clean = SafeCertificateName(name);
+        string? storagePem;
+        await using (var client = await clients.CreateAsync(
+                         loaded.Instance, loaded.Server, ct))
+        {
+            storagePem = await client.DownloadCertificateAsync(clean, ct);
+        }
+        if (string.IsNullOrWhiteSpace(storagePem))
+            throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Certificato HAProxy {clean} non trovato.");
+
+        var publicPem = PublicCertificatePem(storagePem);
+        var certificates = CertificateProbe.ParsePem(publicPem);
+        if (certificates.Count == 0)
+            throw Guard.Unprocessable(
+                "Il certificato nello storage non è leggibile.");
+        var leaf = certificates[0];
+        var thumbprint = CertificateProbe.ThumbprintOf(leaf);
+        var now = DateTime.UtcNow;
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Thumbprint == thumbprint, ct);
+        var created = certificate is null;
+        if (certificate is null)
+        {
+            certificate = new Certificate
+            {
+                Name = CertificateNames.Sanitized(clean) ?? clean,
+                Source = "Discovered",
+                Status = CertificateProbe.CertificateStatus(
+                    leaf.NotAfter.ToUniversalTime(), now,
+                    CertificateExpiry.WarningDays),
+                Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
+                Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
+                SerialNumber = CertificateProbe.Clip(leaf.SerialNumber, 100) ?? "",
+                Thumbprint = thumbprint,
+                NotBefore = leaf.NotBefore.ToUniversalTime(),
+                NotAfter = leaf.NotAfter.ToUniversalTime(),
+                SubjectAlternativeNames =
+                    CertificateProbe.Clip(CertificateProbe.DnsNames(leaf), 1000) ?? "",
+                KeyAlgorithm = CertificateProbe.KeyAlgorithmOf(leaf),
+                HasPrivateKey = false,
+                EnvironmentLabel = loaded.Instance.Name,
+                RenewalDays = CertificateExpiry.WarningDays
+            };
+            db.Certificates.Add(certificate);
+            await db.SaveChangesAsync(ct);
+        }
+
+        var version = await db.CertificateVersions
+            .FirstOrDefaultAsync(x => x.CertificateId == certificate.Id &&
+                                      x.Thumbprint == thumbprint, ct);
+        if (version is null)
+        {
+            version = new CertificateVersion
+            {
+                CertificateId = certificate.Id,
+                Pem = publicPem,
+                Thumbprint = thumbprint,
+                NotBefore = leaf.NotBefore.ToUniversalTime(),
+                NotAfter = leaf.NotAfter.ToUniversalTime(),
+                Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
+                Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
+                Source = certificate.Source
+            };
+            db.CertificateVersions.Add(version);
+        }
+
+        var host = CertificateProbe.NormalizeHost(
+            CertificateProbe.DnsNames(leaf)?.Split(',')
+                .FirstOrDefault(name => name.Length > 0)
+            ?? leaf.GetNameInfo(X509NameType.DnsName, false));
+        if (host is not null)
+        {
+            var target = await db.CertificateTargets.FirstOrDefaultAsync(
+                x => x.HaproxyInstanceId == id && x.Host == host &&
+                     x.Port == 443, ct);
+            if (target is null)
+            {
+                target = new CertificateTarget
+                {
+                    Host = host,
+                    Port = 443,
+                    Source = "Manual",
+                    HaproxyInstanceId = id,
+                    EnvironmentLabel = loaded.Instance.Name
+                };
+                db.CertificateTargets.Add(target);
+            }
+            target.CertificateId = certificate.Id;
+            target.MatchStatus = "Managed";
+        }
+
+        await db.SaveChangesAsync(ct);
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.certificate.adopt", "HaproxyInstance", id,
+            detail: new
+            {
+                storageName = clean,
+                thumbprint,
+                certificateId = certificate.Id,
+                created
+            }), ct);
+        return Results.Ok(new
+        {
+            certificateId = certificate.Id,
+            thumbprint,
+            created
+        });
+    }
+
+    private static string PublicCertificatePem(string pem) =>
+        string.Join('\n',
+            Regex.Matches(pem,
+                    "-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----",
+                    RegexOptions.Singleline)
+                .Select(x => x.Value)) + "\n";
 
     private static async Task<IResult> UploadCertificateAsync(
         int id,
