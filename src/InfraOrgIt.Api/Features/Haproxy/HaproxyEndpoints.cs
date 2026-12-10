@@ -1126,13 +1126,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1397,9 +1397,9 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var target = await LoadDataPlaneTargetAsync(
             id, user, access, db, admin: true, ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         var raw = RawBody(input);
         try
         {
@@ -1454,13 +1454,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1566,13 +1566,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1649,13 +1649,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1716,13 +1716,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1787,13 +1787,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1858,13 +1858,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1924,13 +1924,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1990,13 +1990,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2062,13 +2062,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2134,13 +2134,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2200,13 +2200,13 @@ public static class HaproxyEndpoints
         IAuditService audit,
         CancellationToken ct)
     {
-        var expectedVersion = RequireConfigurationVersion(http);
         var instance = await db.HaproxyInstances
             .Include(x => x.Server).ThenInclude(x => x!.Credential)
             .SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw Guard.NotFound("Istanza HAProxy", id);
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2865,10 +2865,19 @@ public static class HaproxyEndpoints
             id, user, access, db, ct);
         var clean = SafeCertificateName(name);
         string? storagePem;
-        await using (var client = await clients.CreateAsync(
-                         loaded.Instance, loaded.Server, ct))
+        try
         {
-            storagePem = await client.DownloadCertificateAsync(clean, ct);
+            await using var downloadClient = await clients.CreateAsync(
+                loaded.Instance, loaded.Server, ct);
+            storagePem = await downloadClient.DownloadCertificateAsync(clean, ct);
+        }
+        catch (Exception)
+        {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.certificate.adopt", "HaproxyInstance", id,
+                "data_plane_error",
+                detail: new { storageName = clean }), ct);
+            throw;
         }
         if (string.IsNullOrWhiteSpace(storagePem))
             throw new ApiException(
@@ -4075,6 +4084,10 @@ public static class HaproxyEndpoints
         }
         catch (Exception)
         {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.certificate", "HaproxyInstance", id,
+                "data_plane_error",
+                detail: new { name, operation = "upload" }), ct);
             return Results.Json(
                 new { message = "Errore nella comunicazione con la Data Plane API." },
                 statusCode: 502);
@@ -4109,6 +4122,10 @@ public static class HaproxyEndpoints
         }
         catch (Exception)
         {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.certificate", "HaproxyInstance", id,
+                "data_plane_error",
+                detail: new { name = formName, operation = "replace" }), ct);
             return Results.Json(
                 new { message = "Errore nella comunicazione con la Data Plane API." },
                 statusCode: 502);
@@ -4146,10 +4163,18 @@ public static class HaproxyEndpoints
         }
         catch (ApiException)
         {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.certificate", "HaproxyInstance", id,
+                "certificate_in_use",
+                detail: new { name = clean, operation = "delete" }), ct);
             throw;
         }
         catch (Exception)
         {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.certificate", "HaproxyInstance", id,
+                "data_plane_error",
+                detail: new { name = clean, operation = "delete" }), ct);
             return Results.Json(
                 new { message = "Errore nella comunicazione con la Data Plane API." },
                 statusCode: 502);
