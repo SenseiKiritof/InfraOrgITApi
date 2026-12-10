@@ -1737,6 +1737,98 @@ public sealed class InventoryApiTests : IAsyncLifetime
 
 
 
+
+    [HaproxyLiveFact]
+    public async Task Haproxy_change_plan_live_double_apply_rollback_and_drift()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL")!;
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        var split = auth.Split(':', 2);
+        using var system = await ClientForAsync("hap.live.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.live.admin");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.live.admin", "ServerAdmin", admin);
+
+        int instanceId;
+        HaproxyInstance instance;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var (secret, version) = cipher.Encrypt(split[1]);
+            instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "live-" + suffix,
+                BaseUrl = url,
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = split[0],
+                EncryptedPassword = secret,
+                PasswordKeyVersion = version,
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        HaproxyClient client;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var factory = scope.ServiceProvider.GetRequiredService<HaproxyClientFactory>();
+            var server = await scope.ServiceProvider
+                .GetRequiredService<InfraOrgItDbContext>().Servers
+                .SingleAsync(x => x.Id == seeded.ServerId);
+            client = await factory.CreateAsync(instance, server, CancellationToken.None);
+        }
+        await using (client)
+        {
+            var current = await client.GetRawConfigurationAsync(CancellationToken.None);
+            var preview = await SendWithMatchAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/raw/changes/preview",
+                new { raw = current.Raw }, current.ConfigurationVersion!.Value.ToString());
+            Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+            var previewBody = await ReadAsync(preview);
+            var planId = previewBody.GetProperty("planId").GetInt32();
+
+            using (var applied = await SendAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/changes/{planId}/apply"))
+                Assert.Equal(HttpStatusCode.OK, applied.StatusCode);
+            using (var again = await SendAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/changes/{planId}/apply"))
+                Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+
+            var snapshots = await ReadAsync(await admin.GetAsync(
+                $"/api/haproxy/snapshots?instanceId={instanceId}"));
+            var pre = snapshots.EnumerateArray()
+                .First(x => x.GetProperty("reason").GetString() == "Pre-apply");
+            var snapshotId = pre.GetProperty("id").GetInt32();
+            var rollbackVersion = (await client.GetRawConfigurationAsync(
+                CancellationToken.None)).ConfigurationVersion!.Value;
+            using (var rolled = await SendWithMatchAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/snapshots/{snapshotId}/rollback",
+                       new { }, rollbackVersion.ToString()))
+                Assert.Equal(HttpStatusCode.OK, rolled.StatusCode);
+
+            var beforeDrift = await client.GetRawConfigurationAsync(CancellationToken.None);
+            var driftPreview = await SendWithMatchAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/raw/changes/preview",
+                new { raw = beforeDrift.Raw }, beforeDrift.ConfigurationVersion!.Value.ToString());
+            var driftBody = await ReadAsync(driftPreview);
+            var driftPlanId = driftBody.GetProperty("planId").GetInt32();
+            await client.ApplyRawConfigurationAsync(
+                beforeDrift.Raw + "\n# drift " + suffix + "\n",
+                CancellationToken.None, beforeDrift.ConfigurationVersion.Value);
+            using (var drift = await SendAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/changes/{driftPlanId}/apply"))
+                Assert.Equal(HttpStatusCode.Conflict, drift.StatusCode);
+        }
+    }
+
     [Fact]
     public async Task Haproxy_change_plan_rbac_expiry_creator_and_double_apply()
     {
