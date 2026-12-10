@@ -247,6 +247,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
         modelBuilder.Entity<HaproxyChangePlan>(e =>
         {
             e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.Property(x => x.Kind).HasMaxLength(10).IsRequired().HasDefaultValue("Config");
             e.Property(x => x.Status).HasMaxLength(20);
             e.Property(x => x.LastError).HasMaxLength(500);
             e.Property(x => x.InputCiphertext).IsRequired();

@@ -2125,6 +2125,13 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                     b.Property<int?>("InputKeyVersion")
                         .HasColumnType("int");
 
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(10)
+                        .HasColumnType("varchar(10)")
+                        .HasDefaultValue("Config");
+
                     b.Property<string>("LastError")
                         .HasMaxLength(500)
                         .HasColumnType("varchar(500)");

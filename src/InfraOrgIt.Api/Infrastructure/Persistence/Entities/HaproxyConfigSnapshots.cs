@@ -26,6 +26,7 @@ public sealed class HaproxyChangePlan : EntityBase
 {
     public int HaproxyInstanceId { get; set; }
     public string? CreatedBy { get; set; }
+    public string Kind { get; set; } = "Config";
     public DateTime ExpiresAt { get; set; }
     public int? BaseVersion { get; set; }
     public string InputCiphertext { get; set; } = "";

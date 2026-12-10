@@ -51,6 +51,10 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-action");
         group.MapPost("/instances/{id:int}/changes/preview", PreviewChangeAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/raw/changes/preview", PreviewRawChangeAsync)
+            .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/listen/changes/preview", PreviewListenChangeAsync)
+            .RequireRateLimiting("haproxy-apply");
         group.MapPost("/changes/{planId:int}/apply", ApplyChangeAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapPost("/instances/{id:int}/config", ApplyConfigAsync)
@@ -2667,6 +2671,237 @@ public static class HaproxyEndpoints
             plan.Id, plan.ExpiresAt, diff, warnings));
     }
 
+    private static async Task<IResult> PreviewRawChangeAsync(
+        int id,
+        HaproxyRawConfigInput input,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var target = await LoadDataPlaneTargetAsync(
+            id, user, access, db, admin: true, ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        var raw = RawBody(input);
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                target.Instance, target.Server, ct);
+            var current = await client.GetRawConfigurationAsync(ct);
+            EnsureBaseVersion(current.ConfigurationVersion, expectedVersion);
+            var patched = HaproxyUserlists.Restore(raw, current.Raw);
+            await client.ValidateRawConfigurationAsync(patched, ct);
+            var (diff, warnings) = await BuildChangeSummaryAsync(
+                db, id, current.Raw, patched, ct);
+            var encrypted = cipher.Encrypt(raw);
+            var plan = await SavePlanAsync(
+                db, id, user, "Raw", encrypted, expectedVersion, diff, warnings, ct);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.change.preview", "HaproxyInstance", id,
+                detail: new { planId = plan.Id, kind = plan.Kind, warnings = warnings.Count }),
+                ct);
+            return Results.Ok(new HaproxyChangePreviewDto(
+                plan.Id, plan.ExpiresAt, diff, warnings));
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.change.preview", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.change.preview", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
+    private static async Task<IResult> PreviewListenChangeAsync(
+        int id,
+        HaproxyListenInput input,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var target = await LoadDataPlaneTargetAsync(
+            id, user, access, db, admin: true, ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        var name = RequireListenName(input.Name);
+        var block = RequireListenBlock(input.Block);
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                target.Instance, target.Server, ct);
+            var current = await client.GetRawConfigurationAsync(ct);
+            EnsureBaseVersion(current.ConfigurationVersion, expectedVersion);
+            var replaced = HaproxyConfigPatch.ReplaceListen(current.Raw, name, block)
+                ?? throw Guard.Unprocessable($"Blocco listen {name} non trovato.");
+            var patched = HaproxyUserlists.Restore(replaced, current.Raw);
+            await client.ValidateRawConfigurationAsync(patched, ct);
+            var (diff, warnings) = await BuildChangeSummaryAsync(
+                db, id, current.Raw, patched, ct);
+            var encrypted = cipher.Encrypt(
+                JsonSerializer.Serialize(new HaproxyListenInput(name, block)));
+            var plan = await SavePlanAsync(
+                db, id, user, "Listen", encrypted, expectedVersion, diff, warnings, ct);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.change.preview", "HaproxyInstance", id,
+                detail: new
+                {
+                    planId = plan.Id,
+                    kind = plan.Kind,
+                    listen = name,
+                    warnings = warnings.Count
+                }), ct);
+            return Results.Ok(new HaproxyChangePreviewDto(
+                plan.Id, plan.ExpiresAt, diff, warnings));
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.change.preview", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.change.preview", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
+    private static async Task<(List<HaproxyDiffLineDto> Diff, IReadOnlyList<string> Warnings)>
+        BuildChangeSummaryAsync(
+            InfraOrgItDbContext db, int id, string before, string after,
+            CancellationToken ct)
+    {
+        var diff = DiffLines(
+            HaproxyUserlists.Mask(before), HaproxyUserlists.Mask(after));
+        var certificates = await db.HaproxyCertificateSnapshots.AsNoTracking()
+            .Where(x => x.HaproxyInstanceId == id)
+            .Select(x => x.NotAfter)
+            .ToListAsync(ct);
+        var warnings = HaproxyConfigWarnings.Analyze(
+            before, after, certificates, DateTime.UtcNow);
+        return (diff, warnings);
+    }
+
+    private static async Task<HaproxyChangePlan> SavePlanAsync(
+        InfraOrgItDbContext db,
+        int id,
+        ClaimsPrincipal user,
+        string kind,
+        (string Ciphertext, int KeyVersion) input,
+        int baseVersion,
+        List<HaproxyDiffLineDto> diff,
+        IReadOnlyList<string> warnings,
+        CancellationToken ct)
+    {
+        var plan = new HaproxyChangePlan
+        {
+            HaproxyInstanceId = id,
+            CreatedBy = user.Identity?.Name,
+            Kind = kind,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+            BaseVersion = baseVersion,
+            InputCiphertext = input.Ciphertext,
+            InputKeyVersion = input.KeyVersion,
+            DiffJson = JsonSerializer.Serialize(diff),
+            WarningsJson = JsonSerializer.Serialize(warnings),
+            Status = "Pending"
+        };
+        db.HaproxyChangePlans.Add(plan);
+        await db.SaveChangesAsync(ct);
+        return plan;
+    }
+
+    private static void EnsureBaseVersion(int? currentVersion, int expectedVersion)
+    {
+        if (currentVersion is int version && version != expectedVersion)
+            throw new ApiException(
+                StatusCodes.Status409Conflict, "configuration_drift",
+                "La configurazione HAProxy è cambiata: ricaricare e riprovare.");
+    }
+
+    private static string RequireListenName(string? name)
+    {
+        var clean = name?.Trim() ?? "";
+        if (clean.Length == 0 || clean.Any(char.IsWhiteSpace))
+            throw Guard.Unprocessable("Nome del blocco listen non valido.");
+        return clean;
+    }
+
+    private static string RequireListenBlock(string? block)
+    {
+        var clean = block ?? "";
+        if (string.IsNullOrWhiteSpace(clean))
+            throw Guard.Unprocessable("Il blocco listen è obbligatorio.");
+        if (clean.Length > MaxRawConfigLength)
+            throw Guard.Unprocessable(
+                $"Blocco listen troppo lungo (max {MaxRawConfigLength} caratteri).");
+        return clean;
+    }
+
+    private static string PatchListenTarget(string inputJson, string currentRaw)
+    {
+        var input = JsonSerializer.Deserialize<HaproxyListenInput>(inputJson)
+            ?? throw new InvalidOperationException("Input del piano non valido.");
+        var name = RequireListenName(input.Name);
+        var block = RequireListenBlock(input.Block);
+        var replaced = HaproxyConfigPatch.ReplaceListen(currentRaw, name, block)
+            ?? throw new ApiException(
+                StatusCodes.Status409Conflict, "listen_block_missing",
+                $"Il blocco listen {name} non esiste più: ricaricare e riprovare.");
+        return HaproxyUserlists.Restore(replaced, currentRaw);
+    }
+
+    private static async Task SnapshotAsync(
+        InfraOrgItDbContext db,
+        CredentialCipher cipher,
+        int instanceId,
+        ClaimsPrincipal user,
+        int? configurationVersion,
+        string raw,
+        string reason,
+        int planId,
+        CancellationToken ct)
+    {
+        var encrypted = cipher.Encrypt(raw);
+        db.HaproxyConfigSnapshots.Add(new HaproxyConfigSnapshot
+        {
+            HaproxyInstanceId = instanceId,
+            CreatedBy = user.Identity?.Name,
+            ConfigurationVersion = configurationVersion,
+            RawCiphertext = encrypted.Ciphertext,
+            RawKeyVersion = encrypted.KeyVersion,
+            Reason = reason,
+            PlanId = planId
+        });
+        await db.SaveChangesAsync(ct);
+    }
+
     private static async Task<IResult> ApplyChangeAsync(
         int planId,
         ClaimsPrincipal user,
@@ -2729,37 +2964,41 @@ public static class HaproxyEndpoints
         {
             var inputJson = cipher.Decrypt(
                 plan.InputCiphertext, keyVersion);
-            var input = JsonSerializer.Deserialize<HaproxyConfigInput>(
-                inputJson)
-                ?? throw new InvalidOperationException("Input del piano non valido.");
-            var current = await client.GetRawConfigurationAsync(ct);
-            var pre = cipher.Encrypt(current.Raw);
-            db.HaproxyConfigSnapshots.Add(new HaproxyConfigSnapshot
+            if (plan.Kind is "Raw" or "Listen")
             {
-                HaproxyInstanceId = instance.Id,
-                CreatedBy = user.Identity?.Name,
-                ConfigurationVersion = current.ConfigurationVersion,
-                RawCiphertext = pre.Ciphertext,
-                RawKeyVersion = pre.KeyVersion,
-                Reason = "Pre-apply",
-                PlanId = plan.Id
-            });
-            await db.SaveChangesAsync(ct);
-
-            await client.ApplyConfigAsync(
-                input, ct, plan.BaseVersion ?? 0);
-            var after = await client.GetRawConfigurationAsync(ct);
-            var post = cipher.Encrypt(after.Raw);
-            db.HaproxyConfigSnapshots.Add(new HaproxyConfigSnapshot
+                var current = await client.GetRawConfigurationAsync(ct);
+                var expectedVersion = plan.BaseVersion
+                    ?? current.ConfigurationVersion ?? 0;
+                var target = plan.Kind == "Raw"
+                    ? HaproxyUserlists.Restore(inputJson, current.Raw)
+                    : PatchListenTarget(inputJson, current.Raw);
+                await client.ValidateRawConfigurationAsync(target, ct);
+                await SnapshotAsync(db, cipher, instance.Id, user,
+                    current.ConfigurationVersion, current.Raw, "Pre-apply",
+                    plan.Id, ct);
+                await client.ApplyRawConfigurationAsync(
+                    target, ct, expectedVersion);
+                var afterRaw = await client.GetRawConfigurationAsync(ct);
+                await SnapshotAsync(db, cipher, instance.Id, user,
+                    afterRaw.ConfigurationVersion, afterRaw.Raw, "Post-apply",
+                    plan.Id, ct);
+            }
+            else
             {
-                HaproxyInstanceId = instance.Id,
-                CreatedBy = user.Identity?.Name,
-                ConfigurationVersion = after.ConfigurationVersion,
-                RawCiphertext = post.Ciphertext,
-                RawKeyVersion = post.KeyVersion,
-                Reason = "Post-apply",
-                PlanId = plan.Id
-            });
+                var input = JsonSerializer.Deserialize<HaproxyConfigInput>(
+                    inputJson)
+                    ?? throw new InvalidOperationException("Input del piano non valido.");
+                var current = await client.GetRawConfigurationAsync(ct);
+                await SnapshotAsync(db, cipher, instance.Id, user,
+                    current.ConfigurationVersion, current.Raw, "Pre-apply",
+                    plan.Id, ct);
+                await client.ApplyConfigAsync(
+                    input, ct, plan.BaseVersion ?? 0);
+                var after = await client.GetRawConfigurationAsync(ct);
+                await SnapshotAsync(db, cipher, instance.Id, user,
+                    after.ConfigurationVersion, after.Raw, "Post-apply",
+                    plan.Id, ct);
+            }
             plan.Status = "Applied";
             plan.AppliedAt = DateTime.UtcNow;
             plan.LastError = null;
@@ -2767,7 +3006,7 @@ public static class HaproxyEndpoints
             await clientCache.InvalidateAsync(instance.Id);
             await audit.RecordAsync(AuditEntries.Change(
                 user, "haproxy.change.apply", "HaproxyInstance", instance.Id,
-                detail: new { planId = plan.Id }), ct);
+                detail: new { planId = plan.Id, kind = plan.Kind }), ct);
             return Results.Ok(new { planId = plan.Id, status = "Applied" });
         }
         catch (Exception exception)
@@ -3619,6 +3858,8 @@ public sealed record HaproxyMetricSeriesDto(
     IReadOnlyList<HaproxyMetricPointDto> Points);
 
 public sealed record HaproxyDiffLineDto(string Type, string Text);
+
+public sealed record HaproxyListenInput(string Name, string Block);
 
 public sealed record HaproxyChangePreviewDto(
     int PlanId,
