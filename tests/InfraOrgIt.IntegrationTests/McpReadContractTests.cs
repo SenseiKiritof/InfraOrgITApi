@@ -163,24 +163,24 @@ public sealed class McpReadContractTests : IAsyncLifetime
             ["run_reachability_tests"] = """{"properties":{"confirm":{"type":"boolean"},"serverId":{"type":"integer"},"testIds":{"default":null,"items":{"type":"integer"},"type":["array","null"]}},"required":["serverId","confirm"],"type":"object"}""",
             ["get_mcp_agent"] = """{"properties":{},"type":"object"}""",
             ["request_mcp_permission"] = """{"properties":{"action":{"type":"string"},"environmentDefinitionId":{"default":null,"type":["integer","null"]},"reason":{"default":null,"type":["string","null"]}},"required":["action"],"type":"object"}""",
-            ["list_haproxy_instances"] = """{"properties":{"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
-            ["list_haproxy_routes"] = """{"properties":{"instanceId":{"type":"integer"},"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"required":["instanceId"],"type":"object"}""",
-            ["list_haproxy_servers"] = """{"properties":{"instanceId":{"type":"integer"},"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"required":["instanceId"],"type":"object"}""",
+            ["list_haproxy_instances"] = """{"properties":{"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
+            ["list_haproxy_routes"] = """{"properties":{"instanceId":{"type":"integer"},"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"required":["instanceId"],"type":"object"}""",
+            ["list_haproxy_servers"] = """{"properties":{"instanceId":{"type":"integer"},"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"required":["instanceId"],"type":"object"}""",
             ["get_haproxy_metrics"] = """{"properties":{"instanceId":{"type":"integer"},"limit":{"default":100,"type":"integer"},"minutes":{"default":60,"type":"integer"}},"required":["instanceId"],"type":"object"}""",
-            ["list_haproxy_certificates"] = """{"properties":{"instanceId":{"default":null,"type":["integer","null"]},"limit":{"default":50,"type":"integer"}},"type":"object"}""",
-            ["list_servers"] = """{"properties":{"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
-            ["list_server_actions"] = """{"properties":{"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
-            ["list_application_actions"] = """{"properties":{"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]},"serverApplicationId":{"type":"integer"}},"required":["serverApplicationId"],"type":"object"}""",
-            ["list_providers"] = """{"properties":{"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
+            ["list_haproxy_certificates"] = """{"properties":{"instanceId":{"default":null,"type":["integer","null"]},"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"}},"type":"object"}""",
+            ["list_servers"] = """{"properties":{"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
+            ["list_server_actions"] = """{"properties":{"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
+            ["list_application_actions"] = """{"properties":{"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]},"serverApplicationId":{"type":"integer"}},"required":["serverApplicationId"],"type":"object"}""",
+            ["list_providers"] = """{"properties":{"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
             ["get_server"] = """{"properties":{"id":{"type":"integer"}},"required":["id"],"type":"object"}""",
-            ["list_applications"] = """{"properties":{"limit":{"default":50,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
+            ["list_applications"] = """{"properties":{"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"q":{"default":null,"type":["string","null"]}},"type":"object"}""",
             ["get_application"] = """{"properties":{"id":{"type":"integer"}},"required":["id"],"type":"object"}""",
             ["list_projects"] = """{"properties":{},"type":"object"}""",
             ["get_project"] = """{"properties":{"id":{"type":"integer"}},"required":["id"],"type":"object"}""",
-            ["list_deployments"] = """{"properties":{"applicationId":{"default":null,"type":["integer","null"]},"limit":{"default":100,"type":"integer"},"serverId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
-            ["list_reachability_tests"] = """{"properties":{"limit":{"default":100,"type":"integer"},"serverId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
+            ["list_deployments"] = """{"properties":{"applicationId":{"default":null,"type":["integer","null"]},"limit":{"default":100,"type":"integer"},"offset":{"default":0,"type":"integer"},"serverId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
+            ["list_reachability_tests"] = """{"properties":{"limit":{"default":100,"type":"integer"},"offset":{"default":0,"type":"integer"},"serverId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
             ["get_topology"] = """{"properties":{"environmentId":{"default":null,"type":["integer","null"]},"maxServers":{"default":100,"type":"integer"},"projectId":{"default":null,"type":["integer","null"]},"providerId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
-            ["list_executions"] = """{"properties":{"kind":{"default":null,"type":["string","null"]},"limit":{"default":50,"type":"integer"},"serverId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
+            ["list_executions"] = """{"properties":{"kind":{"default":null,"type":["string","null"]},"limit":{"default":50,"type":"integer"},"offset":{"default":0,"type":"integer"},"serverId":{"default":null,"type":["integer","null"]}},"type":"object"}""",
         };
 
     /// <summary>
@@ -231,6 +231,83 @@ public sealed class McpReadContractTests : IAsyncLifetime
                 builder.Append(element.GetRawText());
                 break;
         }
+    }
+
+    [Fact]
+    public async Task Mcp_read_lists_paginate_with_offset()
+    {
+        var fixture = await SeedContractFixtureAsync();
+        await SeedDuplicateServersAsync();
+        using var mcp = await ReadClientAsync();
+
+        // Three servers share the name, so only a unique tie-breaker keeps the
+        // pages stable; the loop stops at the empty page.
+        var seen = new List<int>();
+        var offset = 0;
+        while (true)
+        {
+            var page = await ToolPayloadAsync(mcp, "list_servers",
+                new { q = "dup-server", limit = 1, offset });
+            var items = page.GetProperty("items").EnumerateArray().ToList();
+            if (items.Count == 0) break;
+            seen.AddRange(items.Select(x => x.GetProperty("id").GetInt32()));
+            offset += items.Count;
+            Assert.True(offset <= 10, "paginazione senza fine");
+        }
+
+        Assert.Equal(3, seen.Count);
+        Assert.Equal(3, seen.Distinct().Count());
+        // OrderBy(Name).ThenBy(Id): with one row per page the ids must come out
+        // ascending, otherwise Skip/Take would revisit or skip a row.
+        Assert.Equal(seen.OrderBy(x => x).ToList(), seen);
+
+        // Past the end is an empty page, not an error.
+        var beyond = await ToolPayloadAsync(mcp, "list_servers",
+            new { q = "dup-server", limit = 10, offset = 99 });
+        Assert.Empty(beyond.GetProperty("items").EnumerateArray());
+
+        // A negative offset is clamped to zero instead of shifting.
+        var clamped = await ToolPayloadAsync(mcp, "list_servers",
+            new { q = "dup-server", limit = 10, offset = -5 });
+        Assert.Equal(3, clamped.GetProperty("items").GetArrayLength());
+
+        // The other lists accept it too.
+        var providers = await ToolPayloadAsync(mcp, "list_providers",
+            new { q = "Contract Provider", limit = 1, offset = 1 });
+        Assert.Empty(providers.GetProperty("items").EnumerateArray());
+    }
+
+    private async Task<JsonElement> ToolPayloadAsync(
+        HttpClient client, string tool, object arguments)
+    {
+        var result = await CallAsync(client, new
+        {
+            jsonrpc = "2.0",
+            id = 13,
+            method = "tools/call",
+            @params = new { name = tool, arguments }
+        });
+        return JsonDocument.Parse(result.GetProperty("content").EnumerateArray()
+            .Single().GetProperty("text").GetString()!).RootElement;
+    }
+
+    private async Task SeedDuplicateServersAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var providerEnvironmentId = await db.ProviderEnvironments
+            .Where(x => x.Provider!.Name == "Contract Provider")
+            .Select(x => x.Id)
+            .SingleAsync();
+        for (var i = 1; i <= 3; i++)
+            db.Servers.Add(new Server
+            {
+                ProviderEnvironmentId = providerEnvironmentId,
+                Name = "dup-server",
+                IpAddress = $"10.50.0.{i}",
+                Hostname = $"dup{i}.local"
+            });
+        await db.SaveChangesAsync();
     }
 
     private static Dictionary<string, string> ExpectedContract() =>

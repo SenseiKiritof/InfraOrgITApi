@@ -27,9 +27,11 @@ public static class HaproxyTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on instance or server name")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var operatorIds = await OperatorIdsAsync(access, user, ct);
         if (operatorIds.Count == 0)
         {
@@ -50,6 +52,8 @@ public static class HaproxyTools
         var items = await query
             .OrderBy(x => x.Server!.Name)
             .ThenBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new HaproxyInstanceRow(
                 x.Id,
@@ -85,9 +89,11 @@ public static class HaproxyTools
         CancellationToken ct,
         [Description("HAProxy instance id")] int instanceId,
         [Description("Optional text filter on host, path or backend")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         await RequireInstanceAsync(db, access, user, audit, instanceId,
             "list_haproxy_routes", ct);
         var query = db.HaproxyRouteSnapshots.AsNoTracking()
@@ -104,6 +110,8 @@ public static class HaproxyTools
             .OrderBy(x => x.Frontend)
             .ThenBy(x => x.Host)
             .ThenBy(x => x.Path)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new HaproxyRouteRow(
                 x.Frontend,
@@ -133,9 +141,11 @@ public static class HaproxyTools
         CancellationToken ct,
         [Description("HAProxy instance id")] int instanceId,
         [Description("Optional text filter on backend or server")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         await RequireInstanceAsync(db, access, user, audit, instanceId,
             "list_haproxy_servers", ct);
         var query = db.HaproxyServerSnapshots.AsNoTracking()
@@ -150,6 +160,8 @@ public static class HaproxyTools
         var items = await query
             .OrderBy(x => x.Backend)
             .ThenBy(x => x.Server)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new HaproxyServerRow(
                 x.Backend,
@@ -231,9 +243,11 @@ public static class HaproxyTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional HAProxy instance id")] int? instanceId = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var operatorIds = await OperatorIdsAsync(access, user, ct);
         var query = db.HaproxyCertificateSnapshots.AsNoTracking()
             .Where(x => operatorIds.Contains(
@@ -243,6 +257,8 @@ public static class HaproxyTools
 
         var items = await query
             .OrderBy(x => x.StorageName)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new HaproxyCertificateRow(
                 x.HaproxyInstanceId,

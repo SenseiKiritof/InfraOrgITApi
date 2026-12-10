@@ -28,9 +28,11 @@ public static class InventoryTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on name, IP or hostname")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.Servers.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -43,6 +45,8 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ServerRow(
                 x.Id,
@@ -67,9 +71,11 @@ public static class InventoryTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on label")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.ServerActions.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -80,6 +86,7 @@ public static class InventoryTools
         var items = await query
             .OrderBy(x => x.Order)
             .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ServerActionRow(
                 x.Id,
@@ -103,9 +110,11 @@ public static class InventoryTools
         CancellationToken ct,
         [Description("Server application deployment id")] int serverApplicationId,
         [Description("Optional text filter on label")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var deployment = await db.ServerApplications.AsNoTracking()
             .Where(x => x.Id == serverApplicationId)
             .Select(x => new
@@ -133,6 +142,7 @@ public static class InventoryTools
         var items = await query
             .OrderBy(x => x.Order)
             .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ApplicationActionRow(
                 x.Id,
@@ -160,9 +170,11 @@ public static class InventoryTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on provider name")] string? q = null,
-        [Description("Maximum providers, 1-200")] int limit = 50)
+        [Description("Maximum providers, 1-200")] int limit = 50,
+        [Description("Providers to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.Providers.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -172,6 +184,8 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ProviderRow(
                 x.Id,
@@ -307,9 +321,11 @@ public static class InventoryTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on application name")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.Applications.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -319,6 +335,8 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ApplicationRow(
                 x.Id,
@@ -426,9 +444,11 @@ public static class InventoryTools
         CancellationToken ct,
         [Description("Optional application id")] int? applicationId = null,
         [Description("Optional server id")] int? serverId = null,
-        [Description("Maximum rows, 1-200")] int limit = 100)
+        [Description("Maximum rows, 1-200")] int limit = 100,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.ServerApplications.AsNoTracking();
         if (applicationId is not null)
             query = query.Where(x => x.ApplicationVersion!.ApplicationId == applicationId);
@@ -437,6 +457,7 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new DeploymentRow(
                 x.Id,
@@ -472,9 +493,11 @@ public static class InventoryTools
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional server id")] int? serverId = null,
-        [Description("Maximum rows, 1-200")] int limit = 100)
+        [Description("Maximum rows, 1-200")] int limit = 100,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         if (serverId is not null &&
             !await db.Servers.AnyAsync(x => x.Id == serverId, ct))
         {
@@ -492,6 +515,7 @@ public static class InventoryTools
         var items = await query
             .OrderBy(x => x.Hostname)
             .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ReachabilityTestRow(
                 x.Id,
@@ -560,7 +584,8 @@ public static class InventoryTools
         CancellationToken ct,
         [Description("Optional server id")] int? serverId = null,
         [Description("Optional kind: Action, Reachability or Console")] string? kind = null,
-        [Description("Maximum rows, 1-100")] int limit = 50)
+        [Description("Maximum rows, 1-100")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         try
         {
@@ -576,6 +601,7 @@ public static class InventoryTools
         }
 
         limit = Math.Clamp(limit, 1, 100);
+        offset = Math.Max(offset, 0);
         var query = db.CommandExecutions.AsNoTracking();
         if (serverId is not null)
             query = query.Where(x => x.ServerId == serverId);
@@ -588,6 +614,7 @@ public static class InventoryTools
         var rows = await query
             .OrderByDescending(x => x.StartedAt)
             .ThenByDescending(x => x.Id)
+            .Skip(offset)
             .Take(limit)
             .Select(x => new ExecutionRow(
                 x.Id,

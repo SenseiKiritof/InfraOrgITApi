@@ -427,6 +427,14 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Equal(443, test.GetProperty("port").GetInt32());
         Assert.Equal(seeded.Name, test.GetProperty("serverName").GetString());
 
+        // offset pages the same ordered list: skipping the only match is empty.
+        var pagedProviders = ToolPayload(await CallTool(mcp, "list_providers",
+            new { q = "MCP Provider", limit = 1, offset = 1 }));
+        Assert.Empty(pagedProviders.GetProperty("items").EnumerateArray());
+        var firstPage = ToolPayload(await CallTool(mcp, "list_providers",
+            new { q = "MCP Provider", limit = 1, offset = 0 }));
+        Assert.Single(firstPage.GetProperty("items").EnumerateArray());
+
         var topologyResult = await CallTool(mcp, "get_topology",
             new { projectId = catalog.ProjectId });
         var topology = ToolPayload(topologyResult);
