@@ -2102,6 +2102,9 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                     b.Property<int?>("BaseVersion")
                         .HasColumnType("int");
 
+                    b.Property<int?>("ClusterId")
+                        .HasColumnType("int");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("datetime(6)");
 
@@ -2136,6 +2139,13 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("varchar(500)");
 
+                    b.Property<string>("NodeState")
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<int?>("ParentPlanId")
+                        .HasColumnType("int");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -2153,11 +2163,17 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ClusterId");
+
+                    b.HasIndex("ParentPlanId");
+
                     b.HasIndex("HaproxyInstanceId", "ExpiresAt");
 
                     b.ToTable("HaproxyChangePlans", t =>
                         {
-                            t.HasCheckConstraint("CK_HaproxyChangePlans_Status", "`Status` IN ('Pending','Applied','Error','Expired')");
+                            t.HasCheckConstraint("CK_HaproxyChangePlans_NodeState", "`NodeState` IS NULL OR `NodeState` IN ('Pending','Applied','Failed','RolledBack','RollbackFailed')");
+
+                            t.HasCheckConstraint("CK_HaproxyChangePlans_Status", "`Status` IN ('Pending','Applied','Error','Expired','RollbackFailed')");
                         });
                 });
 
@@ -5063,13 +5079,27 @@ namespace InfraOrgIt.Api.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.HaproxyChangePlan", b =>
                 {
+                    b.HasOne("InfraOrgIt.Api.Infrastructure.Persistence.Entities.HaproxyCluster", "Cluster")
+                        .WithMany()
+                        .HasForeignKey("ClusterId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("InfraOrgIt.Api.Infrastructure.Persistence.Entities.HaproxyInstance", "HaproxyInstance")
                         .WithMany()
                         .HasForeignKey("HaproxyInstanceId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
+                    b.HasOne("InfraOrgIt.Api.Infrastructure.Persistence.Entities.HaproxyChangePlan", "ParentPlan")
+                        .WithMany()
+                        .HasForeignKey("ParentPlanId")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.Navigation("Cluster");
+
                     b.Navigation("HaproxyInstance");
+
+                    b.Navigation("ParentPlan");
                 });
 
             modelBuilder.Entity("InfraOrgIt.Api.Infrastructure.Persistence.Entities.HaproxyCluster", b =>

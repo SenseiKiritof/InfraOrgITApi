@@ -249,15 +249,30 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.Property(x => x.CreatedBy).HasMaxLength(100);
             e.Property(x => x.Kind).HasMaxLength(10).IsRequired().HasDefaultValue("Config");
             e.Property(x => x.Status).HasMaxLength(20);
+            e.Property(x => x.NodeState).HasMaxLength(20);
             e.Property(x => x.LastError).HasMaxLength(500);
             e.Property(x => x.InputCiphertext).IsRequired();
             e.HasIndex(x => new { x.HaproxyInstanceId, x.ExpiresAt });
-            e.ToTable(t => t.HasCheckConstraint(
-                "CK_HaproxyChangePlans_Status",
-                "`Status` IN ('Pending','Applied','Error','Expired')"));
+            e.HasIndex(x => x.ClusterId);
+            e.HasIndex(x => x.ParentPlanId);
+            e.ToTable(t =>
+            {
+                t.HasCheckConstraint(
+                    "CK_HaproxyChangePlans_Status",
+                    "`Status` IN ('Pending','Applied','Error','Expired','RollbackFailed')");
+                t.HasCheckConstraint(
+                    "CK_HaproxyChangePlans_NodeState",
+                    "`NodeState` IS NULL OR `NodeState` IN ('Pending','Applied','Failed','RolledBack','RollbackFailed')");
+            });
             e.HasOne(x => x.HaproxyInstance).WithMany()
                 .HasForeignKey(x => x.HaproxyInstanceId)
                 .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.Cluster).WithMany()
+                .HasForeignKey(x => x.ClusterId)
+                .OnDelete(DeleteBehavior.Restrict);
+            e.HasOne(x => x.ParentPlan).WithMany()
+                .HasForeignKey(x => x.ParentPlanId)
+                .OnDelete(DeleteBehavior.NoAction);
         });
 
         modelBuilder.Entity<HaproxyInstance>(e =>

@@ -1,0 +1,361 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using InfraOrgIt.Api.Infrastructure.Persistence;
+using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace InfraOrgIt.IntegrationTests;
+
+/// <summary>
+/// P3 cluster apply: a parent plan with one child per node, canary selection
+/// and the divergence flag. The Data Plane API calls are not exercised here;
+/// the plan shape and the guards are.
+/// </summary>
+public sealed class HaproxyClusterPlanTests : IAsyncLifetime
+{
+    private string _connectionString = "";
+    private WebApplicationFactory<Program> _factory = null!;
+
+    public async Task InitializeAsync()
+    {
+        _connectionString = await TestMySql.CreateDatabaseAsync("HaproxyCluster");
+        _factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Testing");
+                builder.UseSetting("ConnectionStrings:MySql", _connectionString);
+                builder.UseSetting("Auth:SecureCookies", "false");
+                builder.UseSetting("Auth:BootstrapAdminUsername", "");
+                builder.UseSetting("Oidc:Issuer",
+                    "http://localhost:8080/realms/test");
+                builder.UseSetting("Oidc:ClientId", "test");
+                builder.UseSetting("Oidc:ClientSecret", "test");
+                builder.UseSetting("Oidc:RedirectUri",
+                    "http://localhost:3000/auth/callback");
+                builder.UseSetting("Frontend:BaseUrl",
+                    "http://localhost:3000");
+                builder.UseSetting("ServerAccess:CurrentKeyVersion", "1");
+                builder.UseSetting("ServerAccess:CredentialKeys:1",
+                    Convert.ToBase64String(
+                        Enumerable.Range(0, 32).Select(x => (byte)x).ToArray()));
+                builder.UseSetting("Haproxy:RefreshEnabled", "false");
+            });
+    }
+
+    public Task DisposeAsync()
+    {
+        _factory?.Dispose();
+        return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Child_plan_of_a_cluster_cannot_be_applied_directly()
+    {
+        var seeded = await SeedClusterAsync("child");
+        using var manager = await ClientForAsync("cluster.manager",
+            seeded.ProviderEnvironmentId);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var parent = new HaproxyChangePlan
+        {
+            HaproxyInstanceId = seeded.PrimaryInstanceId,
+            CreatedBy = "cluster.manager",
+            Kind = "Config",
+            ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+            InputCiphertext = "x",
+            InputKeyVersion = 1,
+            Status = "Pending",
+            ClusterId = seeded.ClusterId
+        };
+        db.HaproxyChangePlans.Add(parent);
+        await db.SaveChangesAsync();
+        var child = new HaproxyChangePlan
+        {
+            HaproxyInstanceId = seeded.SecondaryInstanceId,
+            CreatedBy = "cluster.manager",
+            Kind = "Config",
+            ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+            InputCiphertext = "x",
+            InputKeyVersion = 1,
+            Status = "Pending",
+            ClusterId = seeded.ClusterId,
+            ParentPlanId = parent.Id,
+            NodeState = "Pending"
+        };
+        db.HaproxyChangePlans.Add(child);
+        await db.SaveChangesAsync();
+        var childId = child.Id;
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/changes/{childId}/apply");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("child_plan_not_appliable", body);
+    }
+
+    [Fact]
+    public async Task Parent_plan_without_a_unique_primary_requires_a_canary()
+    {
+        var seeded = await SeedClusterAsync("canary", primaryRoles: false);
+        using var manager = await ClientForAsync("cluster.canary.manager",
+            seeded.ProviderEnvironmentId);
+        var planId = await SeedParentPlanAsync(seeded, "cluster.canary.manager");
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/changes/{planId}/apply");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("canary_required",
+            await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Cluster_list_exposes_divergence_after_a_failed_rollback()
+    {
+        var seeded = await SeedClusterAsync("divergent");
+        using var manager = await ClientForAsync("cluster.divergent.manager",
+            seeded.ProviderEnvironmentId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            db.HaproxyChangePlans.Add(new HaproxyChangePlan
+            {
+                HaproxyInstanceId = seeded.PrimaryInstanceId,
+                CreatedBy = "cluster.divergent.manager",
+                Kind = "Config",
+                ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+                InputCiphertext = "x",
+                InputKeyVersion = 1,
+                Status = "RollbackFailed",
+                ClusterId = seeded.ClusterId,
+                AppliedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var response = await SendAsync(manager, HttpMethod.Get,
+            "/api/haproxy/clusters");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var items = await response.Content.ReadFromJsonAsync<List<JsonElement>>();
+        var cluster = Assert.Single(items!,
+            x => x.GetProperty("id").GetInt32() == seeded.ClusterId);
+        Assert.True(cluster.GetProperty("divergent").GetBoolean());
+        Assert.Equal(JsonValueKind.Number,
+            cluster.GetProperty("lastPlanId").ValueKind);
+    }
+
+    private async Task<int> SeedParentPlanAsync(
+        SeededCluster seeded, string owner)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var parent = new HaproxyChangePlan
+        {
+            HaproxyInstanceId = seeded.PrimaryInstanceId,
+            CreatedBy = owner,
+            Kind = "Config",
+            ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+            InputCiphertext = "x",
+            InputKeyVersion = 1,
+            Status = "Pending",
+            ClusterId = seeded.ClusterId
+        };
+        db.HaproxyChangePlans.Add(parent);
+        await db.SaveChangesAsync();
+        foreach (var instanceId in
+                 new[] { seeded.PrimaryInstanceId, seeded.SecondaryInstanceId })
+        {
+            db.HaproxyChangePlans.Add(new HaproxyChangePlan
+            {
+                HaproxyInstanceId = instanceId,
+                CreatedBy = owner,
+                Kind = "Config",
+                ExpiresAt = DateTime.UtcNow.AddMinutes(5),
+                InputCiphertext = "x",
+                InputKeyVersion = 1,
+                Status = "Pending",
+                ClusterId = seeded.ClusterId,
+                ParentPlanId = parent.Id,
+                NodeState = "Pending"
+            });
+        }
+        await db.SaveChangesAsync();
+        return parent.Id;
+    }
+
+    private sealed record SeededCluster(
+        int ProviderEnvironmentId, int ClusterId, int PrimaryInstanceId,
+        int SecondaryInstanceId);
+
+    private async Task<SeededCluster> SeedClusterAsync(
+        string suffix, bool primaryRoles = true)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var provider = new Provider { Name = "Cluster Provider " + suffix };
+        var environment = new EnvironmentDefinition
+        {
+            Name = "Cluster Env " + suffix,
+            Description = ""
+        };
+        db.Providers.Add(provider);
+        db.EnvironmentDefinitions.Add(environment);
+        await db.SaveChangesAsync();
+        var providerEnvironment = new ProviderEnvironment
+        {
+            ProviderId = provider.Id,
+            EnvironmentDefinitionId = environment.Id
+        };
+        db.ProviderEnvironments.Add(providerEnvironment);
+        await db.SaveChangesAsync();
+
+        var cluster = new HaproxyCluster
+        {
+            ProviderEnvironmentId = providerEnvironment.Id,
+            Name = "Cluster " + suffix,
+            Mode = "active-passive"
+        };
+        db.HaproxyClusters.Add(cluster);
+        await db.SaveChangesAsync();
+
+        var primary = await AddNodeAsync(db, providerEnvironment.Id, cluster.Id,
+            "primary-" + suffix, primaryRoles ? "Primary" : null);
+        var secondary = await AddNodeAsync(db, providerEnvironment.Id,
+            cluster.Id, "secondary-" + suffix,
+            primaryRoles ? "Secondary" : null);
+        return new SeededCluster(providerEnvironment.Id, cluster.Id, primary,
+            secondary);
+    }
+
+    private static async Task<int> AddNodeAsync(
+        InfraOrgItDbContext db, int providerEnvironmentId, int clusterId,
+        string name, string? haRole)
+    {
+        var server = new Server
+        {
+            ProviderEnvironmentId = providerEnvironmentId,
+            Name = "Server " + name,
+            IpAddress = "10.30.0." + (haRole == "Primary" ? "1" : "2"),
+            Hostname = name + ".local"
+        };
+        db.Servers.Add(server);
+        await db.SaveChangesAsync();
+
+        int? serverApplicationId = null;
+        if (haRole is not null)
+        {
+            var application = new Application { Name = "App " + name };
+            db.Applications.Add(application);
+            await db.SaveChangesAsync();
+            var version = new ApplicationVersion
+            {
+                ApplicationId = application.Id,
+                VersionNumber = "1.0.0"
+            };
+            db.ApplicationVersions.Add(version);
+            await db.SaveChangesAsync();
+            var serverApplication = new ServerApplication
+            {
+                ServerId = server.Id,
+                ApplicationVersionId = version.Id,
+                ExposedPort = 443,
+                HaRole = haRole
+            };
+            db.ServerApplications.Add(serverApplication);
+            await db.SaveChangesAsync();
+            serverApplicationId = serverApplication.Id;
+        }
+
+        var instance = new HaproxyInstance
+        {
+            ServerId = server.Id,
+            ServerApplicationId = serverApplicationId,
+            ClusterId = clusterId,
+            Name = "haproxy-" + name,
+            BaseUrl = "http://127.0.0.1:5555",
+            Transport = "SshForward",
+            ApiHost = "127.0.0.1",
+            ApiPort = 5555,
+            ApiVersion = "v3",
+            Username = "admin",
+            EncryptedPassword = "x",
+            PasswordKeyVersion = 1,
+            MonitoringChoice = "Enabled",
+            DiscoverySource = "Auto",
+            DiscoveryStatus = "Found"
+        };
+        db.HaproxyInstances.Add(instance);
+        await db.SaveChangesAsync();
+        return instance.Id;
+    }
+
+    private async Task<HttpClient> ClientForAsync(
+        string username, int providerEnvironmentId, bool serverAdmin = true)
+    {
+        var client = await CreateUserClientAsync(username);
+        if (!serverAdmin) return client;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var user = await db.Users.SingleAsync(x => x.Username == username);
+        var group = new Group
+        {
+            Name = "Group " + Guid.NewGuid().ToString("N")[..8]
+        };
+        db.Groups.Add(group);
+        await db.SaveChangesAsync();
+        db.GroupUsers.Add(new GroupUser
+        {
+            GroupsId = group.Id, UsersId = user.Id
+        });
+        var role = await db.Roles.SingleAsync(x => x.Name == "ServerAdmin");
+        db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+        {
+            ProviderEnvironmentId = providerEnvironmentId,
+            GroupId = group.Id,
+            RoleId = role.Id
+        });
+        await db.SaveChangesAsync();
+        return client;
+    }
+
+    private async Task<HttpClient> CreateUserClientAsync(string username)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var user = await db.Users.SingleOrDefaultAsync(
+            x => x.Username == username);
+        if (user is null)
+        {
+            user = new User
+            {
+                Username = username, Name = "Test", Surname = "User"
+            };
+            db.Users.Add(user);
+            await db.SaveChangesAsync();
+        }
+        var sessions = scope.ServiceProvider
+            .GetRequiredService<InfraOrgIt.Api.BuildingBlocks.Auth.ISessionStore>();
+        var sessionId = sessions.Create(new InfraOrgIt.Api.BuildingBlocks.Auth
+            .SessionData(username, "Test", "User", null,
+                DateTimeOffset.UtcNow.AddHours(1), null, "csrf",
+                ["ServerAdmin"]));
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Add("Cookie",
+            $"{InfraOrgIt.Api.BuildingBlocks.Auth.SessionCookie.Session(false)}" +
+            $"={sessionId}");
+        return client;
+    }
+
+    private static async Task<HttpResponseMessage> SendAsync(
+        HttpClient client, HttpMethod method, string url, object? body = null)
+    {
+        using var request = new HttpRequestMessage(method, url);
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        if (body is not null) request.Content = JsonContent.Create(body);
+        return await client.SendAsync(request);
+    }
+}
