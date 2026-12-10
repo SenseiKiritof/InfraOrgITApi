@@ -220,6 +220,7 @@ public sealed partial class CertificateDeploymentService(
         {
             await using var client = await factory.CreateAsync(
                 instance, server, ct);
+            await RequireManagedStorageAsync(client, name, instance, ct);
             var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
             if (HaproxyEndpoints.ReferencesCertificate(raw, name))
                 throw Guard.Unprocessable(
@@ -240,6 +241,33 @@ public sealed partial class CertificateDeploymentService(
             detail: new { storageName = name }), ct);
     }
 
+    /// <summary>
+    /// A bind can reference a file the Data Plane API does not manage (a
+    /// hand-placed PEM under /etc/haproxy/certs, for instance). The storage
+    /// endpoints can only act on their own directory, so a raw 404 or 500 would
+    /// tell the operator nothing: refuse with a message that names the cause and
+    /// the path the configuration points at.
+    /// </summary>
+    private static async Task RequireManagedStorageAsync(
+        HaproxyClient client,
+        string name,
+        HaproxyInstance instance,
+        CancellationToken ct)
+    {
+        var managed = await client.ListManagedCertificatesAsync(ct);
+        if (managed.ContainsKey(name)) return;
+
+        var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+        var referenced = HaproxyEndpoints.ReferencedCertificatePaths(raw, name);
+        var where = referenced.Count > 0
+            ? $" La configurazione lo usa da: {string.Join(", ", referenced)}."
+            : "";
+        throw Guard.Unprocessable(
+            $"Il certificato {name} non è nello storage gestito dalla Data Plane API " +
+            $"dell'istanza {instance.Name}: non è possibile sostituirlo o eliminarlo da qui." +
+            where);
+    }
+
     private async Task<(string Status, string? Warning)> DeployStorageAsync(
         Certificate certificate,
         CertificateDeployment deployment,
@@ -255,6 +283,25 @@ public sealed partial class CertificateDeploymentService(
             : deployment.StorageName;
 
         await using var client = await factory.CreateAsync(instance, server, ct);
+
+        // Replacing a certificate the configuration references from a path
+        // outside the managed storage would write the new PEM somewhere HAProxy
+        // does not read. Refuse with the reason instead of failing later on the
+        // reload.
+        var managed = await client.ListManagedCertificatesAsync(ct);
+        if (!managed.ContainsKey(storageName))
+        {
+            var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+            var referenced = HaproxyEndpoints.ReferencedCertificatePaths(
+                raw, storageName);
+            if (referenced.Count > 0)
+                throw Guard.Unprocessable(
+                    $"Il certificato {storageName} non è nello storage gestito dalla " +
+                    $"Data Plane API dell'istanza {instance.Name}: la configurazione lo " +
+                    $"usa da {string.Join(", ", referenced)}. Sostituirlo da qui non " +
+                    "avrebbe effetto; va aggiornato il file sul nodo.");
+        }
+
         var previous = await client.DownloadCertificateAsync(storageName, ct);
         await client.UploadOrReplaceCertificateAsync(storageName, combinedPem, ct);
         await cache.InvalidateAsync(instance.Id);

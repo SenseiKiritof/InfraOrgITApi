@@ -1909,6 +1909,31 @@ public sealed class HaproxyClient : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Names the Data Plane API manages in its certificate storage, with the
+    /// absolute path each one maps to. A certificate referenced by a bind can
+    /// live outside this set (a hand-placed file under /etc/haproxy/certs, for
+    /// example): the storage endpoints cannot read, replace or delete it, so the
+    /// caller has to tell the two apart before trying.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, string>> ListManagedCertificatesAsync(
+        CancellationToken ct)
+    {
+        var version = await DetectVersionAsync(ct);
+        var root = await GetJsonAsync(
+            version, "services/haproxy/storage/ssl_certificates", ct);
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (root is null || root.Value.ValueKind != JsonValueKind.Array)
+            return result;
+        foreach (var item in root.Value.EnumerateArray())
+        {
+            var name = Text(item, "storage_name");
+            if (name.Length == 0) continue;
+            result[name] = Text(item, "file");
+        }
+        return result;
+    }
+
     public async Task<string?> DownloadCertificateAsync(
         string name, CancellationToken ct)
     {

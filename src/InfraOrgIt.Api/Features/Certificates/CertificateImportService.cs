@@ -46,6 +46,49 @@ public sealed class CertificateImportService(
     CertificateKeyCipher cipher,
     IOptions<CertificateOptions> options)
 {
+    /// <summary>
+    /// The catalogue record an import will write to, before writing anything.
+    ///
+    /// ImportAsync matches by the thumbprint of the incoming PEM, so a new
+    /// certificate creates a new record and only a re-import of the same
+    /// material lands on an existing one. A caller that must check rights over
+    /// that record asks here and acts on the same answer.
+    ///
+    /// A certificate already deployed to this instance under the same storage
+    /// name is the record a replace touches: the new PEM carries a new
+    /// thumbprint, which would otherwise resolve to nothing and skip the check.
+    /// </summary>
+    public async Task<int?> ResolveTargetCertificateIdAsync(
+        CertificateImportRequest request,
+        CancellationToken ct)
+    {
+        var thumbprint = ThumbprintOf(request.CombinedPem);
+        if (thumbprint is null) return null;
+        return await db.Certificates.AsNoTracking()
+            .Where(x => x.Thumbprint == thumbprint)
+            .Select(x => (int?)x.Id)
+            .FirstOrDefaultAsync(ct);
+    }
+
+    /// <summary>SHA-256 of the leaf in a PEM, or null when it does not parse.</summary>
+    public static string? ThumbprintOf(string? pem)
+    {
+        var allPem = pem ?? "";
+        if (string.IsNullOrWhiteSpace(allPem) ||
+            CertificateProbe.ExtractPemBlocks(allPem).Count == 0)
+            return null;
+        var certificates = CertificateProbe.ParsePem(allPem);
+        if (certificates.Count == 0) return null;
+        try
+        {
+            return CertificateProbe.ThumbprintOf(certificates[0]);
+        }
+        finally
+        {
+            foreach (var item in certificates) item.Dispose();
+        }
+    }
+
     public async Task<CertificateImportResult> ImportAsync(
         CertificateImportRequest request,
         ClaimsPrincipal user,
