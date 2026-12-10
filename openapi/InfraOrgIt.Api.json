@@ -1693,6 +1693,46 @@
         ]
       }
     },
+    "/api/haproxy/clusters/{id}/status": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyClusterActionInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
     "/api/haproxy/instances/{id}": {
       "delete": {
         "tags": [
@@ -11070,6 +11110,35 @@
               "null",
               "string"
             ]
+          }
+        }
+      },
+      "HaproxyClusterActionInput": {
+        "required": [
+          "backend",
+          "server",
+          "action",
+          "instanceId"
+        ],
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "instanceId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
           }
         }
       },
