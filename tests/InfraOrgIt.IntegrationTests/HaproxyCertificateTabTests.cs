@@ -1,0 +1,450 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using InfraOrgIt.Api.BuildingBlocks.Auth;
+using InfraOrgIt.Api.Features.Certificates;
+using InfraOrgIt.Api.Infrastructure.Persistence;
+using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace InfraOrgIt.IntegrationTests;
+
+/// <summary>
+/// The HAProxy certificate tab delegates to the shared services: upload and
+/// replace import through the canonical path and deploy to HaproxyStorage,
+/// while delete removes from the instance storage only and leaves the catalogue
+/// record untouched. The executor is faked, so no node is contacted.
+/// </summary>
+public sealed class HaproxyCertificateTabTests : IAsyncLifetime
+{
+    private static readonly string TestCredentialKey =
+        Convert.ToBase64String(Enumerable.Range(0, 32).Select(x => (byte)x).ToArray());
+
+    private static readonly string TestKey =
+        Convert.ToBase64String(Enumerable.Range(0, 32).Select(x => (byte)x).ToArray());
+
+    private string _connectionString = "";
+    private WebApplicationFactory<Program> _factory = null!;
+    private RecordingDeploymentExecutor _executor = null!;
+
+    public async Task InitializeAsync()
+    {
+        _connectionString = await TestMySql.CreateDatabaseAsync("HaproxyCertTab");
+        _executor = new RecordingDeploymentExecutor();
+
+        _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Testing");
+            builder.UseSetting("ConnectionStrings:MySql", _connectionString);
+            builder.UseSetting("Auth:SecureCookies", "false");
+            builder.UseSetting("Auth:BootstrapAdminUsername", "");
+            builder.UseSetting("Oidc:Issuer", "http://localhost:8080/realms/test");
+            builder.UseSetting("Oidc:ClientId", "test");
+            builder.UseSetting("Oidc:ClientSecret", "test");
+            builder.UseSetting("Oidc:RedirectUri", "http://localhost:3000/auth/callback");
+            builder.UseSetting("Frontend:BaseUrl", "http://localhost:3000");
+            builder.UseSetting("ServerAccess:CurrentKeyVersion", "1");
+            builder.UseSetting("ServerAccess:CredentialKeys:1", TestCredentialKey);
+            builder.UseSetting("Certificates:ProbeEnabled", "false");
+            builder.UseSetting("Certificates:CurrentKeyVersion", "1");
+            builder.UseSetting("Certificates:KeyRetentionDays", "30");
+            builder.UseSetting("Certificates:KeyEncryptionKeys:1", TestKey);
+            builder.UseSetting("Haproxy:RefreshEnabled", "false");
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<ICertificateDeploymentExecutor>();
+                services.AddSingleton<ICertificateDeploymentExecutor>(_executor);
+            });
+        });
+        await Task.CompletedTask;
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _factory.DisposeAsync();
+    }
+
+    // 1. delete di un certificato referenziato: rifiutato, e il record resta.
+    [Fact]
+    public async Task Delete_of_a_referenced_certificate_is_refused()
+    {
+        var seeded = await SeedAsync("refused");
+        _executor.ReferencesCertificate = true;
+        using var admin = await ClientForAsync("tab.refused",
+            seeded.ProviderEnvironmentId);
+
+        using var response = await SendAsync(
+            admin, HttpMethod.Delete,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates/site.pem");
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Empty(_executor.Removals);
+        await using var db = Db();
+        Assert.True(await db.Certificates.AnyAsync(x => x.Id == seeded.CertificateId));
+    }
+
+    // 2. delete riuscito: rimuove dallo storage e lascia il record nel catalogo.
+    [Fact]
+    public async Task Delete_removes_from_the_storage_and_keeps_the_catalogue_record()
+    {
+        var seeded = await SeedAsync("keeps");
+        _executor.ReferencesCertificate = false;
+        using var admin = await ClientForAsync("tab.keeps",
+            seeded.ProviderEnvironmentId);
+
+        using var response = await SendAsync(
+            admin, HttpMethod.Delete,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates/site.pem");
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        var removal = Assert.Single(_executor.Removals);
+        Assert.Equal(seeded.InstanceId, removal.InstanceId);
+        Assert.Equal("site.pem", removal.StorageName);
+
+        await using var db = Db();
+        var certificate = await db.Certificates.SingleAsync(
+            x => x.Id == seeded.CertificateId);
+        Assert.Equal("Imported", certificate.Source);
+        Assert.True(await db.CertificateVersions.AnyAsync(
+            x => x.CertificateId == seeded.CertificateId));
+    }
+
+    // 3. upload senza chiave: 400, niente import, niente deploy.
+    [Fact]
+    public async Task Upload_without_a_private_key_is_rejected_with_400()
+    {
+        var seeded = await SeedAsync("nokey");
+        using var admin = await ClientForAsync("tab.nokey",
+            seeded.ProviderEnvironmentId);
+        using var certificate = SelfSigned("nokey.example");
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("nokey"), "name");
+        form.Add(new ByteArrayContent(
+                System.Text.Encoding.UTF8.GetBytes(certificate.Pem)),
+            "file", "nokey.pem");
+
+        using var response = await SendFormAsync(
+            admin,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates", form);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("private_key_required", body);
+        Assert.Empty(_executor.Deployments);
+        await using var db = Db();
+        Assert.False(await db.Certificates.AnyAsync(x =>
+            x.Thumbprint == CertificateProbe.ThumbprintOf(certificate.Certificate)));
+    }
+
+    // 4. upload con chiave: record, target HaproxyStorage e deploy.
+    [Fact]
+    public async Task Upload_with_a_key_creates_the_record_the_target_and_the_deploy()
+    {
+        var seeded = await SeedAsync("withkey");
+        using var admin = await ClientForAsync("tab.withkey",
+            seeded.ProviderEnvironmentId);
+        using var certificate = SelfSigned("withkey.example", withKey: true);
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("withkey"), "name");
+        form.Add(new ByteArrayContent(
+                System.Text.Encoding.UTF8.GetBytes($"{certificate.Pem}\n{certificate.KeyPem}")),
+            "file", "withkey.pem");
+
+        using var response = await SendFormAsync(
+            admin,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates", form);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        var deployment = Assert.Single(_executor.Deployments);
+        Assert.Equal("HaproxyStorage", deployment.Kind);
+        Assert.Equal(seeded.InstanceId, deployment.HaproxyInstanceId);
+        Assert.Equal("withkey", deployment.StorageName);
+
+        await using var db = Db();
+        var stored = await db.Certificates.SingleAsync(
+            x => x.Id == deployment.CertificateId);
+        Assert.True(stored.HasPrivateKey);
+        Assert.Equal("Imported", stored.Source);
+        Assert.True(await db.CertificateKeys.AnyAsync(
+            x => x.CertificateId == stored.Id));
+        var persisted = await db.CertificateDeployments.SingleAsync(
+            x => x.Id == deployment.Id);
+        Assert.Equal("HaproxyStorage", persisted.Kind);
+        Assert.Equal(seeded.InstanceId, persisted.HaproxyInstanceId);
+    }
+
+    // 5. upload con chiave su un record adottato senza chiave: HasPrivateKey sale.
+    [Fact]
+    public async Task Upload_with_a_key_promotes_an_adopted_record_to_has_private_key()
+    {
+        var suffix = "promote" + Guid.NewGuid().ToString("N")[..6];
+        var seeded = await SeedAsync(suffix);
+        using var admin = await ClientForAsync("tab.promote",
+            seeded.ProviderEnvironmentId);
+
+        // Seed the "adopted without key" state directly: the record carries the
+        // same thumbprint the upload will present, with HasPrivateKey false and
+        // no CertificateKey row. This is what an adopted certificate looks like.
+        using var certificate = SelfSigned($"promote-{suffix}.example", withKey: true);
+        var thumbprint = CertificateProbe.ThumbprintOf(certificate.Certificate);
+        int certificateId;
+        await using (var db = Db())
+        {
+            var adopted = new Certificate
+            {
+                Name = "Adopted " + suffix,
+                Source = "Discovered",
+                Status = "Valid",
+                Subject = "",
+                Issuer = "",
+                SerialNumber = "",
+                Thumbprint = thumbprint,
+                HasPrivateKey = false
+            };
+            db.Certificates.Add(adopted);
+            await db.SaveChangesAsync();
+            db.CertificateVersions.Add(new CertificateVersion
+            {
+                CertificateId = adopted.Id,
+                Pem = certificate.Pem,
+                Thumbprint = thumbprint,
+                Issuer = "",
+                Subject = "",
+                Source = "Discovered"
+            });
+            await db.SaveChangesAsync();
+            certificateId = adopted.Id;
+        }
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("promote"), "name");
+        form.Add(new ByteArrayContent(
+                System.Text.Encoding.UTF8.GetBytes($"{certificate.Pem}\n{certificate.KeyPem}")),
+            "file", "promote.pem");
+        using var response = await SendFormAsync(
+            admin,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates", form);
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+
+        await using var check = Db();
+        var promoted = await check.Certificates.SingleAsync(x => x.Id == certificateId);
+        Assert.True(promoted.HasPrivateKey);
+        Assert.True(await check.CertificateKeys.AnyAsync(
+            x => x.CertificateId == certificateId));
+        Assert.Single(_executor.Deployments);
+    }
+
+    private InfraOrgItDbContext Db() =>
+        new(new DbContextOptionsBuilder<InfraOrgItDbContext>()
+            .UseMySQL(_connectionString).Options);
+
+    private sealed record Seeded(int ProviderEnvironmentId, int InstanceId,
+        int CertificateId);
+
+    private async Task<Seeded> SeedAsync(string suffix)
+    {
+        await using var db = Db();
+        var provider = new Provider { Name = "Tab Provider " + suffix };
+        var environment = new EnvironmentDefinition
+        {
+            Name = "Tab Env " + suffix,
+            Description = ""
+        };
+        db.Providers.Add(provider);
+        db.EnvironmentDefinitions.Add(environment);
+        await db.SaveChangesAsync();
+        var providerEnvironment = new ProviderEnvironment
+        {
+            ProviderId = provider.Id,
+            EnvironmentDefinitionId = environment.Id
+        };
+        db.ProviderEnvironments.Add(providerEnvironment);
+        await db.SaveChangesAsync();
+        var server = new Server
+        {
+            ProviderEnvironmentId = providerEnvironment.Id,
+            Name = "Tab proxy " + suffix,
+            IpAddress = "10.90.0.1",
+            Hostname = "tab.local"
+        };
+        db.Servers.Add(server);
+        await db.SaveChangesAsync();
+        var instance = new HaproxyInstance
+        {
+            ServerId = server.Id,
+            Name = "hap-tab-" + suffix,
+            BaseUrl = "http://127.0.0.1:5555",
+            Transport = "SshForward",
+            ApiVersion = "v3",
+            // LoadCertificateTargetAsync rejects a stats-only instance or one
+            // without Data Plane credentials before it reads the form, so the
+            // tests must seed both to reach the behaviour under test.
+            Username = "admin",
+            EncryptedPassword = "x"
+        };
+        db.HaproxyInstances.Add(instance);
+        await db.SaveChangesAsync();
+
+        var certificate = new Certificate
+        {
+            Name = "Tab cert " + suffix,
+            Source = "Imported",
+            Status = "Valid",
+            Subject = "",
+            Issuer = "",
+            SerialNumber = "",
+            Thumbprint = "seed-" + suffix,
+            HasPrivateKey = false
+        };
+        db.Certificates.Add(certificate);
+        await db.SaveChangesAsync();
+        db.CertificateVersions.Add(new CertificateVersion
+        {
+            CertificateId = certificate.Id,
+            Pem = "",
+            Thumbprint = certificate.Thumbprint,
+            Issuer = "",
+            Subject = "",
+            Source = "Imported"
+        });
+        await db.SaveChangesAsync();
+
+        return new Seeded(providerEnvironment.Id, instance.Id, certificate.Id);
+    }
+
+    private async Task<HttpClient> ClientForAsync(
+        string username, int providerEnvironmentId)
+    {
+        await using var db = Db();
+        var user = await db.Users.SingleOrDefaultAsync(x => x.Username == username);
+        if (user is null)
+        {
+            user = new User { Username = username, Name = "Tab", Surname = "Test" };
+            db.Users.Add(user);
+            await db.SaveChangesAsync();
+        }
+        var group = new Group { Name = "G " + Guid.NewGuid().ToString("N")[..8] };
+        db.Groups.Add(group);
+        await db.SaveChangesAsync();
+        db.GroupUsers.Add(new GroupUser { GroupsId = group.Id, UsersId = user.Id });
+        var role = await db.Roles.SingleAsync(x => x.Name == "ServerAdmin");
+        db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+        {
+            ProviderEnvironmentId = providerEnvironmentId,
+            GroupId = group.Id,
+            RoleId = role.Id
+        });
+        await db.SaveChangesAsync();
+
+        using var scope = _factory.Services.CreateScope();
+        var sessions = scope.ServiceProvider.GetRequiredService<ISessionStore>();
+        var sessionId = sessions.Create(new SessionData(
+            username, "Tab", "Test", null,
+            DateTimeOffset.UtcNow.AddHours(1), null, "csrf", ["ServerAdmin"]));
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Add("Cookie",
+            $"{SessionCookie.Session(false)}={sessionId}");
+        return client;
+    }
+
+    private static async Task<HttpResponseMessage> SendAsync(
+        HttpClient client, HttpMethod method, string url)
+    {
+        using var request = new HttpRequestMessage(method, url);
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<HttpResponseMessage> SendFormAsync(
+        HttpClient client, string url, MultipartFormDataContent form)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = form
+        };
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        return await client.SendAsync(request);
+    }
+
+    private sealed record CertificateMaterial(
+        string Pem, string? KeyPem, X509Certificate2 Certificate) : IDisposable
+    {
+        public void Dispose() => Certificate.Dispose();
+    }
+
+    private static CertificateMaterial SelfSigned(string host, bool withKey = false)
+    {
+        var rsa = RSA.Create(2048);
+        try
+        {
+            var request = new CertificateRequest(
+                $"CN={host}", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            var san = new SubjectAlternativeNameBuilder();
+            san.AddDnsName(host);
+            request.CertificateExtensions.Add(san.Build());
+            var certificate = request.CreateSelfSigned(
+                DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(90));
+            return new CertificateMaterial(
+                certificate.ExportCertificatePem(),
+                withKey ? rsa.ExportPkcs8PrivateKeyPem() : null,
+                certificate);
+        }
+        finally
+        {
+            rsa.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Stands in for the deployment service: never touches a node, but answers
+    /// the referenced-certificate check the way the real one does and records
+    /// what would have been deployed or removed.
+    /// </summary>
+    private sealed class RecordingDeploymentExecutor
+        : ICertificateDeploymentExecutor
+    {
+        public bool ReferencesCertificate { get; set; }
+        public List<CertificateDeployment> Deployments { get; } = [];
+        public List<(int InstanceId, string StorageName)> Removals { get; } = [];
+
+        public Task<CertificateDeployment> ExecuteAsync(
+            CertificateDeployment deployment,
+            ClaimsPrincipal user,
+            CancellationToken ct)
+        {
+            deployment.Status = "Ok";
+            deployment.LastDeployedAt = DateTime.UtcNow;
+            deployment.LastDeployedBy = user.Identity?.Name;
+            Deployments.Add(deployment);
+            return Task.FromResult(deployment);
+        }
+
+        public Task RemoveFromStorageAsync(
+            int haproxyInstanceId,
+            string storageName,
+            ClaimsPrincipal user,
+            CancellationToken ct)
+        {
+            if (ReferencesCertificate)
+                throw new InfraOrgIt.Api.BuildingBlocks.Errors.ApiException(
+                    StatusCodes.Status422UnprocessableEntity,
+                    "unprocessable",
+                    "Il certificato è referenziato da bind o crt-list: rimuovere i riferimenti prima di eliminarlo.");
+            Removals.Add((haproxyInstanceId, storageName));
+            return Task.CompletedTask;
+        }
+    }
+}

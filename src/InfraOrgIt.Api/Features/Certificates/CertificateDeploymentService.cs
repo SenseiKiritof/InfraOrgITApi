@@ -21,6 +21,18 @@ public interface ICertificateDeploymentExecutor
         CertificateDeployment deployment,
         ClaimsPrincipal user,
         CancellationToken ct);
+
+    /// <summary>
+    /// Removes a certificate from one HAProxy instance's storage. This is a
+    /// deploy-side operation, not a catalogue delete: the certificate record
+    /// stays, only the file on that node goes. Refuses while the running
+    /// configuration still references the file.
+    /// </summary>
+    Task RemoveFromStorageAsync(
+        int haproxyInstanceId,
+        string storageName,
+        ClaimsPrincipal user,
+        CancellationToken ct);
 }
 
 /// <summary>
@@ -172,6 +184,60 @@ public sealed partial class CertificateDeploymentService(
 
         await RecordAuditAsync(user, certificate, deployment, server.Id, ct);
         return deployment;
+    }
+
+    /// <summary>
+    /// Removes one certificate file from the node's storage. The catalogue is
+    /// not touched: this is the "remove from this instance" action, and the
+    /// record with its version and key stays available for other targets.
+    ///
+    /// Order matters: read the raw configuration and refuse while a bind or a
+    /// crt-list still points at the file, because HAProxy will not reload with
+    /// a missing crt. The reload wait lives in the client's delete call.
+    /// </summary>
+    public async Task RemoveFromStorageAsync(
+        int haproxyInstanceId,
+        string storageName,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var name = (storageName ?? "").Trim();
+        if (name.Length == 0)
+            throw Guard.Unprocessable("Il nome del certificato è obbligatorio.");
+
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .FirstOrDefaultAsync(x => x.Id == haproxyInstanceId, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", haproxyInstanceId);
+        var server = instance.Server
+            ?? throw Guard.Unprocessable(
+                "L'istanza HAProxy non ha un server associato.");
+
+        var gate = DeployLocks.GetOrAdd(
+            $"delete|{haproxyInstanceId}|{name}", _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            await using var client = await factory.CreateAsync(
+                instance, server, ct);
+            var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+            if (HaproxyEndpoints.ReferencesCertificate(raw, name))
+                throw Guard.Unprocessable(
+                    "Il certificato è referenziato da bind o crt-list: rimuovere i riferimenti prima di eliminarlo.");
+
+            await client.DeleteCertificateAsync(name, ct);
+            await cache.InvalidateAsync(instance.Id);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "certificate.storage.remove", "HaproxyInstance",
+            haproxyInstanceId,
+            serverId: server.Id,
+            detail: new { storageName = name }), ct);
     }
 
     private async Task<(string Status, string? Warning)> DeployStorageAsync(

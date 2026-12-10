@@ -4068,7 +4068,8 @@ public static class HaproxyEndpoints
         ClaimsPrincipal user,
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
-        HaproxyClientFactory clients,
+        CertificateImportService imports,
+        ICertificateDeploymentExecutor executor,
         HaproxyClientCache clientCache,
         IAuditService audit,
         CancellationToken ct)
@@ -4076,18 +4077,74 @@ public static class HaproxyEndpoints
         var loaded = await LoadCertificateTargetAsync(
             id, user, access, db, ct);
         var (name, pem) = await ReadCertificateFormAsync(http, null, ct);
+        return await ImportAndDeployCertificateAsync(
+            loaded, id, name, pem, "upload", user, db, imports, executor,
+            clientCache, audit, ct);
+    }
+
+    /// <summary>
+    /// The shared shape of the HAProxy upload and replace: the catalogue import
+    /// goes through <see cref="CertificateImportService"/>, the instance gets
+    /// (or reuses) its HaproxyStorage target, and the deploy writes the file on
+    /// the node through the deployment service. A certificate uploaded here is
+    /// therefore the same record as one imported from the certificate page.
+    /// </summary>
+    private static async Task<IResult> ImportAndDeployCertificateAsync(
+        (HaproxyInstance Instance, Server Server) loaded,
+        int id,
+        string name,
+        string pem,
+        string operation,
+        ClaimsPrincipal user,
+        InfraOrgItDbContext db,
+        CertificateImportService imports,
+        ICertificateDeploymentExecutor executor,
+        HaproxyClientCache clientCache,
+        IAuditService audit,
+        CancellationToken ct)
+    {
         try
         {
-            await using var client = await clients.CreateAsync(
-                loaded.Instance, loaded.Server, ct);
-            await client.UploadCertificateAsync(name, pem, false, ct);
+            var imported = await imports.ImportAsync(
+                new CertificateImportRequest(
+                    CombinedPem: pem,
+                    Name: name,
+                    Environment: loaded.Instance.Name),
+                user, ct);
+
+            var deployment = await db.CertificateDeployments
+                .FirstOrDefaultAsync(x =>
+                    x.CertificateId == imported.Certificate.Id &&
+                    x.HaproxyInstanceId == id &&
+                    x.Kind == "HaproxyStorage" &&
+                    x.StorageName == name, ct);
+            if (deployment is null)
+            {
+                deployment = new CertificateDeployment
+                {
+                    CertificateId = imported.Certificate.Id,
+                    Kind = "HaproxyStorage",
+                    HaproxyInstanceId = id,
+                    ServerId = loaded.Server.Id,
+                    StorageName = name,
+                    Status = "Pending"
+                };
+                db.CertificateDeployments.Add(deployment);
+                await db.SaveChangesAsync(ct);
+            }
+
+            await executor.ExecuteAsync(deployment, user, ct);
+        }
+        catch (ApiException)
+        {
+            throw;
         }
         catch (Exception)
         {
             await audit.RecordAsync(AuditEntries.Failure(
                 user, "haproxy.certificate", "HaproxyInstance", id,
                 "data_plane_error",
-                detail: new { name, operation = "upload" }), ct);
+                detail: new { name, operation }), ct);
             return Results.Json(
                 new { message = "Errore nella comunicazione con la Data Plane API." },
                 statusCode: 502);
@@ -4095,7 +4152,7 @@ public static class HaproxyEndpoints
         await clientCache.InvalidateAsync(id);
         await audit.RecordAsync(AuditEntries.Change(
             user, "haproxy.certificate", "HaproxyInstance", id,
-            detail: new { name, operation = "upload" }), ct);
+            detail: new { name, operation }), ct);
         return Results.NoContent();
     }
 
@@ -4106,7 +4163,8 @@ public static class HaproxyEndpoints
         ClaimsPrincipal user,
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
-        HaproxyClientFactory clients,
+        CertificateImportService imports,
+        ICertificateDeploymentExecutor executor,
         HaproxyClientCache clientCache,
         IAuditService audit,
         CancellationToken ct)
@@ -4114,27 +4172,9 @@ public static class HaproxyEndpoints
         var loaded = await LoadCertificateTargetAsync(
             id, user, access, db, ct);
         var (formName, pem) = await ReadCertificateFormAsync(http, name, ct);
-        try
-        {
-            await using var client = await clients.CreateAsync(
-                loaded.Instance, loaded.Server, ct);
-            await client.UploadCertificateAsync(formName, pem, true, ct);
-        }
-        catch (Exception)
-        {
-            await audit.RecordAsync(AuditEntries.Failure(
-                user, "haproxy.certificate", "HaproxyInstance", id,
-                "data_plane_error",
-                detail: new { name = formName, operation = "replace" }), ct);
-            return Results.Json(
-                new { message = "Errore nella comunicazione con la Data Plane API." },
-                statusCode: 502);
-        }
-        await clientCache.InvalidateAsync(id);
-        await audit.RecordAsync(AuditEntries.Change(
-            user, "haproxy.certificate", "HaproxyInstance", id,
-            detail: new { name = formName, operation = "replace" }), ct);
-        return Results.NoContent();
+        return await ImportAndDeployCertificateAsync(
+            loaded, id, formName, pem, "replace", user, db, imports, executor,
+            clientCache, audit, ct);
     }
 
     private static async Task<IResult> DeleteCertificateAsync(
@@ -4143,8 +4183,7 @@ public static class HaproxyEndpoints
         ClaimsPrincipal user,
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
-        HaproxyClientFactory clients,
-        HaproxyClientCache clientCache,
+        ICertificateDeploymentExecutor executor,
         IAuditService audit,
         CancellationToken ct)
     {
@@ -4153,13 +4192,8 @@ public static class HaproxyEndpoints
         var clean = SafeCertificateName(name);
         try
         {
-            await using var client = await clients.CreateAsync(
-                loaded.Instance, loaded.Server, ct);
-            var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
-            if (ReferencesCertificate(raw, clean))
-                throw Guard.Unprocessable(
-                    "Il certificato è referenziato da bind o crt-list: rimuovere i riferimenti prima di eliminarlo.");
-            await client.DeleteCertificateAsync(clean, ct);
+            await executor.RemoveFromStorageAsync(
+                loaded.Instance.Id, clean, user, ct);
         }
         catch (ApiException)
         {
@@ -4179,7 +4213,6 @@ public static class HaproxyEndpoints
                 new { message = "Errore nella comunicazione con la Data Plane API." },
                 statusCode: 502);
         }
-        await clientCache.InvalidateAsync(id);
         await audit.RecordAsync(AuditEntries.Change(
             user, "haproxy.certificate", "HaproxyInstance", id,
             detail: new { name = clean, operation = "delete" }), ct);
@@ -4237,8 +4270,10 @@ public static class HaproxyEndpoints
         name = SafeCertificateName(name);
         if (!pem.Contains("PRIVATE KEY", StringComparison.Ordinal) ||
             !pem.Contains("CERTIFICATE", StringComparison.Ordinal))
-            throw Guard.Unprocessable(
-                "Il PEM deve contenere certificato e chiave privata.");
+            throw new ApiException(
+                StatusCodes.Status400BadRequest,
+                "private_key_required",
+                "HAProxy non serve TLS senza chiave: caricare un PEM con certificato e chiave privata.");
         HaproxyCertificatePem.Validate(pem);
         return (name, pem);
     }

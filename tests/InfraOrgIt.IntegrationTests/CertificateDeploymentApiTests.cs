@@ -446,5 +446,11 @@ public sealed class CertificateDeploymentApiTests : IAsyncLifetime
             await db.SaveChangesAsync(ct);
             return deployment;
         }
+
+        public Task RemoveFromStorageAsync(
+            int haproxyInstanceId,
+            string storageName,
+            ClaimsPrincipal user,
+            CancellationToken ct) => Task.CompletedTask;
     }
 }
