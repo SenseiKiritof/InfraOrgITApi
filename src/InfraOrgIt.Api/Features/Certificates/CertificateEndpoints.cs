@@ -129,8 +129,8 @@ public static class CertificateEndpoints
             Managed: targets.Count(x => x.MatchStatus == "Managed"),
             Unmanaged: targets.Count(x => x.MatchStatus is "Unmanaged" or "Unknown"),
             Mismatch: targets.Count(x => x.MatchStatus == "Mismatch"),
-            Expiring7: ExpiringWithin(targets, now, 7),
-            Expiring30: ExpiringWithin(targets, now, 30));
+            Expiring7: ExpiringWithin(targets, now, CertificateExpiry.CriticalDays),
+            Expiring30: ExpiringWithin(targets, now, CertificateExpiry.WarningDays));
 
         var capturedAtUtc = rows
             .Select(x => x.LastCheckedAt)

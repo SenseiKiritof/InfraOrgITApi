@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
@@ -1725,6 +1726,129 @@ public sealed class InventoryApiTests : IAsyncLifetime
                     .Select(x => x.GetString()));
             Assert.NotEmpty(live.GetProperty("rows").EnumerateArray());
             await answered;
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+
+    [Fact]
+    public async Task Haproxy_certificate_adoption_stores_only_public_certificate()
+    {
+        using var system = await ClientForAsync("hap.adopt.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.adopt.admin");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.adopt.admin", "ServerAdmin", admin);
+
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            "CN=adopt.example", rsa, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("adopt.example");
+        request.CertificateExtensions.Add(san.Build());
+        using var certificate = request.CreateSelfSigned(
+            DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(30));
+        var storagePem = certificate.ExportCertificatePem() + "\n" +
+                         rsa.ExportPkcs8PrivateKeyPem();
+        var publicPem = certificate.ExportCertificatePem();
+        var thumbprint = Convert.ToHexString(
+            SHA256.HashData(certificate.RawData)).ToLowerInvariant();
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var (ciphertext, version) = cipher.Encrypt("secret");
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "adopt-" + suffix,
+                BaseUrl = $"http://127.0.0.1:{port}",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = ciphertext,
+                PasswordKeyVersion = version,
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var context = await listener.GetContextAsync();
+                    var path = context.Request.Url?.AbsolutePath ?? "";
+                    var body = path.Contains("/storage/ssl_certificates/",
+                        StringComparison.Ordinal)
+                        ? storagePem
+                        : "{\"api\":{\"version\":\"v3.0\"}}";
+                    context.Response.StatusCode = 200;
+                    context.Response.ContentType = path.Contains(
+                        "/storage/ssl_certificates/", StringComparison.Ordinal)
+                        ? "application/x-pem-file"
+                        : "application/json";
+                    await context.Response.OutputStream.WriteAsync(
+                        Encoding.UTF8.GetBytes(body));
+                    context.Response.Close();
+                }
+            }
+            catch (HttpListenerException)
+            {
+                // stopped at the end of the test
+            }
+        });
+
+        try
+        {
+            var first = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/certificates/app.pem/adopt"));
+            var certificateId = first.GetProperty("certificateId").GetInt32();
+            Assert.True(first.GetProperty("created").GetBoolean());
+            Assert.Equal(thumbprint,
+                first.GetProperty("thumbprint").GetString());
+
+            var second = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/certificates/app.pem/adopt"));
+            Assert.False(second.GetProperty("created").GetBoolean());
+            Assert.Equal(certificateId,
+                second.GetProperty("certificateId").GetInt32());
+
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            Assert.Single(await db.Certificates
+                .Where(x => x.Thumbprint == thumbprint).ToListAsync());
+            var stored = await db.CertificateVersions
+                .SingleAsync(x => x.CertificateId == certificateId);
+            Assert.DoesNotContain("PRIVATE KEY", stored.Pem);
+            Assert.Equal(publicPem.Trim(), stored.Pem.Trim());
+            Assert.False(await db.CertificateKeys
+                .AnyAsync(x => x.CertificateId == certificateId));
+            var adopted = await db.Certificates.AsNoTracking()
+                .SingleAsync(x => x.Id == certificateId);
+            Assert.False(adopted.HasPrivateKey);
+            var audit = await db.AuditEvents.AsNoTracking()
+                .Where(x => x.Action == "haproxy.certificate.adopt" &&
+                            x.TargetId == instanceId)
+                .OrderByDescending(x => x.Id)
+                .FirstAsync();
+            Assert.DoesNotContain("PRIVATE KEY", audit.DetailJson!);
         }
         finally
         {
