@@ -34,8 +34,29 @@ public sealed class HaproxyChangePlan : EntityBase
     public string? DiffJson { get; set; }
     public string? WarningsJson { get; set; }
     public string Status { get; set; } = "Pending";
+
+    /// <summary>
+    /// Set on both the cluster parent plan and its per-node child plans. Null
+    /// for single-instance plans.
+    /// </summary>
+    public int? ClusterId { get; set; }
+
+    /// <summary>
+    /// Child plans point at the cluster parent plan that owns the apply
+    /// sequence; null on standalone and parent plans.
+    /// </summary>
+    public int? ParentPlanId { get; set; }
+
+    /// <summary>
+    /// Per-node outcome inside a cluster plan: Pending, Applied, Failed,
+    /// RolledBack or RollbackFailed. Null for plans that are not children.
+    /// </summary>
+    public string? NodeState { get; set; }
+
     public DateTime? AppliedAt { get; set; }
     public string? LastError { get; set; }
 
     public HaproxyInstance? HaproxyInstance { get; set; }
+    public HaproxyCluster? Cluster { get; set; }
+    public HaproxyChangePlan? ParentPlan { get; set; }
 }

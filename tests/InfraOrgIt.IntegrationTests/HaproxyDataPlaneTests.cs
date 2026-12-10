@@ -22,6 +22,17 @@ public sealed class HaproxyLiveFactAttribute : FactAttribute
     }
 }
 
+/// <summary>
+/// Shares one live HAProxy and reloads it, so the tests must not run in
+/// parallel: a concurrent reload leaves the stats socket in a state where the
+/// Data Plane API panics with a 500.
+/// </summary>
+[CollectionDefinition("haproxy-live", DisableParallelization = true)]
+public sealed class HaproxyLiveCollection
+{
+}
+
+[Collection("haproxy-live")]
 public sealed class HaproxyDataPlaneTests
 {
     [HaproxyLiveFact]
@@ -287,6 +298,120 @@ public sealed class HaproxyDataPlaneTests
         var checks = await http.GetStringAsync(
             $"/v3/services/haproxy/configuration/backends/{backend}/http_checks");
         Assert.Equal("[]", checks.Trim());
+    }
+
+    [HaproxyLiveFact]
+    public async Task Client_rejects_a_stale_version_and_accepts_the_same_apply_once()
+    {
+        var (client, http) = await CreateClientAsync();
+        var raw = (await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw;
+        var baseline = StripHash(raw);
+        var version = await CurrentVersionAsync(client);
+
+        // Drift: la versione attesa non è più quella del nodo.
+        var stale = await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyRawConfigurationAsync(raw, CancellationToken.None,
+                version - 1));
+        Assert.Contains("configurazione", stale.Message,
+            StringComparison.OrdinalIgnoreCase);
+
+        // Primo apply: consuma la versione.
+        var applied = await client.ApplyRawConfigurationAsync(
+            raw, CancellationToken.None, version);
+        Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
+
+        // Secondo apply con la stessa versione di base: rifiutato, nessuna
+        // scrittura. È il doppio apply che il claim del piano deve impedire.
+        var current = await CurrentVersionAsync(client);
+        Assert.NotEqual(version, current);
+        var repeated = await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyRawConfigurationAsync(raw, CancellationToken.None,
+                version));
+        Assert.Contains("configurazione", repeated.Message,
+            StringComparison.OrdinalIgnoreCase);
+        var after = StripHash((await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw);
+        Assert.Equal(baseline, after);
+        await WaitHealthyAsync(http);
+    }
+
+    [HaproxyLiveFact]
+    public async Task Client_rolls_the_raw_configuration_back_to_the_snapshot()
+    {
+        var (client, http) = await CreateClientAsync();
+        var before = await client.GetRawConfigurationAsync(
+            CancellationToken.None);
+        var baseline = StripHash(before.Raw);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var host = $"rollback-{suffix}.example";
+        var changed = baseline.Replace(
+            "default_backend be_onestep_portal",
+            $"default_backend be_onestep_portal\n\thttp-request set-header X-Rollback {host}",
+            StringComparison.Ordinal);
+        Assert.NotEqual(baseline, changed);
+
+        var applied = await client.ApplyRawConfigurationAsync(
+            changed, CancellationToken.None, before.ConfigurationVersion ?? 0);
+        Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
+        var live = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.Contains(host, live);
+
+        // Il rollback riusa lo snapshot pre-apply, marker compresi: sono la
+        // versione che la Data Plane API usa come base.
+        var current = await CurrentVersionAsync(client);
+        var rolledBack = await client.ApplyRawConfigurationAsync(
+            before.Raw, CancellationToken.None, current);
+        Assert.Contains(rolledBack.Status, new[] { "succeeded", "applied" });
+        var restored = StripHash(await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw"));
+        Assert.DoesNotContain(host, restored);
+        Assert.Equal(baseline, restored);
+
+        // Due reload reali: attendere che la stats socket torni disponibile,
+        // altrimenti i test successivi trovano la stats API in 500.
+        await WaitHealthyAsync(http);
+    }
+
+    private static async Task WaitHealthyAsync(HttpClient http)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            using var response = await http.GetAsync(
+                "/v3/services/haproxy/stats/native");
+            if (response.IsSuccessStatusCode) return;
+            if (DateTime.UtcNow >= deadline)
+                throw new InvalidOperationException(
+                    "HAProxy non è tornato sano dopo il reload: HTTP " +
+                    (int)response.StatusCode);
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+        }
+    }
+
+    /// <summary>
+    /// The Data Plane API rewrites its own `# _md5hash` and `# _version`
+    /// headers on every write, so they cannot take part in a content compare.
+    /// </summary>
+    private static string StripHash(string raw) =>
+        string.Join('\n', raw.Split('\n')
+            .Where(x => !x.StartsWith("# _md5hash=", StringComparison.Ordinal) &&
+                        !x.StartsWith("# _version=", StringComparison.Ordinal)));
+
+    private static async Task<(HaproxyClient Client, HttpClient Http)>
+        CreateClientAsync()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        var http = new HttpClient { BaseAddress = new Uri(url!) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic",
+            Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
+        var client = new HaproxyClient(http, instance);
+        return (client, http);
     }
 
     private static async Task<int> CurrentVersionAsync(HaproxyClient client) =>
