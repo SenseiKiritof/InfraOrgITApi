@@ -29,7 +29,7 @@ public static class ActionTools
         new(JsonSerializerDefaults.Web);
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "run_application_action")]
+        Name = "run_application_action", ReadOnly = false, Destructive = true)]
     [Description("Run a configured application action on a deployment. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin. For 'Comando libero' actions pass the custom command in 'command' (required); fixed actions reject it.")]
     public static async Task<string> RunApplicationAction(
         InfraOrgItDbContext db,
@@ -149,7 +149,7 @@ public static class ActionTools
     }
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "run_server_action")]
+        Name = "run_server_action", ReadOnly = false, Destructive = true)]
     [Description("Run a global server action on a server. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin. For 'Comando libero' actions pass the custom command in 'command' (required); fixed actions reject it.")]
     public static async Task<string> RunServerAction(
         InfraOrgItDbContext db,
@@ -262,7 +262,7 @@ public static class ActionTools
     }
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "set_haproxy_server_state")]
+        Name = "set_haproxy_server_state", ReadOnly = false, Destructive = true)]
     [Description("Set the state of one HAProxy backend server (ready, drain, maint) or run a runtime health/state action (check-on, check-off, force-up, force-nolb, force-down, shutdown). Requires mcp:operate, an approved MCP agent with the haproxy.server-state permission, confirm=true and ServerOperator/ServerAdmin on the environment.")]
     public static async Task<string> SetHaproxyServerState(
         InfraOrgItDbContext db,
@@ -382,7 +382,7 @@ public static class ActionTools
     }
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "run_reachability_tests")]
+        Name = "run_reachability_tests", ReadOnly = false, Destructive = false)]
     [Description("Run the reachability tests of a server. Requires mcp:operate, an approved MCP agent with the reachability.run permission, confirm=true and ServerOperator/ServerAdmin.")]
     public static async Task<string> RunReachabilityTests(
         InfraOrgItDbContext db,

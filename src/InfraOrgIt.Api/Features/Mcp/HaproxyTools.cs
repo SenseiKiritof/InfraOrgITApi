@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Security.Claims;
-using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
 using InfraOrgIt.Api.Features.Haproxy;
@@ -19,27 +18,26 @@ namespace InfraOrgIt.Api.Features.Mcp;
 [McpServerToolType]
 public static class HaproxyTools
 {
-    private static readonly JsonSerializerOptions JsonOptions =
-        new(JsonSerializerDefaults.Web);
-
-    [McpServerTool(Name = "list_haproxy_instances")]
+    [McpServerTool(Name = "list_haproxy_instances", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the HAProxy instances in the environments where the caller is ServerOperator or ServerAdmin.")]
-    public static async Task<string> ListInstances(
+    public static async Task<HaproxyInstancesResponse> ListInstances(
         InfraOrgItDbContext db,
         EnvironmentAccessService access,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on instance or server name")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var operatorIds = await OperatorIdsAsync(access, user, ct);
         if (operatorIds.Count == 0)
         {
             await McpToolAudit.OkAsync(audit, user, "list_haproxy_instances",
                 new { q, limit, count = 0 }, ct);
-            return JsonSerializer.Serialize(new { items = Array.Empty<object>() }, JsonOptions);
+            return new HaproxyInstancesResponse([]);
         }
 
         var query = db.HaproxyInstances.AsNoTracking()
@@ -54,36 +52,36 @@ public static class HaproxyTools
         var items = await query
             .OrderBy(x => x.Server!.Name)
             .ThenBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                serverId = x.ServerId,
-                serverName = x.Server!.Name,
-                environment = x.Server.ProviderEnvironment!.Provider!.Name + " / " +
-                              x.Server.ProviderEnvironment.EnvironmentDefinition!.Name,
-                transport = x.Transport,
-                apiVersion = x.ApiVersion,
-                effectiveApiVersion = x.EffectiveApiVersion,
-                monitoringChoice = x.MonitoringChoice,
-                discoveryStatus = x.DiscoveryStatus,
-                lastRefreshAt = x.LastRefreshAt,
-                lastRefreshStatus = x.LastRefreshStatus,
-                routes = x.Routes.Count,
-                servers = x.Servers.Count,
-                certificates = x.Certificates.Count
-            })
+            .Select(x => new HaproxyInstanceRow(
+                x.Id,
+                x.Name,
+                x.ServerId,
+                x.Server!.Name,
+                x.Server.ProviderEnvironment!.Provider!.Name + " / " +
+                x.Server.ProviderEnvironment.EnvironmentDefinition!.Name,
+                x.Transport,
+                x.ApiVersion,
+                x.EffectiveApiVersion,
+                x.MonitoringChoice,
+                x.DiscoveryStatus,
+                x.LastRefreshAt,
+                x.LastRefreshStatus,
+                x.Routes.Count,
+                x.Servers.Count,
+                x.Certificates.Count))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_haproxy_instances",
             new { q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new HaproxyInstancesResponse(items);
     }
 
-    [McpServerTool(Name = "list_haproxy_routes")]
+    [McpServerTool(Name = "list_haproxy_routes", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the HAProxy routes of one instance. The instance must be in an environment where the caller is ServerOperator or ServerAdmin.")]
-    public static async Task<string> ListRoutes(
+    public static async Task<HaproxyRoutesResponse> ListRoutes(
         InfraOrgItDbContext db,
         EnvironmentAccessService access,
         IAuditService audit,
@@ -91,9 +89,11 @@ public static class HaproxyTools
         CancellationToken ct,
         [Description("HAProxy instance id")] int instanceId,
         [Description("Optional text filter on host, path or backend")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         await RequireInstanceAsync(db, access, user, audit, instanceId,
             "list_haproxy_routes", ct);
         var query = db.HaproxyRouteSnapshots.AsNoTracking()
@@ -110,30 +110,30 @@ public static class HaproxyTools
             .OrderBy(x => x.Frontend)
             .ThenBy(x => x.Host)
             .ThenBy(x => x.Path)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                frontend = x.Frontend,
-                bind = x.Bind,
-                mode = x.Mode,
-                host = x.Host,
-                path = x.Path,
-                backend = x.Backend,
-                isDefault = x.IsDefault,
-                rawCondition = x.RawCondition,
-                configurationVersion = x.ConfigurationVersion,
-                collectedAt = x.CollectedAt
-            })
+            .Select(x => new HaproxyRouteRow(
+                x.Frontend,
+                x.Bind,
+                x.Mode,
+                x.Host,
+                x.Path,
+                x.Backend,
+                x.IsDefault,
+                x.RawCondition,
+                x.ConfigurationVersion,
+                x.CollectedAt))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_haproxy_routes",
             new { instanceId, q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new HaproxyRoutesResponse(items);
     }
 
-    [McpServerTool(Name = "list_haproxy_servers")]
+    [McpServerTool(Name = "list_haproxy_servers", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the HAProxy backend servers of one instance with status, check and weight.")]
-    public static async Task<string> ListServers(
+    public static async Task<HaproxyServersResponse> ListServers(
         InfraOrgItDbContext db,
         EnvironmentAccessService access,
         IAuditService audit,
@@ -141,9 +141,11 @@ public static class HaproxyTools
         CancellationToken ct,
         [Description("HAProxy instance id")] int instanceId,
         [Description("Optional text filter on backend or server")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         await RequireInstanceAsync(db, access, user, audit, instanceId,
             "list_haproxy_servers", ct);
         var query = db.HaproxyServerSnapshots.AsNoTracking()
@@ -158,31 +160,31 @@ public static class HaproxyTools
         var items = await query
             .OrderBy(x => x.Backend)
             .ThenBy(x => x.Server)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                backend = x.Backend,
-                server = x.Server,
-                address = x.Address,
-                status = x.Status,
-                checkStatus = x.CheckStatus,
-                weight = x.Weight,
-                configured = x.Configured,
-                runtime = x.Runtime,
-                check = x.Check,
-                backup = x.Backup,
-                collectedAt = x.CollectedAt
-            })
+            .Select(x => new HaproxyServerRow(
+                x.Backend,
+                x.Server,
+                x.Address,
+                x.Status,
+                x.CheckStatus,
+                x.Weight,
+                x.Configured,
+                x.Runtime,
+                x.Check,
+                x.Backup,
+                x.CollectedAt))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_haproxy_servers",
             new { instanceId, q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new HaproxyServersResponse(items);
     }
 
-    [McpServerTool(Name = "get_haproxy_metrics")]
+    [McpServerTool(Name = "get_haproxy_metrics", ReadOnly = true, UseStructuredContent = true)]
     [Description("Live HAProxy snapshot plus the persisted one-minute series for one instance, bounded by minutes and limit.")]
-    public static async Task<string> GetMetrics(
+    public static async Task<HaproxyMetricsResponse> GetMetrics(
         InfraOrgItDbContext db,
         EnvironmentAccessService access,
         HaproxyMetricsCache cache,
@@ -207,50 +209,45 @@ public static class HaproxyTools
             .ThenBy(x => x.Proxy)
             .ThenBy(x => x.Server)
             .Take(limit)
-            .Select(x => new
-            {
-                bucket = x.Bucket,
-                kind = x.Kind,
-                proxy = x.Proxy,
-                server = x.Server,
-                status = x.Status,
-                checkStatus = x.CheckStatus,
-                req = x.Req,
-                h4xx = x.H4xx,
-                h5xx = x.H5xx,
-                bin = x.Bin,
-                bout = x.Bout,
-                scur = x.Scur,
-                qcur = x.Qcur,
-                rtime = x.Rtime,
-                ctime = x.Ctime,
-                ttime = x.Ttime
-            })
+            .Select(x => new HaproxySeriesRow(
+                x.Bucket,
+                x.Kind,
+                x.Proxy,
+                x.Server,
+                x.Status,
+                x.CheckStatus,
+                x.Req,
+                x.H4xx,
+                x.H5xx,
+                x.Bin,
+                x.Bout,
+                x.Scur,
+                x.Qcur,
+                x.Rtime,
+                x.Ctime,
+                x.Ttime))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "get_haproxy_metrics",
             new { instanceId, minutes, limit, count = series.Count }, ct);
-        return JsonSerializer.Serialize(new
-        {
-            instanceId,
-            minutes,
-            live = cache.Get(instanceId),
-            series
-        }, JsonOptions);
+        return new HaproxyMetricsResponse(
+            instanceId, minutes, cache.Get(instanceId), series);
     }
 
-    [McpServerTool(Name = "list_haproxy_certificates")]
+    [McpServerTool(Name = "list_haproxy_certificates", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the HAProxy certificate metadata (names, domains, issuer, expiry) visible to the caller.")]
-    public static async Task<string> ListCertificates(
+    public static async Task<HaproxyCertificatesResponse> ListCertificates(
         InfraOrgItDbContext db,
         EnvironmentAccessService access,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional HAProxy instance id")] int? instanceId = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var operatorIds = await OperatorIdsAsync(access, user, ct);
         var query = db.HaproxyCertificateSnapshots.AsNoTracking()
             .Where(x => operatorIds.Contains(
@@ -260,24 +257,24 @@ public static class HaproxyTools
 
         var items = await query
             .OrderBy(x => x.StorageName)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                instanceId = x.HaproxyInstanceId,
-                storageName = x.StorageName,
-                path = x.Path,
-                domains = x.Domains,
-                issuer = x.Issuer,
-                notBefore = x.NotBefore,
-                notAfter = x.NotAfter,
-                size = x.Size,
-                collectedAt = x.CollectedAt
-            })
+            .Select(x => new HaproxyCertificateRow(
+                x.HaproxyInstanceId,
+                x.StorageName,
+                x.Path,
+                x.Domains,
+                x.Issuer,
+                x.NotBefore,
+                x.NotAfter,
+                x.Size,
+                x.CollectedAt))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_haproxy_certificates",
             new { instanceId, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new HaproxyCertificatesResponse(items);
     }
 
     private static async Task<List<int>> OperatorIdsAsync(

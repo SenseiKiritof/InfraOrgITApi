@@ -21,7 +21,7 @@ public static class AgentTools
     private static readonly JsonSerializerOptions JsonOptions =
         new(JsonSerializerDefaults.Web);
 
-    [McpServerTool(Name = "get_mcp_agent")]
+    [McpServerTool(Name = "get_mcp_agent", ReadOnly = false, Destructive = false)]
     [Description("Return the current MCP agent status, approved permissions and pending permission requests.")]
     public static async Task<string> GetMcpAgent(
         InfraOrgItDbContext db,
@@ -76,7 +76,7 @@ public static class AgentTools
         }, JsonOptions);
     }
 
-    [McpServerTool(Name = "request_mcp_permission")]
+    [McpServerTool(Name = "request_mcp_permission", ReadOnly = false, Destructive = false)]
     [Description("Request one action permission for the current MCP agent. It creates a Pending request; the owner approves or denies it from the web UI.")]
     public static async Task<string> RequestMcpPermission(
         IAuditService audit,

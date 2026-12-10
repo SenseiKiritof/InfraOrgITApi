@@ -20,20 +20,19 @@ namespace InfraOrgIt.Api.Features.Mcp;
 [McpServerToolType]
 public static class InventoryTools
 {
-    private static readonly JsonSerializerOptions JsonOptions =
-        new(JsonSerializerDefaults.Web);
-
-    [McpServerTool(Name = "list_servers")]
+    [McpServerTool(Name = "list_servers", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the servers in the inventory with name, IP, hostname, public IP and environment.")]
-    public static async Task<string> ListServers(
+    public static async Task<ServersResponse> ListServers(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on name, IP or hostname")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.Servers.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -46,35 +45,37 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                hostname = x.Hostname,
-                ipAddress = x.IpAddress,
-                publicIpAddress = x.PublicIpAddress,
-                operatingSystem = x.OperatingSystem,
-                environment = x.ProviderEnvironment!.Provider!.Name + " / " +
-                              x.ProviderEnvironment!.EnvironmentDefinition!.Name
-            })
+            .Select(x => new ServerRow(
+                x.Id,
+                x.Name,
+                x.Hostname,
+                x.IpAddress,
+                x.PublicIpAddress,
+                x.OperatingSystem,
+                x.ProviderEnvironment!.Provider!.Name + " / " +
+                x.ProviderEnvironment!.EnvironmentDefinition!.Name))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_servers", new { q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ServersResponse(items);
     }
 
-    [McpServerTool(Name = "list_server_actions")]
+    [McpServerTool(Name = "list_server_actions", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the global server actions available on every server (id, label, flags).")]
-    public static async Task<string> ListServerActions(
+    public static async Task<ServerActionsResponse> ListServerActions(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on label")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.ServerActions.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -85,35 +86,35 @@ public static class InventoryTools
         var items = await query
             .OrderBy(x => x.Order)
             .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                label = x.Label,
-                order = x.Order,
-                requiresConfirmation = x.RequiresConfirmation,
-                requiresSudo = x.RequiresSudo ||
-                               (x.CommandTemplate != null &&
-                                x.CommandTemplate.RequiresSudo)
-            })
+            .Select(x => new ServerActionRow(
+                x.Id,
+                x.Label,
+                x.Order,
+                x.RequiresConfirmation,
+                x.RequiresSudo ||
+                (x.CommandTemplate != null && x.CommandTemplate.RequiresSudo)))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_server_actions", new { q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ServerActionsResponse(items);
     }
 
-    [McpServerTool(Name = "list_application_actions")]
+    [McpServerTool(Name = "list_application_actions", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the configured actions of an application deployment with their flags and command template (never the script).")]
-    public static async Task<string> ListApplicationActions(
+    public static async Task<ApplicationActionsResponse> ListApplicationActions(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Server application deployment id")] int serverApplicationId,
         [Description("Optional text filter on label")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var deployment = await db.ServerApplications.AsNoTracking()
             .Where(x => x.Id == serverApplicationId)
             .Select(x => new
@@ -141,46 +142,39 @@ public static class InventoryTools
         var items = await query
             .OrderBy(x => x.Order)
             .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                label = x.Label,
-                order = x.Order,
-                requiresConfirmation = x.RequiresConfirmation,
-                requiresSudo = x.RequiresSudo ||
-                               (x.CommandTemplate != null &&
-                                x.CommandTemplate.RequiresSudo),
-                commandTemplateName = x.CommandTemplate == null
-                    ? null
-                    : x.CommandTemplate.Name,
-                requiresCommand = x.CommandTemplate != null &&
-                                  x.CommandTemplate.Name ==
-                                  ApplicationActionRunner.FreeCommandTemplateName
-            })
+            .Select(x => new ApplicationActionRow(
+                x.Id,
+                x.Label,
+                x.Order,
+                x.RequiresConfirmation,
+                x.RequiresSudo ||
+                (x.CommandTemplate != null && x.CommandTemplate.RequiresSudo),
+                x.CommandTemplate == null ? null : x.CommandTemplate.Name,
+                x.CommandTemplate != null &&
+                x.CommandTemplate.Name == ApplicationActionRunner.FreeCommandTemplateName))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_application_actions",
             new { serverApplicationId, q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new
-        {
-            applicationId = deployment.applicationId,
-            applicationName = deployment.applicationName,
-            items
-        }, JsonOptions);
+        return new ApplicationActionsResponse(
+            deployment.applicationId, deployment.applicationName, items);
     }
 
-    [McpServerTool(Name = "list_providers")]
+    [McpServerTool(Name = "list_providers", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the providers with their provider environments (id and name labels).")]
-    public static async Task<string> ListProviders(
+    public static async Task<ProvidersResponse> ListProviders(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on provider name")] string? q = null,
-        [Description("Maximum providers, 1-200")] int limit = 50)
+        [Description("Maximum providers, 1-200")] int limit = 50,
+        [Description("Providers to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.Providers.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -190,37 +184,36 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                environments = x.ProviderEnvironments
+            .Select(x => new ProviderRow(
+                x.Id,
+                x.Name,
+                x.ProviderEnvironments
                     .OrderBy(pe => pe.Id)
-                    .Select(pe => new
-                    {
-                        id = pe.Id,
-                        environmentDefinitionId = pe.EnvironmentDefinitionId,
-                        name = pe.EnvironmentDefinition!.Name
-                    })
-            })
+                    .Select(pe => new ProviderEnvironmentRow(
+                        pe.Id,
+                        pe.EnvironmentDefinitionId,
+                        pe.EnvironmentDefinition!.Name))
+                    .ToList()))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_providers", new { q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ProvidersResponse(items);
     }
 
-    [McpServerTool(Name = "get_server")]
+    [McpServerTool(Name = "get_server", ReadOnly = true, UseStructuredContent = true)]
     [Description("Get one server with sizing, OS, HA node, operator and deployments.")]
-    public static async Task<string> GetServer(
+    public static async Task<ServerDetailResponse> GetServer(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Server id")] int id)
     {
-        var json = await LoadServerJsonAsync(db, id, ct);
-        if (json is null)
+        var item = await LoadServerAsync(db, id, ct);
+        if (item is null)
         {
             await McpToolAudit.RecordAsync(audit, user, "get_server", "Error", new { id }, "not_found", ct,
                 serverId: id, targetType: "Server", targetId: id);
@@ -229,104 +222,110 @@ public static class InventoryTools
 
         await McpToolAudit.OkAsync(audit, user, "get_server", new { id }, ct,
             serverId: id, targetType: "Server", targetId: id);
-        return json;
+        return item;
     }
 
+    internal static async Task<ServerDetailResponse?> LoadServerAsync(
+        InfraOrgItDbContext db,
+        int id,
+        CancellationToken ct) =>
+        await db.Servers.AsNoTracking()
+            .Where(x => x.Id == id)
+            .Select(x => new ServerDetailResponse(
+                x.Id,
+                x.Name,
+                x.Hostname,
+                x.IpAddress,
+                x.PublicIpAddress,
+                x.CpuCores,
+                x.MemoryGb,
+                x.DiskGb,
+                x.OperatingSystem,
+                x.HaNode,
+                x.ManagedBy,
+                x.ProviderEnvironment!.Provider!.Name + " / " +
+                x.ProviderEnvironment!.EnvironmentDefinition!.Name,
+                x.ServerApplications.Select(sa => new ServerDeploymentRow(
+                    sa.Id,
+                    sa.ApplicationVersion!.Application!.Name,
+                    sa.ApplicationVersion.VersionNumber,
+                    sa.ExposedPort,
+                    sa.Runtime,
+                    sa.ContainerName,
+                    sa.HostPort,
+                    sa.HaRole)).ToList()))
+            .SingleOrDefaultAsync(ct);
+
+    /// <summary>
+    /// The text form of <see cref="LoadServerAsync"/>, used by the resource
+    /// templates: resources keep returning a JSON string.
+    /// </summary>
     internal static async Task<string?> LoadServerJsonAsync(
         InfraOrgItDbContext db,
         int id,
-        CancellationToken ct)
-    {
-        var item = await db.Servers.AsNoTracking()
+        CancellationToken ct) =>
+        await LoadServerAsync(db, id, ct) is { } item
+            ? JsonSerializer.Serialize(item, McpJson.Options)
+            : null;
+
+    internal static async Task<ApplicationDetailResponse?> LoadApplicationAsync(
+        InfraOrgItDbContext db,
+        int id,
+        CancellationToken ct) =>
+        await db.Applications.AsNoTracking()
             .Where(x => x.Id == id)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                hostname = x.Hostname,
-                ipAddress = x.IpAddress,
-                publicIpAddress = x.PublicIpAddress,
-                cpuCores = x.CpuCores,
-                memoryGb = x.MemoryGb,
-                diskGb = x.DiskGb,
-                operatingSystem = x.OperatingSystem,
-                haNode = x.HaNode,
-                managedBy = x.ManagedBy,
-                environment = x.ProviderEnvironment!.Provider!.Name + " / " +
-                              x.ProviderEnvironment!.EnvironmentDefinition!.Name,
-                deployments = x.ServerApplications.Select(sa => new
-                {
-                    id = sa.Id,
-                    application = sa.ApplicationVersion!.Application!.Name,
-                    version = sa.ApplicationVersion.VersionNumber,
-                    exposedPort = sa.ExposedPort,
-                    runTime = sa.Runtime,
-                    containerName = sa.ContainerName,
-                    hostPort = sa.HostPort,
-                    haRole = sa.HaRole
-                })
-            })
+            .Select(x => new ApplicationDetailResponse(
+                x.Id,
+                x.Name,
+                x.Description,
+                x.BasePath,
+                x.ListeningOnPort,
+                x.Type,
+                x.Versions
+                    .OrderByDescending(v => v.CreatedAt)
+                    .Select(v => new ApplicationVersionRow(
+                        v.Id,
+                        v.VersionNumber,
+                        v.CreatedAt))
+                    .ToList(),
+                x.Versions
+                    .SelectMany(v => v.ServerApplications)
+                    .Select(sa => new ApplicationDeploymentRow(
+                        sa.Id,
+                        sa.ServerId,
+                        sa.Server!.Name,
+                        sa.ApplicationVersion!.VersionNumber,
+                        sa.ExposedPort,
+                        sa.HostPort,
+                        sa.ContainerName))
+                    .ToList()))
             .SingleOrDefaultAsync(ct);
 
-        return item is null
-            ? null
-            : JsonSerializer.Serialize(item, JsonOptions);
-    }
-
+    /// <summary>
+    /// The text form of <see cref="LoadApplicationAsync"/>, used by the
+    /// resource templates.
+    /// </summary>
     internal static async Task<string?> LoadApplicationJsonAsync(
         InfraOrgItDbContext db,
         int id,
-        CancellationToken ct)
-    {
-        var item = await db.Applications.AsNoTracking()
-            .Where(x => x.Id == id)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                description = x.Description,
-                basePath = x.BasePath,
-                listeningOnPort = x.ListeningOnPort,
-                type = x.Type,
-                versions = x.Versions
-                    .OrderByDescending(v => v.CreatedAt)
-                    .Select(v => new
-                    {
-                        id = v.Id,
-                        versionNumber = v.VersionNumber,
-                        createdAt = v.CreatedAt
-                    }),
-                deployments = x.Versions
-                    .SelectMany(v => v.ServerApplications)
-                    .Select(sa => new
-                    {
-                        id = sa.Id,
-                        serverId = sa.ServerId,
-                        serverName = sa.Server!.Name,
-                        version = sa.ApplicationVersion!.VersionNumber,
-                        exposedPort = sa.ExposedPort,
-                        hostPort = sa.HostPort,
-                        containerName = sa.ContainerName
-                    })
-            })
-            .SingleOrDefaultAsync(ct);
+        CancellationToken ct) =>
+        await LoadApplicationAsync(db, id, ct) is { } item
+            ? JsonSerializer.Serialize(item, McpJson.Options)
+            : null;
 
-        return item is null
-            ? null
-            : JsonSerializer.Serialize(item, JsonOptions);
-    }
-
-    [McpServerTool(Name = "list_applications")]
+    [McpServerTool(Name = "list_applications", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the application catalog with type, base path, listening port and version count.")]
-    public static async Task<string> ListApplications(
+    public static async Task<ApplicationsResponse> ListApplications(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional text filter on application name")] string? q = null,
-        [Description("Maximum rows, 1-200")] int limit = 50)
+        [Description("Maximum rows, 1-200")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.Applications.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(q))
         {
@@ -336,34 +335,34 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Name)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                description = x.Description,
-                basePath = x.BasePath,
-                listeningOnPort = x.ListeningOnPort,
-                type = x.Type,
-                versionCount = x.Versions.Count
-            })
+            .Select(x => new ApplicationRow(
+                x.Id,
+                x.Name,
+                x.Description,
+                x.BasePath,
+                x.ListeningOnPort,
+                x.Type,
+                x.Versions.Count))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_applications", new { q, limit, count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ApplicationsResponse(items);
     }
 
-    [McpServerTool(Name = "get_application")]
+    [McpServerTool(Name = "get_application", ReadOnly = true, UseStructuredContent = true)]
     [Description("Get one application with its versions and deployments.")]
-    public static async Task<string> GetApplication(
+    public static async Task<ApplicationDetailResponse> GetApplication(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Application id")] int id)
     {
-        var json = await LoadApplicationJsonAsync(db, id, ct);
-        if (json is null)
+        var item = await LoadApplicationAsync(db, id, ct);
+        if (item is null)
         {
             await McpToolAudit.RecordAsync(audit, user, "get_application", "Error", new { id }, "not_found", ct,
                 targetType: "Application", targetId: id);
@@ -372,12 +371,12 @@ public static class InventoryTools
 
         await McpToolAudit.OkAsync(audit, user, "get_application", new { id }, ct,
             targetType: "Application", targetId: id);
-        return json;
+        return item;
     }
 
-    [McpServerTool(Name = "list_projects")]
+    [McpServerTool(Name = "list_projects", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the projects with their application count.")]
-    public static async Task<string> ListProjects(
+    public static async Task<ProjectsResponse> ListProjects(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
@@ -385,22 +384,20 @@ public static class InventoryTools
     {
         var items = await db.Projects.AsNoTracking()
             .OrderBy(x => x.Name)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                description = x.Description,
-                applicationCount = x.Applications.Count
-            })
+            .Select(x => new ProjectRow(
+                x.Id,
+                x.Name,
+                x.Description,
+                x.Applications.Count))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(audit, user, "list_projects", new { count = items.Count }, ct);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ProjectsResponse(items);
     }
 
-    [McpServerTool(Name = "get_project")]
+    [McpServerTool(Name = "get_project", ReadOnly = true, UseStructuredContent = true)]
     [Description("Get one project with its applications.")]
-    public static async Task<string> GetProject(
+    public static async Task<ProjectDetailResponse> GetProject(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
@@ -409,24 +406,21 @@ public static class InventoryTools
     {
         var item = await db.Projects.AsNoTracking()
             .Where(x => x.Id == id)
-            .Select(x => new
-            {
-                id = x.Id,
-                name = x.Name,
-                description = x.Description,
-                applications = x.Applications
+            .Select(x => new ProjectDetailResponse(
+                x.Id,
+                x.Name,
+                x.Description,
+                x.Applications
                     .OrderBy(a => a.Name)
-                    .Select(a => new
-                    {
-                        id = a.Id,
-                        name = a.Name,
-                        description = a.Description,
-                        basePath = a.BasePath,
-                        listeningOnPort = a.ListeningOnPort,
-                        type = a.Type,
-                        versionCount = a.Versions.Count
-                    })
-            })
+                    .Select(a => new ProjectApplicationRow(
+                        a.Id,
+                        a.Name,
+                        a.Description,
+                        a.BasePath,
+                        a.ListeningOnPort,
+                        a.Type,
+                        a.Versions.Count))
+                    .ToList()))
             .SingleOrDefaultAsync(ct);
 
         if (item is null)
@@ -438,21 +432,23 @@ public static class InventoryTools
 
         await McpToolAudit.OkAsync(audit, user, "get_project", new { id }, ct,
             targetType: "Project", targetId: id);
-        return JsonSerializer.Serialize(item, JsonOptions);
+        return item;
     }
 
-    [McpServerTool(Name = "list_deployments")]
+    [McpServerTool(Name = "list_deployments", ReadOnly = true, UseStructuredContent = true)]
     [Description("List application deployments, optionally filtered by application or server.")]
-    public static async Task<string> ListDeployments(
+    public static async Task<DeploymentsResponse> ListDeployments(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional application id")] int? applicationId = null,
         [Description("Optional server id")] int? serverId = null,
-        [Description("Maximum rows, 1-200")] int limit = 100)
+        [Description("Maximum rows, 1-200")] int limit = 100,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         var query = db.ServerApplications.AsNoTracking();
         if (applicationId is not null)
             query = query.Where(x => x.ApplicationVersion!.ApplicationId == applicationId);
@@ -461,23 +457,22 @@ public static class InventoryTools
 
         var items = await query
             .OrderBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                serverId = x.ServerId,
-                serverName = x.Server!.Name,
-                applicationId = x.ApplicationVersion!.ApplicationId,
-                application = x.ApplicationVersion!.Application!.Name,
-                version = x.ApplicationVersion.VersionNumber,
-                exposedPort = x.ExposedPort,
-                runTime = x.Runtime,
-                containerImage = x.ContainerImage,
-                containerName = x.ContainerName,
-                composeDirectory = x.ComposeDirectory,
-                hostPort = x.HostPort,
-                haRole = x.HaRole
-            })
+            .Select(x => new DeploymentRow(
+                x.Id,
+                x.ServerId,
+                x.Server!.Name,
+                x.ApplicationVersion!.ApplicationId,
+                x.ApplicationVersion!.Application!.Name,
+                x.ApplicationVersion.VersionNumber,
+                x.ExposedPort,
+                x.Runtime,
+                x.ContainerImage,
+                x.ContainerName,
+                x.ComposeDirectory,
+                x.HostPort,
+                x.HaRole))
             .ToListAsync(ct);
 
         var targetType = applicationId is not null
@@ -487,20 +482,22 @@ public static class InventoryTools
             new { applicationId, serverId, count = items.Count }, ct,
             serverId: serverId, targetType: targetType,
             targetId: applicationId ?? serverId);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new DeploymentsResponse(items);
     }
 
-    [McpServerTool(Name = "list_reachability_tests")]
+    [McpServerTool(Name = "list_reachability_tests", ReadOnly = true, UseStructuredContent = true)]
     [Description("List the configured reachability tests, optionally filtered by server, with the server name.")]
-    public static async Task<string> ListReachabilityTests(
+    public static async Task<ReachabilityTestsResponse> ListReachabilityTests(
         InfraOrgItDbContext db,
         IAuditService audit,
         ClaimsPrincipal user,
         CancellationToken ct,
         [Description("Optional server id")] int? serverId = null,
-        [Description("Maximum rows, 1-200")] int limit = 100)
+        [Description("Maximum rows, 1-200")] int limit = 100,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         limit = Math.Clamp(limit, 1, 200);
+        offset = Math.Max(offset, 0);
         if (serverId is not null &&
             !await db.Servers.AnyAsync(x => x.Id == serverId, ct))
         {
@@ -518,28 +515,27 @@ public static class InventoryTools
         var items = await query
             .OrderBy(x => x.Hostname)
             .ThenBy(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                serverId = x.ServerId,
-                serverName = x.Server == null ? null : x.Server.Name,
-                hostname = x.Hostname,
-                port = x.Port,
-                description = x.Description
-            })
+            .Select(x => new ReachabilityTestRow(
+                x.Id,
+                x.ServerId,
+                x.Server == null ? null : x.Server.Name,
+                x.Hostname,
+                x.Port,
+                x.Description))
             .ToListAsync(ct);
 
         await McpToolAudit.OkAsync(
             audit, user, "list_reachability_tests",
             new { serverId, limit, count = items.Count }, ct, serverId,
             serverId is null ? null : "Server", serverId);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ReachabilityTestsResponse(items);
     }
 
-    [McpServerTool(Name = "get_topology")]
+    [McpServerTool(Name = "get_topology", ReadOnly = true, UseStructuredContent = true)]
     [Description("Get the read-only topology model with providers, environments, servers, applications and proxy connections. Narrow it with the filters when the inventory is large.")]
-    public static async Task<string> GetTopology(
+    public static async Task<TopologyDto> GetTopology(
         TopologyService topology,
         IAuditService audit,
         ClaimsPrincipal user,
@@ -575,12 +571,12 @@ public static class InventoryTools
         }
 
         await McpToolAudit.OkAsync(audit, user, "get_topology", detail, ct);
-        return JsonSerializer.Serialize(model, JsonOptions);
+        return model;
     }
 
-    [McpServerTool(Name = "list_executions")]
+    [McpServerTool(Name = "list_executions", ReadOnly = true, UseStructuredContent = true)]
     [Description("List recent command executions with their output. Requires SystemAdmin.")]
-    public static async Task<string> ListExecutions(
+    public static async Task<ExecutionsResponse> ListExecutions(
         InfraOrgItDbContext db,
         IAuditService audit,
         EnvironmentAccessService access,
@@ -588,7 +584,8 @@ public static class InventoryTools
         CancellationToken ct,
         [Description("Optional server id")] int? serverId = null,
         [Description("Optional kind: Action, Reachability or Console")] string? kind = null,
-        [Description("Maximum rows, 1-100")] int limit = 50)
+        [Description("Maximum rows, 1-100")] int limit = 50,
+        [Description("Rows to skip, default 0")] int offset = 0)
     {
         try
         {
@@ -604,6 +601,7 @@ public static class InventoryTools
         }
 
         limit = Math.Clamp(limit, 1, 100);
+        offset = Math.Max(offset, 0);
         var query = db.CommandExecutions.AsNoTracking();
         if (serverId is not null)
             query = query.Where(x => x.ServerId == serverId);
@@ -616,35 +614,25 @@ public static class InventoryTools
         var rows = await query
             .OrderByDescending(x => x.StartedAt)
             .ThenByDescending(x => x.Id)
+            .Skip(offset)
             .Take(limit)
-            .Select(x => new
-            {
-                id = x.Id,
-                username = x.Username,
-                serverId = x.ServerId,
-                serverName = x.ServerName,
-                kind = x.Kind,
-                label = x.Label,
-                exitCode = x.ExitCode,
-                output = x.Output,
-                startedAt = x.StartedAt,
-                endedAt = x.EndedAt
-            })
+            .Select(x => new ExecutionRow(
+                x.Id,
+                x.Username,
+                x.ServerId,
+                x.ServerName,
+                x.Kind,
+                x.Label,
+                x.ExitCode,
+                x.Output,
+                x.StartedAt,
+                x.EndedAt))
             .ToListAsync(ct);
 
         var items = rows
-            .Select(x => new
+            .Select(x => x with
             {
-                x.id,
-                x.username,
-                x.serverId,
-                x.serverName,
-                x.kind,
-                x.label,
-                x.exitCode,
-                output = x.output.Length > 4000 ? x.output[..4000] : x.output,
-                x.startedAt,
-                x.endedAt
+                Output = x.Output.Length > 4000 ? x.Output[..4000] : x.Output
             })
             .ToList();
 
@@ -652,6 +640,6 @@ public static class InventoryTools
             audit, user, "list_executions",
             new { serverId, kind, limit, count = items.Count }, ct, serverId,
             serverId is null ? null : "Server", serverId);
-        return JsonSerializer.Serialize(new { items }, JsonOptions);
+        return new ExecutionsResponse(items);
     }
 }
