@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
@@ -92,6 +93,34 @@ public sealed class HaproxyDataPlaneTests
         var conflictVersion = await CurrentVersionAsync(client);
         await Assert.ThrowsAsync<ApiException>(() =>
             client.ApplyConfigAsync(conflict, CancellationToken.None, conflictVersion));
+    }
+
+
+    [HaproxyLiveFact]
+    public async Task Client_previews_a_route_without_changing_the_version()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var before = await client.ReadConfigurationAsync(CancellationToken.None);
+        var host = $"preview-{Guid.NewGuid():N}.example";
+        var preview = await client.PreviewConfigAsync(
+            new HaproxyConfigInput(
+                "fe_onestep_https", false, null, null,
+                "be_onestep_portal", false, null, null, null, null, host, "/"),
+            CancellationToken.None,
+            await CurrentVersionAsync(client));
+
+        Assert.Contains(host, preview.AfterRaw);
+        var after = await client.ReadConfigurationAsync(CancellationToken.None);
+        Assert.Equal(before.ConfigurationVersion, after.ConfigurationVersion);
+        Assert.DoesNotContain(host, after.Raw);
     }
 
     [HaproxyLiveFact]

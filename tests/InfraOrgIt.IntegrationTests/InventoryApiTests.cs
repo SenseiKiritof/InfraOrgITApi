@@ -1735,6 +1735,165 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
 
+
+
+    [Fact]
+    public async Task Haproxy_change_plan_rbac_expiry_creator_and_double_apply()
+    {
+        using var system = await ClientForAsync("hap.plan.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.plan.admin");
+        using var operatorUser = await ClientForAsync("hap.plan.operator");
+        using var none = await ClientForAsync("hap.plan.none");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.plan.admin", "ServerAdmin", admin);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.plan.operator", "ServerOperator", operatorUser);
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "plan-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        using (var hidden = await SendAsync(none, HttpMethod.Post,
+                   $"/api/haproxy/instances/{instanceId}/changes/preview", new { }))
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        using (var forbidden = await SendAsync(operatorUser, HttpMethod.Post,
+                   $"/api/haproxy/instances/{instanceId}/changes/preview", new { }))
+            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using (var noVersion = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/instances/{instanceId}/changes/preview", new { }))
+            Assert.Equal(HttpStatusCode.BadRequest, noVersion.StatusCode);
+
+        int otherPlan;
+        int expiredPlan;
+        int appliedPlan;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var encrypted = cipher.Encrypt("{}");
+            HaproxyChangePlan Plan(string createdBy, DateTime expires,
+                string status) => new()
+            {
+                HaproxyInstanceId = instanceId,
+                CreatedBy = createdBy,
+                ExpiresAt = expires,
+                BaseVersion = 1,
+                InputCiphertext = encrypted.Ciphertext,
+                InputKeyVersion = encrypted.KeyVersion,
+                Status = status
+            };
+            var other = Plan("other-user", DateTime.UtcNow.AddMinutes(5), "Pending");
+            var expired = Plan("hap.plan.admin", DateTime.UtcNow.AddMinutes(-1), "Pending");
+            var applied = Plan("hap.plan.admin", DateTime.UtcNow.AddMinutes(5), "Applied");
+            applied.AppliedAt = DateTime.UtcNow;
+            db.HaproxyChangePlans.AddRange(other, expired, applied);
+            await db.SaveChangesAsync();
+            otherPlan = other.Id;
+            expiredPlan = expired.Id;
+            appliedPlan = applied.Id;
+        }
+
+        using (var other = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/changes/{otherPlan}/apply", new { }))
+            Assert.Equal(HttpStatusCode.Forbidden, other.StatusCode);
+        using (var expired = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/changes/{expiredPlan}/apply", new { }))
+            Assert.Equal(HttpStatusCode.Conflict, expired.StatusCode);
+        using (var applied = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/changes/{appliedPlan}/apply", new { }))
+            Assert.Equal(HttpStatusCode.Conflict, applied.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_snapshots_rbac_and_version_order()
+    {
+        using var system = await ClientForAsync("hap.snap.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.snap.admin");
+        using var operatorUser = await ClientForAsync("hap.snap.operator");
+        using var none = await ClientForAsync("hap.snap.none");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.snap.admin", "ServerAdmin", admin);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.snap.operator", "ServerOperator", operatorUser);
+
+        int instanceId;
+        int snapshotId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "snapshot-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            var raw = cipher.Encrypt("global\n");
+            var snapshot = new HaproxyConfigSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                CreatedBy = "test",
+                ConfigurationVersion = 1,
+                RawCiphertext = raw.Ciphertext,
+                RawKeyVersion = raw.KeyVersion,
+                Reason = "Test"
+            };
+            db.HaproxyConfigSnapshots.Add(snapshot);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+            snapshotId = snapshot.Id;
+        }
+
+        using (var hidden = await SendAsync(none, HttpMethod.Get,
+                   $"/api/haproxy/snapshots?instanceId={instanceId}"))
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+
+        using (var listed = await SendAsync(admin, HttpMethod.Get,
+                   $"/api/haproxy/snapshots?instanceId={instanceId}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, listed.StatusCode);
+            var items = await ReadAsync(listed);
+            Assert.Single(items.EnumerateArray());
+            Assert.False(items.EnumerateArray().First()
+                .TryGetProperty("raw", out _));
+        }
+
+        using (var noVersion = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/snapshots/{snapshotId}/rollback"))
+            Assert.Equal(HttpStatusCode.BadRequest, noVersion.StatusCode);
+
+        using (var forbidden = await SendAsync(operatorUser, HttpMethod.Post,
+                   $"/api/haproxy/snapshots/{snapshotId}/rollback"))
+            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+    }
+
     [Fact]
     public async Task Haproxy_certificate_adoption_stores_only_public_certificate()
     {
