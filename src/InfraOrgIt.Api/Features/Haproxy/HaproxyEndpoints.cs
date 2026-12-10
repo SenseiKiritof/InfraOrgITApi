@@ -36,6 +36,8 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/clusters/{id:int}", DeleteClusterAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/clusters/{id:int}/status", ClusterStatusAsync)
+            .RequireRateLimiting("haproxy-action");
         group.MapPost("/instances", CreateAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/instances/{id:int}", DeleteAsync)
@@ -173,6 +175,9 @@ public static class HaproxyEndpoints
                 x.ServerApplicationId,
                 x.ClusterId,
                 x.Cluster != null ? x.Cluster.Name : null,
+                x.ServerApplication != null
+                    ? x.ServerApplication.HaRole
+                    : null,
                 x.Name,
                 x.BaseUrl,
                 x.Transport,
@@ -346,6 +351,86 @@ public static class HaproxyEndpoints
             ? mode
             : throw Guard.Unprocessable(
                 "Mode ammesso: active-active, active-passive.");
+    }
+
+    /// <summary>
+    /// Runtime action on every node of a cluster. The default target is the
+    /// active node (the only HaRole=Primary), otherwise the caller picks one.
+    /// Each node reports its own outcome; a node that fails does not stop the
+    /// others because these actions are per node.
+    /// </summary>
+    private static async Task<IResult> ClusterStatusAsync(
+        int id,
+        HaproxyClusterActionInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyServerActionRunner runner,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var cluster = await db.HaproxyClusters.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Cluster HAProxy", id);
+        await access.RequireOperatorAsync(
+            user, [cluster.ProviderEnvironmentId], ct);
+        var nodes = await LoadClusterNodesAsync(db, id, ct);
+        if (nodes.Count == 0)
+            throw Guard.Unprocessable("Il cluster non ha nodi configurati.");
+        var active = nodes.Count(x => string.Equals(
+            x.ServerApplication?.HaRole, "Primary",
+            StringComparison.OrdinalIgnoreCase)) == 1
+            ? nodes.Single(x => string.Equals(
+                x.ServerApplication?.HaRole, "Primary",
+                StringComparison.OrdinalIgnoreCase))
+            : null;
+        var targets = input.InstanceId is int requested
+            ? nodes.Where(x => x.Id == requested).ToList()
+            : active is not null ? [active] : [];
+        if (targets.Count == 0)
+            throw new ApiException(StatusCodes.Status400BadRequest,
+                "cluster_node_required",
+                input.InstanceId is int
+                    ? "Il nodo indicato non appartiene al cluster."
+                    : "Scegliere il nodo: il cluster non ha un nodo attivo univoco.");
+
+        var results = new List<HaproxyClusterActionNodeDto>();
+        foreach (var node in targets)
+        {
+            try
+            {
+                await runner.ExecuteAsync(user, node.Id, input.Backend,
+                    input.Server, input.Action, ct);
+                results.Add(new HaproxyClusterActionNodeDto(
+                    node.Id, node.Name, true, null));
+            }
+            catch (Exception exception) when (exception is not
+                OperationCanceledException)
+            {
+                results.Add(new HaproxyClusterActionNodeDto(
+                    node.Id, node.Name, false,
+                    Trim(exception.Message, 300)));
+            }
+        }
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.cluster.status", "HaproxyCluster", id,
+            detail: new
+            {
+                backend = input.Backend,
+                server = input.Server,
+                action = input.Action,
+                nodes = results.Select(x => new
+                {
+                    x.InstanceId, x.InstanceName, x.Succeeded
+                }).ToList()
+            }), ct);
+        if (results.All(x => !x.Succeeded))
+            throw new ApiException(StatusCodes.Status502BadGateway,
+                "cluster_action_failed",
+                "Azione non riuscita su nessun nodo: " +
+                string.Join("; ", results.Select(x => $"{x.InstanceName}: {x.Error}")));
+        return Results.Ok(new HaproxyClusterActionDto(
+            id, active?.Id, results));
     }
 
     private static async Task<IResult> UpdateAsync(
@@ -3293,6 +3378,75 @@ public static class HaproxyEndpoints
     }
 
     /// <summary>
+    /// Read-only pre-flight repeated right before the first write: every node
+    /// must be reachable, still on the version recorded by its child plan, and
+    /// must accept the change. Any failure aborts the whole apply before a
+    /// single node is written.
+    /// </summary>
+    private static async Task PreflightClusterAsync(
+        List<(HaproxyChangePlan Plan, HaproxyInstance Instance)> targets,
+        HaproxyClientFactory clients,
+        CredentialCipher cipher,
+        CancellationToken ct)
+    {
+        var failures = new List<string>();
+        var drifted = new List<string>();
+        foreach (var (plan, node) in targets)
+        {
+            if (node.Server is null)
+            {
+                failures.Add($"{node.Name}: server non configurato");
+                continue;
+            }
+            try
+            {
+                var input = await ReadPlanInputAsync(plan, cipher);
+                await using var client = await clients.CreateAsync(
+                    node, node.Server, ct);
+                var current = await client.GetRawConfigurationAsync(ct);
+                if (current.ConfigurationVersion != plan.BaseVersion)
+                {
+                    drifted.Add($"{node.Name}: attesa {plan.BaseVersion}, " +
+                                $"trovata {current.ConfigurationVersion}");
+                    continue;
+                }
+                await client.PreviewConfigAsync(input, ct,
+                    current.ConfigurationVersion ?? 0);
+            }
+            catch (ApiException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                failures.Add($"{node.Name}: {Trim(exception.Message, 200)}");
+            }
+        }
+        if (drifted.Count > 0)
+            throw new ApiException(StatusCodes.Status409Conflict,
+                "configuration_drift",
+                "La configurazione HAProxy è cambiata su: " +
+                string.Join("; ", drifted) +
+                ". Ricaricare e ripetere l'anteprima.");
+        if (failures.Count > 0)
+            throw new ApiException(StatusCodes.Status409Conflict,
+                "cluster_preflight_failed",
+                "Pre-flight del cluster fallito: " + string.Join("; ", failures));
+    }
+
+    private static async Task<HaproxyConfigInput> ReadPlanInputAsync(
+        HaproxyChangePlan plan, CredentialCipher cipher)
+    {
+        if (plan.InputKeyVersion is not int keyVersion)
+            throw new ApiException(StatusCodes.Status409Conflict, "plan_invalid",
+                "Il piano non ha una versione di chiave valida.");
+        var json = cipher.Decrypt(plan.InputCiphertext, keyVersion);
+        return JsonSerializer.Deserialize<HaproxyConfigInput>(json)
+            ?? throw new ApiException(StatusCodes.Status409Conflict,
+                "plan_invalid", "Input del piano non valido.");
+    }
+
+    /// <summary>
     /// Applies a cluster parent plan: lock per cluster, pre-flight drift on
     /// every node, canary first with health check, then the remaining nodes
     /// sequentially. Stops at the first failure and rolls back only the nodes
@@ -3330,11 +3484,18 @@ public static class HaproxyEndpoints
             var canary = ResolveCanary(input.CanaryInstanceId, nodes, byInstance);
             var timeout = input.HealthCheckTimeoutSeconds ?? 30;
             if (timeout is < 5 or > 300)
-                throw Guard.Unprocessable(
-                    "healthCheckTimeoutSeconds deve essere tra 5 e 300.");
+                throw new ApiException(StatusCodes.Status400BadRequest,
+                    "invalid_health_check_timeout",
+                    "healthCheckTimeoutSeconds deve essere tra 5 e 300 secondi.");
 
             var ordered = new List<HaproxyInstance> { canary };
             ordered.AddRange(nodes.Where(x => x.Id != canary.Id));
+
+            // Pre-flight ripetuto prima della prima scrittura: nessun nodo viene
+            // toccato se uno non risponde, è in drift o rifiuta il cambiamento.
+            await PreflightClusterAsync(
+                ordered.Select(node => (byInstance[node.Id], node)).ToList(),
+                clients, cipher, ct);
 
             var applied = new List<(HaproxyChangePlan Plan,
                 HaproxyInstance Instance, int SnapshotId)>();
@@ -4075,6 +4236,7 @@ public static class HaproxyEndpoints
             instance.ServerApplicationId,
             instance.ClusterId,
             instance.Cluster?.Name,
+            instance.ServerApplication?.HaRole,
             instance.Name,
             instance.BaseUrl,
             instance.Transport,
@@ -4199,6 +4361,8 @@ public sealed record HaproxyInstanceDto(
     int? ServerApplicationId,
     int? ClusterId,
     string? ClusterName,
+    /// <summary>HaRole of the linked ServerApplication: Primary or Secondary.</summary>
+    string? HaRole,
     string Name,
     string BaseUrl,
     string Transport,
@@ -4395,6 +4559,24 @@ public sealed record HaproxyCertificateDto(
     DateTime CollectedAt,
     bool Expiring30,
     bool Expiring7);
+
+/// <summary>One runtime action applied to every node of a cluster.</summary>
+public sealed record HaproxyClusterActionInput(
+    string Backend,
+    string Server,
+    string Action,
+    int? InstanceId);
+
+public sealed record HaproxyClusterActionNodeDto(
+    int InstanceId,
+    string InstanceName,
+    bool Succeeded,
+    string? Error);
+
+public sealed record HaproxyClusterActionDto(
+    int ClusterId,
+    int? ActiveInstanceId,
+    IReadOnlyList<HaproxyClusterActionNodeDto> Nodes);
 
 public sealed record HaproxyClusterDto(
     int Id,

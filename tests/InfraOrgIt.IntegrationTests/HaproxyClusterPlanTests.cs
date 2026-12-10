@@ -113,6 +113,94 @@ public sealed class HaproxyClusterPlanTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Health_check_timeout_outside_the_range_is_rejected()
+    {
+        var seeded = await SeedClusterAsync("timeout");
+        using var manager = await ClientForAsync("cluster.timeout.manager",
+            seeded.ProviderEnvironmentId);
+        var planId = await SeedParentPlanAsync(seeded, "cluster.timeout.manager");
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/changes/{planId}/apply?healthCheckTimeoutSeconds=1");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("invalid_health_check_timeout",
+            await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Canary_outside_the_cluster_is_rejected()
+    {
+        var seeded = await SeedClusterAsync("outsider");
+        using var manager = await ClientForAsync("cluster.outsider.manager",
+            seeded.ProviderEnvironmentId);
+        var planId = await SeedParentPlanAsync(seeded, "cluster.outsider.manager");
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/changes/{planId}/apply?canaryInstanceId=999999");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("canary_required",
+            await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Unreachable_node_aborts_the_apply_before_any_write()
+    {
+        var seeded = await SeedClusterAsync("unreachable");
+        using var manager = await ClientForAsync("cluster.unreachable.manager",
+            seeded.ProviderEnvironmentId);
+        var planId = await SeedParentPlanAsync(seeded,
+            "cluster.unreachable.manager");
+
+        // I nodi puntano a 127.0.0.1:5555 dove non risponde nessuna Data Plane
+        // API, quindi il preflight deve fermare l'apply senza scrivere.
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/changes/{planId}/apply");
+        Assert.True(
+            response.StatusCode is HttpStatusCode.Conflict
+                or HttpStatusCode.BadGateway,
+            $"atteso 409/502, ricevuto {(int)response.StatusCode}");
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var children = await db.HaproxyChangePlans
+            .Where(x => x.ParentPlanId == planId).ToListAsync();
+        Assert.All(children, x => Assert.NotEqual("Applied", x.NodeState));
+    }
+
+    [Fact]
+    public async Task Cluster_action_without_a_unique_active_node_requires_one()
+    {
+        var seeded = await SeedClusterAsync("bulk", primaryRoles: false);
+        using var manager = await ClientForAsync("cluster.bulk.manager",
+            seeded.ProviderEnvironmentId);
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/clusters/{seeded.ClusterId}/status",
+            new { backend = "be", server = "srv", action = "ready" });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("cluster_node_required",
+            await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Cluster_action_on_a_node_outside_the_cluster_is_rejected()
+    {
+        var seeded = await SeedClusterAsync("bulknode");
+        using var manager = await ClientForAsync("cluster.bulknode.manager",
+            seeded.ProviderEnvironmentId);
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/clusters/{seeded.ClusterId}/status",
+            new
+            {
+                backend = "be", server = "srv", action = "ready",
+                instanceId = 999999
+            });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("cluster_node_required",
+            await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
     public async Task Cluster_list_exposes_divergence_after_a_failed_rollback()
     {
         var seeded = await SeedClusterAsync("divergent");
