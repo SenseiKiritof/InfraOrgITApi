@@ -257,7 +257,9 @@ builder.Services.AddScoped<ApiTokenService>();
 builder.Services
     .AddMcpServer()
     .WithHttpTransport(options => options.Stateless = true)
-    .WithToolsFromAssembly()
+    .WithToolsFromAssembly(
+        toolAssembly: typeof(InfraOrgIt.Api.Features.Mcp.InventoryTools).Assembly,
+        serializerOptions: InfraOrgIt.Api.Features.Mcp.McpJson.Options)
     .WithResourcesFromAssembly()
     .WithPromptsFromAssembly();
 builder.Services.AddSingleton<ConsoleSessionRegistry>();

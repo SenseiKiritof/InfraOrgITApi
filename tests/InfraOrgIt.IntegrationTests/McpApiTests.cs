@@ -108,6 +108,50 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Contains("list_executions", toolNames);
         Assert.Contains("list_server_actions", toolNames);
         Assert.Contains("list_application_actions", toolNames);
+        var readTools = new[]
+        {
+            "list_servers", "list_server_actions", "list_application_actions",
+            "list_providers", "get_server", "list_applications",
+            "get_application", "list_projects", "get_project",
+            "list_deployments", "list_reachability_tests", "get_topology",
+            "list_executions", "list_haproxy_instances", "list_haproxy_routes",
+            "list_haproxy_servers", "get_haproxy_metrics",
+            "list_haproxy_certificates"
+        };
+        var actionTools = new[]
+        {
+            "run_application_action", "run_server_action",
+            "set_haproxy_server_state", "run_reachability_tests",
+            "get_mcp_agent", "request_mcp_permission"
+        };
+        var annotations = tools.GetProperty("result").GetProperty("tools")
+            .EnumerateArray()
+            .ToDictionary(
+                x => x.GetProperty("name").GetString()!,
+                x => x.GetProperty("annotations"));
+        foreach (var name in readTools)
+        {
+            Assert.True(annotations[name].GetProperty("readOnlyHint").GetBoolean(),
+                $"{name} deve essere read-only");
+            Assert.False(annotations[name].TryGetProperty("destructiveHint", out _),
+                $"{name} non deve dichiarare destructiveHint");
+        }
+        foreach (var name in actionTools)
+        {
+            Assert.False(annotations[name].GetProperty("readOnlyHint").GetBoolean(),
+                $"{name} non deve essere read-only");
+            Assert.True(annotations[name].TryGetProperty("destructiveHint", out _),
+                $"{name} deve dichiarare destructiveHint o false esplicito");
+        }
+        foreach (var name in new[] { "run_application_action", "run_server_action",
+                     "set_haproxy_server_state" })
+            Assert.True(annotations[name].GetProperty("destructiveHint").GetBoolean(),
+                $"{name} deve essere destructive");
+        foreach (var name in new[] { "get_mcp_agent", "request_mcp_permission",
+                     "run_reachability_tests" })
+            Assert.False(annotations[name].GetProperty("destructiveHint").GetBoolean(),
+                $"{name} non deve essere destructive");
+
         Assert.Contains("run_server_action", toolNames);
         Assert.Contains("set_haproxy_server_state", toolNames);
         Assert.Contains("list_haproxy_certificates", toolNames);
@@ -1662,6 +1706,60 @@ public sealed class McpApiTests : IAsyncLifetime
         var response = await SendAsync(session, HttpMethod.Post,
             $"/api/mcp/agents/{agentId}/approve", new { permissions });
         return await ReadAsync(response);
+    }
+
+    [Fact]
+    public async Task Mcp_read_token_cannot_run_the_server_action()
+    {
+        var seeded = await SeedServerAsync();
+        using var session = await SessionClientAsync("mcp.readonly.actions");
+        var created = await SendAsync(session, HttpMethod.Post, "/api/api-tokens",
+            new { name = "read only", scopes = "mcp:read" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        var actionId = await SeedServerActionAsync();
+        var denied = await CallTool(mcp, "run_server_action",
+            new { serverId = seeded.Id, actionId, confirm = true });
+        Assert.True(denied.GetProperty("isError").GetBoolean());
+        Assert.Contains("mcp:operate", ToolErrorText(denied));
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var audit = await db.AuditEvents
+            .Where(x => x.Action == "run_server_action")
+            .OrderByDescending(x => x.Id)
+            .FirstAsync();
+        Assert.Equal("Denied", audit.Outcome);
+        Assert.Equal("missing_scope", audit.ErrorCode);
+        Assert.Equal(0, await db.CommandExecutions.CountAsync(x => x.Kind == "Action"));
+    }
+
+    private async Task<int> SeedServerActionAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var template = new CommandTemplate
+        {
+            Name = "Readonly probe",
+            Description = "",
+            Script = "uptime",
+            RequiresSudo = false
+        };
+        db.CommandTemplates.Add(template);
+        await db.SaveChangesAsync();
+        var action = new ServerAction
+        {
+            Label = "Readonly probe",
+            Order = 0,
+            CommandTemplateId = template.Id,
+            ParameterValuesJson = "{}",
+            RequiresConfirmation = false,
+            RequiresSudo = false
+        };
+        db.ServerActions.Add(action);
+        await db.SaveChangesAsync();
+        return action.Id;
     }
 
     private static string ToolErrorText(JsonElement result) =>
