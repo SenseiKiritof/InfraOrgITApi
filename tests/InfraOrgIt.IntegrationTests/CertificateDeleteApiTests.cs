@@ -403,5 +403,18 @@ public sealed class CertificateDeleteApiTests : IAsyncLifetime
             await db.SaveChangesAsync(ct);
             return deployment;
         }
+
+        /// <summary>Records the call so a test can assert the removal happened.</summary>
+        public List<(int InstanceId, string StorageName)> Removals { get; } = [];
+
+        public Task RemoveFromStorageAsync(
+            int haproxyInstanceId,
+            string storageName,
+            ClaimsPrincipal user,
+            CancellationToken ct)
+        {
+            Removals.Add((haproxyInstanceId, storageName));
+            return Task.CompletedTask;
+        }
     }
 }

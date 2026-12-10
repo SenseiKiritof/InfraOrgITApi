@@ -324,6 +324,7 @@ builder.Services.AddScoped<AcmeOrderService>();
 builder.Services.AddScoped<ICertificateProbe, CertificateProbe>();
 builder.Services.AddScoped<CertificateInventoryService>();
 builder.Services.AddScoped<ICertificateDeploymentExecutor, CertificateDeploymentService>();
+builder.Services.AddScoped<CertificateImportService>();
 builder.Services.AddSingleton<CertificateKeyCipher>();
 builder.Services.AddSingleton<CertificateRefreshRunner>();
 builder.Services.AddHostedService<CertificateProbeService>();
