@@ -231,6 +231,7 @@ builder.Services.AddOptions<AuditRetentionOptions>()
     .Validate(o => o.RetentionDays is >= 1 and <= 3650, "Audit:RetentionDays tra 1 e 3650.")
     .ValidateOnStart();
 builder.Services.AddHostedService<AuditRetentionService>();
+builder.Services.AddHostedService<HaproxyRetentionService>();
 builder.Services.AddOptions<AuditAnchorOptions>()
     .Bind(builder.Configuration.GetSection(AuditAnchorOptions.SectionName))
     .Validate(o => o.IntervalMinutes is >= 1 and <= 1440,
