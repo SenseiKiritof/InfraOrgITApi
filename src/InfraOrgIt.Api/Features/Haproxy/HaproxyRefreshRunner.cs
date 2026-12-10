@@ -129,6 +129,19 @@ public sealed class HaproxyRefreshRunner(
             instance.DiscoveryStatus = "Ready";
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            // Fuori transazione: il binding propone soltanto, un errore qui non
+            // deve invalidare il refresh appena riuscito.
+            try
+            {
+                await new HaproxyRouteBindingService(db)
+                    .ReconcileAsync(instanceId, now, ct);
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception,
+                    "Binding delle rotte HAProxy non riuscito per l'istanza {InstanceId}",
+                    instanceId);
+            }
             return new HaproxyRefreshOutcome(
                 result.Routes.Count, result.Servers.Count,
                 result.Certificates.Count, now);

@@ -38,6 +38,10 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapPost("/clusters/{id:int}/status", ClusterStatusAsync)
             .RequireRateLimiting("haproxy-action");
+        group.MapGet("/bindings", ListBindingsAsync)
+            .RequireRateLimiting("haproxy-read");
+        group.MapPut("/bindings/{bindingId:int}", DecideBindingAsync)
+            .RequireRateLimiting("haproxy-apply");
         group.MapPost("/instances", CreateAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/instances/{id:int}", DeleteAsync)
@@ -351,6 +355,83 @@ public static class HaproxyEndpoints
             ? mode
             : throw Guard.Unprocessable(
                 "Mode ammesso: active-active, active-passive.");
+    }
+
+    /// <summary>
+    /// Proposed and decided route bindings, for the operator's environments.
+    /// </summary>
+    private static async Task<IResult> ListBindingsAsync(
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var info = await access.GetAsync(user, ct);
+        var ids = info.OperatorEnvironmentIds.ToList();
+        if (ids.Count == 0)
+            return Results.Ok(Array.Empty<HaproxyRouteBindingDto>());
+        var rows = await db.HaproxyRouteBindings.AsNoTracking()
+            .Where(x => ids.Contains(
+                x.HaproxyInstance!.Server!.ProviderEnvironmentId))
+            .OrderBy(x => x.Status).ThenBy(x => x.Id)
+            .Select(x => new HaproxyRouteBindingDto(
+                x.Id,
+                x.HaproxyInstanceId,
+                x.HaproxyInstance!.Name,
+                x.HaproxyRouteSnapshotId,
+                x.HaproxyRouteSnapshot!.Host,
+                x.HaproxyRouteSnapshot.Path,
+                x.HaproxyRouteSnapshot.Backend,
+                x.ProxyRouteId,
+                x.ProxyRoute != null ? x.ProxyRoute.Route : null,
+                x.ProxyRoute != null ? x.ProxyRoute.VirtualHost : null,
+                x.ProxyRoute != null && x.ProxyRoute.TargetServerApplicationId != null
+                    ? x.ProxyRoute.TargetServerApplication!.ApplicationVersion!.ApplicationId
+                    : null,
+                x.Status,
+                x.DecidedBy,
+                x.DecidedAt))
+            .ToListAsync(ct);
+        return Results.Ok(rows);
+    }
+
+    /// <summary>Confirms or ignores a suggested binding.</summary>
+    private static async Task<IResult> DecideBindingAsync(
+        int bindingId,
+        HaproxyRouteBindingInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var binding = await db.HaproxyRouteBindings
+            .Include(x => x.HaproxyInstance).ThenInclude(x => x!.Server)
+            .SingleOrDefaultAsync(x => x.Id == bindingId, ct)
+            ?? throw Guard.NotFound("Binding HAProxy", bindingId);
+        await access.RequireAdminAsync(
+            user, [binding.HaproxyInstance!.Server!.ProviderEnvironmentId], ct);
+        var status = input.Status?.Trim() ?? "";
+        if (status is not ("Confirmed" or "Ignored"))
+            throw Guard.Unprocessable("Stato ammesso: Confirmed, Ignored.");
+        if (status == "Confirmed" && input.ProxyRouteId is null &&
+            binding.ProxyRouteId is null)
+            throw Guard.Unprocessable(
+                "Confermare un binding richiede la rotta di inventario.");
+        if (input.ProxyRouteId is int routeId)
+        {
+            var exists = await db.ProxyRoutes.AnyAsync(x => x.Id == routeId, ct);
+            if (!exists) throw Guard.NotFound("Rotta proxy", routeId);
+            binding.ProxyRouteId = routeId;
+        }
+        binding.Status = status;
+        binding.DecidedBy = user.Identity?.Name;
+        binding.DecidedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.route-binding", "HaproxyRouteBinding", bindingId,
+            detail: new { status, binding.ProxyRouteId }), ct);
+        return Results.NoContent();
     }
 
     /// <summary>
@@ -4559,6 +4640,26 @@ public sealed record HaproxyCertificateDto(
     DateTime CollectedAt,
     bool Expiring30,
     bool Expiring7);
+
+/// <summary>A proposed or decided link between a HAProxy route and the inventory.</summary>
+public sealed record HaproxyRouteBindingDto(
+    int Id,
+    int HaproxyInstanceId,
+    string InstanceName,
+    int HaproxyRouteSnapshotId,
+    string Host,
+    string Path,
+    string Backend,
+    int? ProxyRouteId,
+    string? ProxyRouteRoute,
+    string? ProxyRouteVirtualHost,
+    int? ApplicationId,
+    string Status,
+    string? DecidedBy,
+    DateTime? DecidedAt);
+
+/// <summary>Admin decision on a suggested binding.</summary>
+public sealed record HaproxyRouteBindingInput(string Status, int? ProxyRouteId);
 
 /// <summary>One runtime action applied to every node of a cluster.</summary>
 public sealed record HaproxyClusterActionInput(
