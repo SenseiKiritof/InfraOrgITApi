@@ -29,6 +29,8 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<HaproxyMetricSample> HaproxyMetricSamples => Set<HaproxyMetricSample>();
     public DbSet<HaproxyProcessMetricSample> HaproxyProcessMetricSamples => Set<HaproxyProcessMetricSample>();
     public DbSet<HaproxyProtocolMetricSample> HaproxyProtocolMetricSamples => Set<HaproxyProtocolMetricSample>();
+    public DbSet<HaproxyConfigSnapshot> HaproxyConfigSnapshots => Set<HaproxyConfigSnapshot>();
+    public DbSet<HaproxyChangePlan> HaproxyChangePlans => Set<HaproxyChangePlan>();
     public DbSet<Certificate> Certificates => Set<Certificate>();
     public DbSet<CertificateVersion> CertificateVersions => Set<CertificateVersion>();
     public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
@@ -229,6 +231,32 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => new { x.SourceServerApplicationId, x.Url }).IsUnique();
             e.HasOne(x => x.SourceServerApplication).WithMany()
                 .HasForeignKey(x => x.SourceServerApplicationId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<HaproxyConfigSnapshot>(e =>
+        {
+            e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.Property(x => x.Reason).HasMaxLength(200);
+            e.Property(x => x.RawCiphertext).IsRequired();
+            e.HasIndex(x => new { x.HaproxyInstanceId, x.CreatedAt });
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<HaproxyChangePlan>(e =>
+        {
+            e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.Property(x => x.Status).HasMaxLength(20);
+            e.Property(x => x.LastError).HasMaxLength(500);
+            e.Property(x => x.InputCiphertext).IsRequired();
+            e.HasIndex(x => new { x.HaproxyInstanceId, x.ExpiresAt });
+            e.ToTable(t => t.HasCheckConstraint(
+                "CK_HaproxyChangePlans_Status",
+                "`Status` IN ('Pending','Applied','Error','Expired')"));
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<HaproxyInstance>(e =>

@@ -173,7 +173,11 @@ public sealed record HaproxyRouteKey(
 public sealed record HaproxyRouteUpdateRequest(
     HaproxyRouteKey Key, HaproxyRouteUpdateInput Input);
 
-public sealed record HaproxyConfigResult(string? ReloadId, string Status);
+public sealed record HaproxyConfigResult(
+    string? ReloadId, string Status, string? Raw = null);
+
+public sealed record HaproxyConfigPreview(
+    string BeforeRaw, string AfterRaw, int? ConfigurationVersion);
 
 public sealed record HaproxyRawConfigResult(string Raw, int? ConfigurationVersion);
 
@@ -344,7 +348,8 @@ public sealed class HaproxyClient : IAsyncDisposable
     public async Task<HaproxyConfigResult> ApplyConfigAsync(
         HaproxyConfigInput input,
         CancellationToken ct,
-        int expectedVersion)
+        int expectedVersion,
+        bool preview = false)
     {
         var plan = ConfigPlan.Validate(input);
         var version = await DetectVersionAsync(ct);
@@ -578,6 +583,14 @@ public sealed class HaproxyClient : IAsyncDisposable
                     }, ct);
             }
 
+            if (preview)
+            {
+                var raw = await GetRawConfigurationAsync(
+                    version, transaction, ct);
+                await TryDeleteTransactionAsync(version, transaction);
+                return new HaproxyConfigResult(
+                    null, "preview", raw);
+            }
             return await CommitAsync(version, configVersion, transaction, ct);
         }
         catch
@@ -586,6 +599,31 @@ public sealed class HaproxyClient : IAsyncDisposable
                 await TryDeleteTransactionAsync(version, transactionId);
             throw;
         }
+    }
+
+    public async Task<HaproxyConfigPreview> PreviewConfigAsync(
+        HaproxyConfigInput input,
+        CancellationToken ct,
+        int expectedVersion)
+    {
+        var before = await GetRawConfigurationAsync(ct);
+        var preview = await ApplyConfigAsync(
+            input, ct, expectedVersion, preview: true);
+        return new HaproxyConfigPreview(
+            before.Raw, preview.Raw ?? before.Raw,
+            before.ConfigurationVersion);
+    }
+
+    private async Task<string> GetRawConfigurationAsync(
+        string version, string transactionId, CancellationToken ct)
+    {
+        var raw = await GetTextAsync(version,
+            $"services/haproxy/configuration/raw?transaction_id={Uri.EscapeDataString(transactionId)}",
+            ct);
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new InvalidOperationException(
+                "La configurazione raw non è disponibile.");
+        return raw;
     }
 
     /// <summary>
