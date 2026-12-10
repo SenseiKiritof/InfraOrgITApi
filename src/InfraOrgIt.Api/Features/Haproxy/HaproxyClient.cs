@@ -1866,6 +1866,10 @@ public sealed class HaproxyClient : IAsyncDisposable
         }
         else
         {
+            // A brand-new file is created with a multipart POST addressed to the
+            // collection, and the part must be named "file_upload": the Data
+            // Plane API answers 404 to a PUT on a storage item that does not
+            // exist yet, because PUT only replaces.
             using var form = new MultipartFormDataContent();
             using var content = new ByteArrayContent(Encoding.UTF8.GetBytes(pem));
             content.Headers.ContentType =
