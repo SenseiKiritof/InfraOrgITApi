@@ -98,6 +98,101 @@ public sealed class HaproxyCertificateStorageTests
             HaproxyEndpoints.ReferencedCertificatePaths(raw, "y.pem"));
     }
 
+
+    // --- directory operands -------------------------------------------------
+
+    [Theory]
+    // A directory operand covers the files directly inside it.
+    [InlineData("bind :443 ssl crt /etc/haproxy/ssl/",
+        "/etc/haproxy/ssl/x.pem", true)]
+    [InlineData("bind :443 ssl crt /etc/haproxy/ssl/",
+        "/etc/haproxy/certs/x.pem", false)]
+    // A file operand covers only itself.
+    [InlineData("bind :443 ssl crt /etc/haproxy/ssl/x.pem",
+        "/etc/haproxy/ssl/x.pem", true)]
+    [InlineData("bind :443 ssl crt /etc/haproxy/ssl/other.pem",
+        "/etc/haproxy/ssl/x.pem", false)]
+    // A crt-list names its certificates internally: unresolved, so it covers.
+    [InlineData("bind :443 ssl crt-list /etc/haproxy/certs/list.txt", null, true)]
+    public void An_operand_covers_the_certificate_only_when_it_reaches_it(
+        string line, string? fullPath, bool expected)
+    {
+        var raw = $"global\ndefaults\n{line}\n";
+
+        var paths = HaproxyEndpoints.ReferencedCertificatePaths(
+            raw, "x.pem", fullPath);
+
+        Assert.Equal(expected, paths.Count > 0);
+    }
+
+    [Fact]
+    public void A_directory_operand_covers_a_file_inside_it_and_nothing_outside()
+    {
+        const string raw = """
+            global
+            frontend fe
+                bind :443 ssl crt /etc/haproxy/ssl/
+            """;
+
+        Assert.Single(HaproxyEndpoints.ReferencedCertificatePaths(
+            raw, "inside.pem", "/etc/haproxy/ssl/inside.pem"));
+        Assert.Empty(HaproxyEndpoints.ReferencedCertificatePaths(
+            raw, "outside.pem", "/etc/haproxy/certs/outside.pem"));
+    }
+
+    [Fact]
+    public void A_directory_operand_covers_the_name_when_the_full_path_is_unknown()
+    {
+        const string raw = """
+            global
+            frontend fe
+                bind :443 ssl crt /etc/haproxy/ssl/
+            """;
+
+        // Deleting without knowing where the file lives must be conservative:
+        // refusing is recoverable, a broken frontend is not.
+        Assert.True(HaproxyEndpoints.ReferencesCertificate(raw, "unknown.pem"));
+    }
+
+    [Fact]
+    public void A_crt_list_covers_any_name()
+    {
+        const string raw = """
+            global
+            frontend fe
+                bind :443 ssl crt-list /etc/haproxy/certs/list.txt
+            """;
+
+        Assert.True(HaproxyEndpoints.ReferencesCertificate(raw, "x.pem"));
+        Assert.Single(HaproxyEndpoints.ReferencedCertificatePaths(raw, "x.pem"));
+    }
+
+    [Fact]
+    public void A_file_operand_covers_only_its_own_name()
+    {
+        const string raw = """
+            global
+            frontend fe
+                bind :443 ssl crt /etc/haproxy/ssl/onestep.pem
+            """;
+
+        Assert.True(HaproxyEndpoints.ReferencesCertificate(raw, "onestep.pem"));
+        Assert.False(HaproxyEndpoints.ReferencesCertificate(raw, "other.pem"));
+    }
+
+    [Fact]
+    public void An_inline_comment_does_not_hide_the_operand()
+    {
+        const string raw = """
+            global
+            frontend fe
+                bind :443 ssl crt /etc/haproxy/ssl/  # managed directory
+            """;
+
+        Assert.True(HaproxyEndpoints.ReferencesCertificate(
+            raw, "x.pem", "/etc/haproxy/ssl/x.pem"));
+    }
+
     private sealed class Handler(Dictionary<string, string> responses)
         : HttpMessageHandler
     {
