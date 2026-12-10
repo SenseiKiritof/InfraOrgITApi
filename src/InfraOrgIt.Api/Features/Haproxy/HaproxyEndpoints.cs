@@ -4078,16 +4078,57 @@ public static class HaproxyEndpoints
             id, user, access, db, ct);
         var (name, pem) = await ReadCertificateFormAsync(http, null, ct);
         return await ImportAndDeployCertificateAsync(
-            loaded, id, name, pem, "upload", user, db, imports, executor,
+            loaded, id, name, pem, "upload", user, access, db, imports, executor,
             clientCache, audit, ct);
+    }
+
+    /// <summary>
+    /// The certificate identity is its thumbprint. When the catalogue already
+    /// holds it and its targets sit in environments the caller cannot
+    /// administer, writing a new version would change what those environments
+    /// serve: answer 403 before any write.
+    /// </summary>
+    private static async Task RequireAccessToCertificateEnvironmentsAsync(
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        string pem,
+        CancellationToken ct)
+    {
+        var certificates = CertificateProbe.ParsePem(pem);
+        if (certificates.Count == 0) return;
+        string thumbprint;
+        try
+        {
+            thumbprint = CertificateProbe.ThumbprintOf(certificates[0]);
+        }
+        finally
+        {
+            foreach (var item in certificates) item.Dispose();
+        }
+
+        var certificateId = await db.Certificates.AsNoTracking()
+            .Where(x => x.Thumbprint == thumbprint)
+            .Select(x => (int?)x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (certificateId is null) return;
+
+        var environmentIds = await db.CertificateTargets.AsNoTracking()
+            .Where(x => x.CertificateId == certificateId &&
+                        x.ProviderEnvironmentId != null)
+            .Select(x => x.ProviderEnvironmentId!.Value)
+            .Distinct()
+            .ToListAsync(ct);
+        if (environmentIds.Count == 0) return;
+
+        await access.RequireAdminAsync(user, environmentIds, ct);
     }
 
     /// <summary>
     /// The shared shape of the HAProxy upload and replace: the catalogue import
     /// goes through <see cref="CertificateImportService"/>, the instance gets
     /// (or reuses) its HaproxyStorage target, and the deploy writes the file on
-    /// the node through the deployment service. A certificate uploaded here is
-    /// therefore the same record as one imported from the certificate page.
+    /// the node through the deployment service.
     /// </summary>
     private static async Task<IResult> ImportAndDeployCertificateAsync(
         (HaproxyInstance Instance, Server Server) loaded,
@@ -4096,6 +4137,7 @@ public static class HaproxyEndpoints
         string pem,
         string operation,
         ClaimsPrincipal user,
+        EnvironmentAccessService access,
         InfraOrgItDbContext db,
         CertificateImportService imports,
         ICertificateDeploymentExecutor executor,
@@ -4105,6 +4147,13 @@ public static class HaproxyEndpoints
     {
         try
         {
+            // The certificate may already exist and be linked to targets in
+            // other environments. Importing a new version writes to that shared
+            // record, so the caller must administer every environment those
+            // targets belong to, not just the instance's.
+            await RequireAccessToCertificateEnvironmentsAsync(
+                user, access, db, pem, ct);
+
             var imported = await imports.ImportAsync(
                 new CertificateImportRequest(
                     CombinedPem: pem,
@@ -4173,8 +4222,8 @@ public static class HaproxyEndpoints
             id, user, access, db, ct);
         var (formName, pem) = await ReadCertificateFormAsync(http, name, ct);
         return await ImportAndDeployCertificateAsync(
-            loaded, id, formName, pem, "replace", user, db, imports, executor,
-            clientCache, audit, ct);
+            loaded, id, formName, pem, "replace", user, access, db, imports,
+            executor, clientCache, audit, ct);
     }
 
     private static async Task<IResult> DeleteCertificateAsync(

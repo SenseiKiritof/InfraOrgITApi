@@ -245,6 +245,93 @@ public sealed class HaproxyCertificateTabTests : IAsyncLifetime
         Assert.Single(_executor.Deployments);
     }
 
+
+    // 6. ambito: se il certificato ha target in un ambiente dove l'utente non e'
+    //    ServerAdmin, upload e replace devono dare 403 e non creare versioni.
+    [Fact]
+    public async Task Upload_on_a_certificate_reaching_another_environment_is_forbidden()
+    {
+        var suffix = "scope" + Guid.NewGuid().ToString("N")[..6];
+        var seeded = await SeedAsync(suffix);
+        using var admin = await ClientForAsync("tab.scope",
+            seeded.ProviderEnvironmentId);
+        using var certificate = SelfSigned($"scope-{suffix}.example", withKey: true);
+        var thumbprint = CertificateProbe.ThumbprintOf(certificate.Certificate);
+
+        // The same thumbprint already sits in the catalogue with a target in an
+        // environment the caller cannot administer.
+        int foreignEnvironmentId;
+        await using (var db = Db())
+        {
+            var foreignProvider = new Provider { Name = "Foreign " + suffix };
+            var foreignEnvironment = new EnvironmentDefinition
+            {
+                Name = "Foreign Env " + suffix,
+                Description = ""
+            };
+            db.Providers.Add(foreignProvider);
+            db.EnvironmentDefinitions.Add(foreignEnvironment);
+            await db.SaveChangesAsync();
+            var foreign = new ProviderEnvironment
+            {
+                ProviderId = foreignProvider.Id,
+                EnvironmentDefinitionId = foreignEnvironment.Id
+            };
+            db.ProviderEnvironments.Add(foreign);
+            await db.SaveChangesAsync();
+            foreignEnvironmentId = foreign.Id;
+
+            var existing = new Certificate
+            {
+                Name = "Shared " + suffix,
+                Source = "Discovered",
+                Status = "Valid",
+                Subject = "",
+                Issuer = "",
+                SerialNumber = "",
+                Thumbprint = thumbprint,
+                HasPrivateKey = false
+            };
+            db.Certificates.Add(existing);
+            await db.SaveChangesAsync();
+            db.CertificateVersions.Add(new CertificateVersion
+            {
+                CertificateId = existing.Id,
+                Pem = certificate.Pem,
+                Thumbprint = thumbprint,
+                Issuer = "",
+                Subject = "",
+                Source = "Discovered"
+            });
+            db.CertificateTargets.Add(new CertificateTarget
+            {
+                CertificateId = existing.Id,
+                Host = $"scope-{suffix}.example",
+                Port = 443,
+                Source = "ProxyRoute",
+                ProviderEnvironmentId = foreignEnvironmentId
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("scope"), "name");
+        form.Add(new ByteArrayContent(
+                System.Text.Encoding.UTF8.GetBytes(
+                    $"{certificate.Pem}\n{certificate.KeyPem}")),
+            "file", "scope.pem");
+        using var response = await SendFormAsync(
+            admin,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates", form);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(_executor.Deployments);
+        await using var check = Db();
+        var versions = await check.CertificateVersions.CountAsync(x =>
+            x.Thumbprint == thumbprint);
+        Assert.Equal(1, versions);
+    }
+
     private InfraOrgItDbContext Db() =>
         new(new DbContextOptionsBuilder<InfraOrgItDbContext>()
             .UseMySQL(_connectionString).Options);
