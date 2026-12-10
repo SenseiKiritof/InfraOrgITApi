@@ -274,6 +274,213 @@ public sealed class HaproxyClusterPlanTests : IAsyncLifetime
         return parent.Id;
     }
 
+    [Fact]
+    public async Task Bulk_confirm_confirms_only_the_suggested_with_a_route()
+    {
+        var seeded = await SeedClusterAsync("bindingbulk");
+        using var manager = await ClientForAsync("cluster.bindingbulk.manager",
+            seeded.ProviderEnvironmentId);
+        int withRoute;
+        int withoutRoute;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var envId = seeded.ProviderEnvironmentId;
+            var proxy = new Server
+            {
+                ProviderEnvironmentId = envId, Name = "Proxy bulk",
+                IpAddress = "10.60.0.1", Hostname = "pb.local"
+            };
+            var target = new Server
+            {
+                ProviderEnvironmentId = envId, Name = "App bulk",
+                IpAddress = "10.60.0.2", Hostname = "ab.local"
+            };
+            db.Servers.AddRange(proxy, target);
+            await db.SaveChangesAsync();
+            var connection = new ProxyConnection
+            {
+                SourceServerId = proxy.Id, TargetServerId = target.Id,
+                Direction = "Outgoing"
+            };
+            db.ProxyConnections.Add(connection);
+            await db.SaveChangesAsync();
+            var route = new ProxyRoute
+            {
+                ProxyConnectionId = connection.Id, Route = "/api",
+                VirtualHost = "bulk.test", ListenPort = 443
+            };
+            db.ProxyRoutes.Add(route);
+            await db.SaveChangesAsync();
+            var instance = new HaproxyInstance
+            {
+                ServerId = proxy.Id, Name = "hap-bulk",
+                BaseUrl = "http://127.0.0.1:5555", Transport = "SshForward",
+                ApiVersion = "v3"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            var first = new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instance.Id, Frontend = "fe", Bind = ":443",
+                Host = "bulk.test", Path = "/api", Backend = "be",
+                CollectedAt = DateTime.UtcNow
+            };
+            var second = new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instance.Id, Frontend = "fe", Bind = ":443",
+                Host = "orphan.test", Path = "/", Backend = "be",
+                CollectedAt = DateTime.UtcNow
+            };
+            db.HaproxyRouteSnapshots.AddRange(first, second);
+            await db.SaveChangesAsync();
+            var linked = new HaproxyRouteBinding
+            {
+                HaproxyInstanceId = instance.Id,
+                HaproxyRouteSnapshotId = first.Id,
+                ProxyRouteId = route.Id,
+                Status = "Suggested"
+            };
+            var orphan = new HaproxyRouteBinding
+            {
+                HaproxyInstanceId = instance.Id,
+                HaproxyRouteSnapshotId = second.Id,
+                ProxyRouteId = null,
+                Status = "Suggested"
+            };
+            db.HaproxyRouteBindings.AddRange(linked, orphan);
+            await db.SaveChangesAsync();
+            withRoute = linked.Id;
+            withoutRoute = orphan.Id;
+        }
+
+        using var response = await SendAsync(manager, HttpMethod.Post,
+            "/api/haproxy/bindings/confirm",
+            new { bindingIds = new[] { withRoute, withoutRoute } });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("\"confirmed\":1", body);
+        Assert.Contains("\"skipped\":1", body);
+
+        using var verify = _factory.Services.CreateScope();
+        var verifyDb = verify.ServiceProvider
+            .GetRequiredService<InfraOrgItDbContext>();
+        Assert.Equal("Confirmed",
+            (await verifyDb.HaproxyRouteBindings.SingleAsync(x => x.Id == withRoute))
+                .Status);
+        Assert.Equal("Suggested",
+            (await verifyDb.HaproxyRouteBindings
+                .SingleAsync(x => x.Id == withoutRoute)).Status);
+    }
+
+    [Fact]
+    public async Task Binding_listing_derives_projects_from_application_environment()
+    {
+        var seeded = await SeedClusterAsync("bindingproject");
+        using var manager = await ClientForAsync("cluster.bindingproject.manager",
+            seeded.ProviderEnvironmentId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var envId = seeded.ProviderEnvironmentId;
+            var definitionId = await db.ProviderEnvironments
+                .Where(x => x.Id == envId)
+                .Select(x => x.EnvironmentDefinitionId)
+                .SingleAsync();
+            var application = new Application { Name = "Edge portal" };
+            db.Applications.Add(application);
+            await db.SaveChangesAsync();
+            var version = new ApplicationVersion
+            {
+                ApplicationId = application.Id, VersionNumber = "1.0.0"
+            };
+            db.ApplicationVersions.Add(version);
+            await db.SaveChangesAsync();
+            // Host dell'applicazione + progetto collegato: è la catena che la
+            // spec §10 prescrive, senza introdurre ProjectHost.
+            db.ApplicationEnvironments.Add(new ApplicationEnvironment
+            {
+                ApplicationId = application.Id,
+                EnvironmentDefinitionId = definitionId,
+                Hostname = "https://portal.example.test"
+            });
+            var project = new Project { Name = "Portale" };
+            db.Projects.Add(project);
+            await db.SaveChangesAsync();
+            db.Set<ApplicationProject>().Add(new ApplicationProject
+            {
+                ApplicationsId = application.Id, ProjectsId = project.Id
+            });
+            await db.SaveChangesAsync();
+
+            var proxy = new Server
+            {
+                ProviderEnvironmentId = envId, Name = "Proxy project",
+                IpAddress = "10.61.0.1", Hostname = "pp.local"
+            };
+            db.Servers.Add(proxy);
+            await db.SaveChangesAsync();
+            var instance = new HaproxyInstance
+            {
+                ServerId = proxy.Id, Name = "hap-project",
+                BaseUrl = "http://127.0.0.1:5555", Transport = "SshForward",
+                ApiVersion = "v3"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            var snapshot = new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instance.Id, Frontend = "fe", Bind = ":443",
+                Host = "portal.example.test", Path = "/", Backend = "be",
+                CollectedAt = DateTime.UtcNow
+            };
+            db.HaproxyRouteSnapshots.Add(snapshot);
+            await db.SaveChangesAsync();
+            // Il binding punta alla rotta di inventario omonima: è la catena
+            // che la UI mostra con il progetto derivato.
+            var target = new Server
+            {
+                ProviderEnvironmentId = envId, Name = "App portal",
+                IpAddress = "10.61.0.2", Hostname = "ap.local"
+            };
+            db.Servers.Add(target);
+            await db.SaveChangesAsync();
+            var connection = new ProxyConnection
+            {
+                SourceServerId = proxy.Id, TargetServerId = target.Id,
+                Direction = "Outgoing"
+            };
+            db.ProxyConnections.Add(connection);
+            await db.SaveChangesAsync();
+            var portalRoute = new ProxyRoute
+            {
+                ProxyConnectionId = connection.Id,
+                Route = "/",
+                VirtualHost = "portal.example.test",
+                ListenPort = 443
+            };
+            db.ProxyRoutes.Add(portalRoute);
+            await db.SaveChangesAsync();
+            db.HaproxyRouteBindings.Add(new HaproxyRouteBinding
+            {
+                HaproxyInstanceId = instance.Id,
+                HaproxyRouteSnapshotId = snapshot.Id,
+                ProxyRouteId = portalRoute.Id,
+                Status = "Suggested"
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var listed = await manager.GetFromJsonAsync<JsonElement>(
+            "/api/haproxy/bindings");
+        var binding = listed.EnumerateArray().Single(x =>
+            x.GetProperty("host").GetString() == "portal.example.test");
+        var projects = binding.GetProperty("projects").EnumerateArray()
+            .Select(x => x.GetProperty("name").GetString()).ToList();
+        Assert.Contains("Portale", projects);
+        Assert.False(binding.GetProperty("projectUnmatched").GetBoolean());
+    }
+
     private sealed record SeededCluster(
         int ProviderEnvironmentId, int ClusterId, int PrimaryInstanceId,
         int SecondaryInstanceId);
