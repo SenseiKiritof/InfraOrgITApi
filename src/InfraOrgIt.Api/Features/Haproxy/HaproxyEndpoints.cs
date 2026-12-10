@@ -42,6 +42,10 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-read");
         group.MapPut("/bindings/{bindingId:int}", DecideBindingAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/bindings/confirm", ConfirmBindingsAsync)
+            .RequireRateLimiting("haproxy-apply");
+        group.MapGet("/bindings/routes", BindingRouteChoicesAsync)
+            .RequireRateLimiting("haproxy-read");
         group.MapPost("/instances", CreateAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/instances/{id:int}", DeleteAsync)
@@ -370,29 +374,190 @@ public static class HaproxyEndpoints
         var ids = info.OperatorEnvironmentIds.ToList();
         if (ids.Count == 0)
             return Results.Ok(Array.Empty<HaproxyRouteBindingDto>());
-        var rows = await db.HaproxyRouteBindings.AsNoTracking()
+        var raw = await db.HaproxyRouteBindings.AsNoTracking()
             .Where(x => ids.Contains(
                 x.HaproxyInstance!.Server!.ProviderEnvironmentId))
             .OrderBy(x => x.Status).ThenBy(x => x.Id)
-            .Select(x => new HaproxyRouteBindingDto(
+            .Select(x => new
+            {
                 x.Id,
                 x.HaproxyInstanceId,
-                x.HaproxyInstance!.Name,
+                InstanceName = x.HaproxyInstance!.Name,
                 x.HaproxyRouteSnapshotId,
-                x.HaproxyRouteSnapshot!.Host,
-                x.HaproxyRouteSnapshot.Path,
-                x.HaproxyRouteSnapshot.Backend,
+                Host = x.HaproxyRouteSnapshot!.Host,
+                Path = x.HaproxyRouteSnapshot.Path,
+                Backend = x.HaproxyRouteSnapshot.Backend,
                 x.ProxyRouteId,
-                x.ProxyRoute != null ? x.ProxyRoute.Route : null,
-                x.ProxyRoute != null ? x.ProxyRoute.VirtualHost : null,
-                x.ProxyRoute != null && x.ProxyRoute.TargetServerApplicationId != null
-                    ? x.ProxyRoute.TargetServerApplication!.ApplicationVersion!.ApplicationId
-                    : null,
+                Route = x.ProxyRoute != null ? x.ProxyRoute.Route : null,
+                VirtualHost = x.ProxyRoute != null ? x.ProxyRoute.VirtualHost : null,
+                ApplicationId = x.ProxyRoute != null &&
+                                x.ProxyRoute.TargetServerApplicationId != null
+                    ? x.ProxyRoute.TargetServerApplication!.ApplicationVersion!
+                        .ApplicationId
+                    : (int?)null,
                 x.Status,
                 x.DecidedBy,
-                x.DecidedAt))
+                x.DecidedAt,
+                EnvironmentId = x.HaproxyInstance.Server!.ProviderEnvironmentId
+            })
+            .ToListAsync(ct);
+
+        // Progetti: si riusa ApplicationEnvironment.Hostname + Project.Applications.
+        var environmentIds = raw.Select(x => x.EnvironmentId).Distinct().ToList();
+        var environmentHosts = await db.ApplicationEnvironments.AsNoTracking()
+            .Where(x => environmentIds.Contains(x.EnvironmentDefinitionId) &&
+                        x.Hostname != null)
+            .Select(x => new
+            {
+                x.EnvironmentDefinitionId,
+                x.Hostname,
+                x.ApplicationId
+            })
+            .ToListAsync(ct);
+        var projectLinks = await db.Set<ApplicationProject>().AsNoTracking()
+            .Select(x => new { x.ApplicationsId, x.ProjectsId })
+            .ToListAsync(ct);
+        var projectNames = await db.Projects.AsNoTracking()
+            .Select(x => new { x.Id, x.Name })
+            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+
+        var result = raw.Select(row =>
+        {
+            var host = NormalizeHost(row.Host);
+            var applicationIds = environmentHosts
+                .Where(x => x.Hostname != null &&
+                            x.EnvironmentDefinitionId == row.EnvironmentId &&
+                            NormalizeHost(x.Hostname) == host)
+                .Select(x => x.ApplicationId)
+                .Distinct()
+                .ToList();
+            if (applicationIds.Count == 0 && row.ApplicationId is int appId)
+                applicationIds.Add(appId);
+            var projects = applicationIds
+                .SelectMany(id => projectLinks
+                    .Where(link => link.ApplicationsId == id)
+                    .Select(link => link.ProjectsId))
+                .Distinct()
+                .Where(projectNames.ContainsKey)
+                .Select(id => new HaproxyBindingProjectDto(id, projectNames[id]))
+                .OrderBy(x => x.Name)
+                .ToList();
+            return new HaproxyRouteBindingDto(
+                row.Id,
+                row.HaproxyInstanceId,
+                row.InstanceName,
+                row.HaproxyRouteSnapshotId,
+                row.Host,
+                row.Path,
+                row.Backend,
+                row.ProxyRouteId,
+                row.Route,
+                row.VirtualHost,
+                row.ApplicationId,
+                row.Status,
+                row.DecidedBy,
+                row.DecidedAt,
+                projects,
+                applicationIds.Count == 0);
+        }).ToList();
+        return Results.Ok(result);
+    }
+
+    /// <summary>
+    /// Inventory routes an admin can assign to a binding, limited to the
+    /// environments they administer and narrowed by the free-text query.
+    /// </summary>
+    private static async Task<IResult> BindingRouteChoicesAsync(
+        string? query,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var info = await access.GetAsync(user, ct);
+        var ids = info.AdminEnvironmentIds.ToList();
+        if (ids.Count == 0) return Results.Ok(Array.Empty<HaproxyRouteChoiceDto>());
+        var text = query?.Trim().ToLowerInvariant() ?? "";
+        var rows = await db.ProxyRoutes.AsNoTracking()
+            .Where(x => ids.Contains(
+                x.ProxyConnection!.SourceServer!.ProviderEnvironmentId))
+            .Where(x => text == "" ||
+                        (x.VirtualHost != null &&
+                         x.VirtualHost.ToLower().Contains(text)) ||
+                        x.Route.ToLower().Contains(text))
+            .OrderBy(x => x.VirtualHost).ThenBy(x => x.Route)
+            .Select(x => new HaproxyRouteChoiceDto(
+                x.Id, x.Route, x.VirtualHost, x.ListenPort))
+            .Take(200)
             .ToListAsync(ct);
         return Results.Ok(rows);
+    }
+
+    /// <summary>
+    /// Bulk confirm of the suggested bindings the admin selected. A binding
+    /// without a route to point at is skipped, never guessed: confirming means
+    /// "this HAProxy route publishes that inventory route".
+    /// </summary>
+    private static async Task<IResult> ConfirmBindingsAsync(
+        HaproxyRouteBindingBulkInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var ids = (input.BindingIds ?? []).Distinct().ToList();
+        if (ids.Count == 0)
+            throw Guard.Unprocessable("Nessun binding indicato.");
+        var bindings = await db.HaproxyRouteBindings
+            .Include(x => x.HaproxyInstance).ThenInclude(x => x!.Server)
+            .Where(x => ids.Contains(x.Id))
+            .ToListAsync(ct);
+        if (bindings.Count == 0) throw Guard.NotFound("Binding HAProxy", 0);
+
+        // Un solo controllo di permesso per tutti gli ambienti coinvolti.
+        var environmentIds = bindings
+            .Select(x => x.HaproxyInstance!.Server!.ProviderEnvironmentId)
+            .Distinct()
+            .ToList();
+        await access.RequireAdminAsync(user, environmentIds, ct);
+
+        var confirmed = 0;
+        var skipped = 0;
+        foreach (var binding in bindings)
+        {
+            if (binding.Status != "Suggested" || binding.ProxyRouteId is null)
+            {
+                skipped++;
+                continue;
+            }
+            binding.Status = "Confirmed";
+            binding.DecidedBy = user.Identity?.Name;
+            binding.DecidedAt = DateTime.UtcNow;
+            confirmed++;
+        }
+        await db.SaveChangesAsync(ct);
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "haproxy.route-binding.bulk", "HaproxyRouteBinding", 0,
+            detail: new { requested = ids.Count, confirmed, skipped }), ct);
+        return Results.Ok(new HaproxyRouteBindingBulkResult(confirmed, skipped));
+    }
+
+    /// <summary>
+    /// Host normalizzato per il confronto: senza schema, senza porta, senza
+    /// punto finale e in minuscolo. `ApplicationEnvironment.Hostname` è un
+    /// origin completo (es. http://host:8080), lo snapshot HAProxy è solo host.
+    /// </summary>
+    private static string NormalizeHost(string host)
+    {
+        var text = host.Trim();
+        var scheme = text.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0) text = text[(scheme + 3)..];
+        var slash = text.IndexOf('/');
+        if (slash >= 0) text = text[..slash];
+        var colon = text.IndexOf(':');
+        if (colon >= 0) text = text[..colon];
+        return text.TrimEnd('.').ToLowerInvariant();
     }
 
     /// <summary>Confirms or ignores a suggested binding.</summary>
@@ -4656,10 +4821,28 @@ public sealed record HaproxyRouteBindingDto(
     int? ApplicationId,
     string Status,
     string? DecidedBy,
-    DateTime? DecidedAt);
+    DateTime? DecidedAt,
+    // Progetti derivati: ApplicationEnvironment.Hostname + Project.Applications.
+    IReadOnlyList<HaproxyBindingProjectDto> Projects,
+    // Host senza progetto: da assegnare o ignorare, mai creato in automatico.
+    bool ProjectUnmatched);
+
+public sealed record HaproxyBindingProjectDto(int Id, string Name);
+
+/// <summary>Inventory route an admin can assign to a binding.</summary>
+public sealed record HaproxyRouteChoiceDto(
+    int Id,
+    string Route,
+    string? VirtualHost,
+    int? ListenPort);
 
 /// <summary>Admin decision on a suggested binding.</summary>
 public sealed record HaproxyRouteBindingInput(string Status, int? ProxyRouteId);
+
+/// <summary>Bulk confirm of the suggested bindings that already point at a route.</summary>
+public sealed record HaproxyRouteBindingBulkInput(List<int> BindingIds);
+
+public sealed record HaproxyRouteBindingBulkResult(int Confirmed, int Skipped);
 
 /// <summary>One runtime action applied to every node of a cluster.</summary>
 public sealed record HaproxyClusterActionInput(

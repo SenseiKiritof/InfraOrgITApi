@@ -1790,6 +1790,60 @@
         ]
       }
     },
+    "/api/haproxy/bindings/confirm": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyRouteBindingBulkInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/bindings/routes": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
     "/api/haproxy/instances/{id}": {
       "delete": {
         "tags": [
@@ -11546,6 +11600,25 @@
               "null",
               "string"
             ]
+          }
+        }
+      },
+      "HaproxyRouteBindingBulkInput": {
+        "required": [
+          "bindingIds"
+        ],
+        "type": "object",
+        "properties": {
+          "bindingIds": {
+            "type": "array",
+            "items": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int32"
+            }
           }
         }
       },
