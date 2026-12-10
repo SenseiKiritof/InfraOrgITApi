@@ -2841,7 +2841,7 @@
         ]
       }
     },
-    "/api/haproxy/metrics": {
+    "/api/haproxy/overview": {
       "get": {
         "tags": [
           "HaproxyEndpoints"

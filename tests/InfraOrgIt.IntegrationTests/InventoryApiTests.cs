@@ -1709,7 +1709,7 @@ public sealed class InventoryApiTests : IAsyncLifetime
             Assert.Single(servers.EnumerateArray());
 
             var metrics = await ReadAsync(await manager.GetAsync(
-                "/api/haproxy/metrics?range=1440"));
+                "/api/haproxy/overview?range=1440"));
             var metricItems = metrics.EnumerateArray().ToList();
             Assert.Single(metricItems);
             Assert.True(metricItems[0].GetProperty("points")
@@ -1719,7 +1719,11 @@ public sealed class InventoryApiTests : IAsyncLifetime
                 $"/api/haproxy/instances/{instanceId}/protocol/live");
             Assert.True(csv.IsSuccessStatusCode,
                 await csv.Content.ReadAsStringAsync());
-            Assert.Contains("pxname", await csv.Content.ReadAsStringAsync());
+            var live = await csv.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Contains("pxname",
+                live.GetProperty("columns").EnumerateArray()
+                    .Select(x => x.GetString()));
+            Assert.NotEmpty(live.GetProperty("rows").EnumerateArray());
             await answered;
         }
         finally

@@ -103,7 +103,7 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-read");
         group.MapGet("/overview/live", OverviewLiveAsync)
             .RequireRateLimiting("haproxy-read");
-        group.MapGet("/metrics", GlobalMetricsAsync)
+        group.MapGet("/overview", GlobalMetricsAsync)
             .RequireRateLimiting("haproxy-read");
         group.MapGet("/routes", GlobalRoutesAsync)
             .RequireRateLimiting("haproxy-read");
@@ -2319,7 +2319,10 @@ public static class HaproxyEndpoints
         {
             await using var client = await statsClients.CreateAsync(
                 instance, instance.Server, ct);
-            return Results.Text(await client.GetCsvAsync(ct), "text/csv");
+            var (columns, rows) = HaproxyStatsCsv.SplitTable(
+                await client.GetCsvAsync(ct));
+            return Results.Ok(
+                new HaproxyProtocolLiveDto(DateTime.UtcNow, columns, rows));
         }
         catch (Exception exception)
             when (exception is HttpRequestException or InvalidOperationException)
@@ -3116,6 +3119,11 @@ public sealed record HaproxyGlobalServerDto(
     string? Check,
     bool Backup,
     DateTime CollectedAt);
+
+public sealed record HaproxyProtocolLiveDto(
+    DateTime At,
+    IReadOnlyList<string> Columns,
+    IReadOnlyList<IReadOnlyList<string>> Rows);
 
 public sealed record HaproxyMetricPointDto(
     DateTime Timestamp,

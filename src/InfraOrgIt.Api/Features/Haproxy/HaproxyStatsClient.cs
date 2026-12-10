@@ -247,6 +247,22 @@ public static class HaproxyStatsCsv
                 row.Number("chkdown")))
             .ToList();
 
+    public static (IReadOnlyList<string> Columns,
+        IReadOnlyList<IReadOnlyList<string>> Rows) SplitTable(string text)
+    {
+        var lines = text.Replace("\r\n", "\n").Split('\n');
+        if (lines.Length == 0) return ([], []);
+        var columns = Split(lines[0].TrimStart('#', ' '))
+            .Select(value => value.Trim()).ToList();
+        var rows = new List<IReadOnlyList<string>>();
+        foreach (var line in lines.Skip(1))
+        {
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            rows.Add(Split(line));
+        }
+        return (columns, rows);
+    }
+
     public static IReadOnlyList<HaproxyProtocolRow> ParseProtocol(string text) =>
         ParseRows(text)
             .Select(row => new HaproxyProtocolRow(
