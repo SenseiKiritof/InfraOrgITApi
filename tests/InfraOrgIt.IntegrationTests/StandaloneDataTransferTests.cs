@@ -117,6 +117,31 @@ public sealed class StandaloneDataTransferTests : IAsyncLifetime
                 Description = "Catalog API",
             });
             await db.SaveChangesAsync();
+            // HAProxy: cluster + istanza con metadati, nessun segreto.
+            var cluster = new HaproxyCluster
+            {
+                ProviderEnvironmentId = providerEnvironment.Id,
+                Name = "edge-cluster",
+                Mode = "active-passive"
+            };
+            db.HaproxyClusters.Add(cluster);
+            await db.SaveChangesAsync();
+            db.HaproxyInstances.Add(new HaproxyInstance
+            {
+                ServerId = server.Id,
+                ClusterId = cluster.Id,
+                Name = "edge-haproxy",
+                BaseUrl = "https://10.0.0.10:5555",
+                Transport = "Direct",
+                ApiHost = "10.0.0.10",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                Username = "admin",
+                MonitoringChoice = "Enabled",
+                DiscoverySource = "Manual",
+                DiscoveryStatus = "Found"
+            });
+            await db.SaveChangesAsync();
         }
 
         var exported = await source.GetAsync("/api/data/export");
@@ -155,6 +180,12 @@ public sealed class StandaloneDataTransferTests : IAsyncLifetime
         using var verify = targetFactory.Services.CreateScope();
         var targetDb = verify.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
         Assert.Equal(1, await targetDb.Providers.CountAsync());
+        Assert.Equal(1, await targetDb.HaproxyClusters.CountAsync());
+        var importedInstance = await targetDb.HaproxyInstances.SingleAsync();
+        Assert.Equal("edge-haproxy", importedInstance.Name);
+        // Nessun segreto viaggia nell'export.
+        Assert.Null(importedInstance.EncryptedPassword);
+        Assert.Null(importedInstance.CaPem);
         Assert.Equal(1, await targetDb.Servers.CountAsync());
         Assert.Equal("prd-app-01", (await targetDb.Servers.SingleAsync()).Name);
         Assert.Equal(16, await targetDb.ApplicationTypes.CountAsync());

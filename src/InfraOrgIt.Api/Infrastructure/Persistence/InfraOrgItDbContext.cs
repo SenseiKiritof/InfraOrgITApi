@@ -26,6 +26,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<HaproxyRouteSnapshot> HaproxyRouteSnapshots => Set<HaproxyRouteSnapshot>();
     public DbSet<HaproxyServerSnapshot> HaproxyServerSnapshots => Set<HaproxyServerSnapshot>();
     public DbSet<HaproxyCertificateSnapshot> HaproxyCertificateSnapshots => Set<HaproxyCertificateSnapshot>();
+    public DbSet<HaproxyRouteBinding> HaproxyRouteBindings => Set<HaproxyRouteBinding>();
     public DbSet<HaproxyMetricSample> HaproxyMetricSamples => Set<HaproxyMetricSample>();
     public DbSet<HaproxyProcessMetricSample> HaproxyProcessMetricSamples => Set<HaproxyProcessMetricSample>();
     public DbSet<HaproxyProtocolMetricSample> HaproxyProtocolMetricSamples => Set<HaproxyProtocolMetricSample>();
@@ -370,6 +371,27 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => new { x.HaproxyInstanceId, x.StorageName }).IsUnique();
             e.HasOne(x => x.HaproxyInstance).WithMany(x => x.Certificates)
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<HaproxyRouteBinding>(e =>
+        {
+            e.Property(x => x.Status).HasMaxLength(20).IsRequired();
+            e.Property(x => x.DecidedBy).HasMaxLength(100);
+            e.HasIndex(x => new { x.HaproxyInstanceId, x.HaproxyRouteSnapshotId })
+                .IsUnique();
+            e.HasIndex(x => x.ProxyRouteId);
+            e.ToTable(t => t.HasCheckConstraint(
+                "CK_HaproxyRouteBindings_Status",
+                "`Status` IN ('Suggested','Confirmed','Ignored')"));
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.HaproxyRouteSnapshot).WithMany()
+                .HasForeignKey(x => x.HaproxyRouteSnapshotId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.ProxyRoute).WithMany()
+                .HasForeignKey(x => x.ProxyRouteId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<HaproxyMetricSample>(e =>
