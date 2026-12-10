@@ -1590,6 +1590,145 @@ public sealed class InventoryApiTests : IAsyncLifetime
 
 
 
+
+    [Fact]
+    public async Task Haproxy_global_metrics_routes_overview_and_protocol_live()
+    {
+        using var system = await ClientForAsync("hap.p6.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.p6.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.p6.manager", "ServerAdmin", manager);
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "p6-" + suffix,
+                BaseUrl = "https://127.0.0.1:5555",
+                Transport = "Direct",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                StatsBaseUrl = $"http://127.0.0.1:{port}",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+            var now = DateTime.UtcNow;
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                Frontend = "fe_p6",
+                Bind = ":443",
+                Mode = "http",
+                Host = "p6.example",
+                Path = "/",
+                Backend = "be_p6",
+                CollectedAt = now
+            });
+            db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                Backend = "be_p6",
+                Server = "srv_p6",
+                Address = "10.0.0.1:8080",
+                Status = "UP",
+                Weight = 1,
+                CollectedAt = now
+            });
+            for (var i = 0; i < 130; i++)
+            {
+                db.HaproxyMetricSamples.Add(new HaproxyMetricSample
+                {
+                    HaproxyInstanceId = instance.Id,
+                    ResolutionMinutes = 1,
+                    Bucket = now.AddMinutes(-i),
+                    Kind = "server",
+                    Proxy = "be_p6",
+                    Server = "srv_p6",
+                    Status = "UP",
+                    Req = i * 10,
+                    H4xx = 0,
+                    H5xx = 0,
+                    Bin = 0,
+                    Bout = 0,
+                    Scur = 1,
+                    Qcur = 0,
+                    Rtime = 5,
+                    Ctime = 1,
+                    Ttime = 1,
+                    Qtime = 0
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+
+        var cache = _factory.Services.GetRequiredService<HaproxyMetricsCache>();
+        cache.Set(instanceId, new HaproxyLiveSnapshot(
+            DateTime.UtcNow,
+            [new HaproxyLiveSeries("server", "be_p6", "srv_p6", "UP", "UP",
+                1, 0, 0, 1, 0, 0, 1, 5, 1, 1, 0, 0)],
+            null));
+
+        try
+        {
+            var answered = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.StatusCode = 200;
+                context.Response.ContentType = "text/csv";
+                var bytes = Encoding.UTF8.GetBytes(
+                    "# pxname,svname,status\nbe_p6,srv_p6,UP\n");
+                await context.Response.OutputStream.WriteAsync(bytes);
+                context.Response.Close();
+            });
+
+            var overview = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/overview/live"));
+            Assert.Single(overview.EnumerateArray());
+
+            var routes = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/routes"));
+            Assert.Single(routes.EnumerateArray());
+
+            var servers = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/servers"));
+            Assert.Single(servers.EnumerateArray());
+
+            var metrics = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/metrics?range=1440"));
+            var metricItems = metrics.EnumerateArray().ToList();
+            Assert.Single(metricItems);
+            Assert.True(metricItems[0].GetProperty("points")
+                .EnumerateArray().Count() <= 100);
+
+            var csv = await manager.GetAsync(
+                $"/api/haproxy/instances/{instanceId}/protocol/live");
+            Assert.True(csv.IsSuccessStatusCode,
+                await csv.Content.ReadAsStringAsync());
+            Assert.Contains("pxname", await csv.Content.ReadAsStringAsync());
+            await answered;
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
     [Fact]
     public async Task Haproxy_instances_can_be_created_listed_and_deleted()
     {
