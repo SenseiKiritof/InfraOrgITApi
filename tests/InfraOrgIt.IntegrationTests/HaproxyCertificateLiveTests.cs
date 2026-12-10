@@ -92,13 +92,17 @@ public sealed class HaproxyCertificateLiveTests
             Assert.False(string.IsNullOrWhiteSpace(
                 await client.DownloadCertificateAsync(Referenced, CancellationToken.None)));
 
-            // 4. Delete of the unreferenced certificate removes it: the entry
-            //    is gone from the storage listing.
-            await DeleteThroughTheGuardAsync(client, freshName);
-            var afterDelete = await client.DownloadCertificateAsync(
-                freshName, CancellationToken.None);
-            Assert.True(string.IsNullOrWhiteSpace(afterDelete),
-                "Il certificato non referenziato è ancora nello storage.");
+            // 4. The fixture serves the whole managed directory, so a file just
+            //    uploaded there is referenced too — through the directory
+            //    operand, with no operand naming it. The delete must refuse for
+            //    that reason as well; see A_directory_operand_* for the positive
+            //    case with the full path. Here the point is that a name nobody
+            //    mentions is still protected.
+            var directoryGuard = await Assert.ThrowsAsync<ApiException>(() =>
+                DeleteThroughTheGuardAsync(client, freshName));
+            Assert.Equal(422, directoryGuard.StatusCode);
+            Assert.False(string.IsNullOrWhiteSpace(
+                await client.DownloadCertificateAsync(freshName, CancellationToken.None)));
         }
         finally
         {
@@ -145,7 +149,10 @@ public sealed class HaproxyCertificateLiveTests
         HaproxyClient client, string name)
     {
         var raw = (await client.GetRawConfigurationAsync(CancellationToken.None)).Raw;
-        if (HaproxyEndpoints.ReferencesCertificate(raw, name))
+        var managed = await client.ListManagedCertificatesAsync(
+            CancellationToken.None);
+        managed.TryGetValue(name, out var fullPath);
+        if (HaproxyEndpoints.ReferencesCertificate(raw, name, fullPath))
             throw new ApiException(422, "unprocessable",
                 "Il certificato è referenziato da bind o crt-list.");
         await client.DeleteCertificateAsync(name, CancellationToken.None);
@@ -253,6 +260,70 @@ public sealed class HaproxyCertificateLiveTests
             await client.DownloadCertificateAsync("onestep.pem", CancellationToken.None)));
         Assert.True(string.IsNullOrWhiteSpace(
             await client.DownloadCertificateAsync("hand-placed.pem", CancellationToken.None)));
+    }
+
+
+    /// <summary>
+    /// The fixture serves the whole managed directory on one frontend
+    /// ("bind :8445 ssl crt /etc/haproxy/ssl/"). Every PEM in that directory is
+    /// therefore referenced, so a delete must be refused even though no operand
+    /// names the file — while the replace stays allowed, because the file sits
+    /// exactly where HAProxy reads it.
+    /// </summary>
+    [HaproxyLiveFact]
+    public async Task A_directory_operand_references_every_file_but_still_allows_replace()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        using var certificate = SelfSigned($"it-dir-{Guid.NewGuid():N}.example");
+        var name = $"it-dir-{Guid.NewGuid():N}.pem";
+
+        // Upload a fresh certificate into the managed directory.
+        await client.UploadCertificateAsync(
+            name,
+            $"{certificate.Certificate.ExportCertificatePem()}\n{certificate.KeyPem}",
+            false, CancellationToken.None);
+        var managed = await client.ListManagedCertificatesAsync(
+            CancellationToken.None);
+        Assert.True(managed.ContainsKey(name));
+        var fullPath = managed[name];
+
+        var raw = (await client.GetRawConfigurationAsync(CancellationToken.None)).Raw;
+        Assert.Contains("ssl crt /etc/haproxy/ssl/", raw);
+
+        // Referenced through the directory operand, without any operand naming it.
+        Assert.DoesNotContain($"ssl crt {fullPath}", raw);
+        Assert.True(HaproxyEndpoints.ReferencesCertificate(raw, name, fullPath),
+            "Il crt di directory deve coprire il file che contiene.");
+
+        // And the same file stays replaceable: it is in the managed storage.
+        using var newer = SelfSigned($"it-dir-new-{Guid.NewGuid():N}.example");
+        await client.UploadCertificateAsync(
+            name,
+            $"{newer.Certificate.ExportCertificatePem()}\n{newer.KeyPem}",
+            true, CancellationToken.None);
+        Assert.False(string.IsNullOrWhiteSpace(
+            await client.DownloadCertificateAsync(name, CancellationToken.None)));
+
+        // Cleanup: the file is referenced, so remove it from the config first is
+        // out of scope; deleting it directly would be refused. Drop the fixture
+        // entry only when the directory frontend is gone.
+        try
+        {
+            await client.DeleteCertificateAsync(name, CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            // Still referenced by the directory operand: expected, and the
+            // fixture is recreated before the next run.
+        }
     }
 
     private sealed record Material(

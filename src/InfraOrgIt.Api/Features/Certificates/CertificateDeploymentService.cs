@@ -220,11 +220,18 @@ public sealed partial class CertificateDeploymentService(
         {
             await using var client = await factory.CreateAsync(
                 instance, server, ct);
-            await RequireManagedStorageAsync(client, name, instance, ct);
+            var managed = await client.ListManagedCertificatesAsync(ct);
+            managed.TryGetValue(name, out var fullPath);
             var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
-            if (HaproxyEndpoints.ReferencesCertificate(raw, name))
+
+            // Referenced first: that answer is the same whether the file sits in
+            // the managed directory or outside it, and the operator needs the
+            // real reason, not "not managed".
+            if (HaproxyEndpoints.ReferencesCertificate(raw, name, fullPath))
                 throw Guard.Unprocessable(
                     "Il certificato è referenziato da bind o crt-list: rimuovere i riferimenti prima di eliminarlo.");
+
+            await RequireManagedStorageAsync(managed, raw, name, instance);
 
             await client.DeleteCertificateAsync(name, ct);
             await cache.InvalidateAsync(instance.Id);
@@ -248,17 +255,17 @@ public sealed partial class CertificateDeploymentService(
     /// tell the operator nothing: refuse with a message that names the cause and
     /// the path the configuration points at.
     /// </summary>
-    private static async Task RequireManagedStorageAsync(
-        HaproxyClient client,
+    private static Task RequireManagedStorageAsync(
+        IReadOnlyDictionary<string, string> managed,
+        string raw,
         string name,
-        HaproxyInstance instance,
-        CancellationToken ct)
+        HaproxyInstance instance)
     {
-        var managed = await client.ListManagedCertificatesAsync(ct);
-        if (managed.ContainsKey(name)) return;
+        if (managed.ContainsKey(name)) return Task.CompletedTask;
 
-        var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
-        var referenced = HaproxyEndpoints.ReferencedCertificatePaths(raw, name);
+        managed.TryGetValue(name, out var fullPath);
+        var referenced = HaproxyEndpoints.ReferencedCertificatePaths(
+            raw, name, fullPath);
         var where = referenced.Count > 0
             ? $" La configurazione lo usa da: {string.Join(", ", referenced)}."
             : "";
@@ -284,14 +291,16 @@ public sealed partial class CertificateDeploymentService(
 
         await using var client = await factory.CreateAsync(instance, server, ct);
 
-        // Replacing a certificate the configuration references from a path
-        // outside the managed storage would write the new PEM somewhere HAProxy
-        // does not read. Refuse with the reason instead of failing later on the
-        // reload.
+        // Replacing a file the storage manages is always allowed, even when a
+        // directory operand references it: the file is exactly where HAProxy
+        // reads it. Only a reference from outside the managed storage is
+        // refused, because writing there would not be picked up.
         var managed = await client.ListManagedCertificatesAsync(ct);
         if (!managed.ContainsKey(storageName))
         {
             var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+            // No full path here: the file is not in the listing at all, so a
+            // directory operand counts as covering the name.
             var referenced = HaproxyEndpoints.ReferencedCertificatePaths(
                 raw, storageName);
             if (referenced.Count > 0)

@@ -4334,43 +4334,104 @@ public static class HaproxyEndpoints
     /// certificate name, taken from every "ssl crt" and "crt-list" line. Used to
     /// tell "managed by the Data Plane API storage" from "a file someone placed
     /// by hand", and to say where the configuration actually expects it.
+    ///
+    /// A "crt" operand may be a directory: HAProxy then loads every PEM inside
+    /// it. Such an operand covers any file directly in that directory, so
+    /// /etc/haproxy/ssl/x.pem is referenced by "ssl crt /etc/haproxy/ssl/".
     /// </summary>
     internal static IReadOnlyList<string> ReferencedCertificatePaths(
-        string raw, string name)
+        string raw, string name, string? fullPath = null)
     {
         var paths = new List<string>();
-        foreach (var line in raw.Replace("\r\n", "\n").Split('\n'))
+        foreach (var (kind, targets) in CertificateOperands(raw))
         {
-            var trimmed = line.Trim();
-            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
-            if (!trimmed.Contains("ssl crt", StringComparison.OrdinalIgnoreCase) &&
-                !trimmed.Contains("crt-list", StringComparison.OrdinalIgnoreCase))
-                continue;
-            foreach (var token in trimmed.Split(
-                         new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+            foreach (var target in targets)
             {
-                if (!token.Contains(name, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (!token.StartsWith('/')) continue;
-                if (paths.Contains(token, StringComparer.OrdinalIgnoreCase)) continue;
-                paths.Add(token);
+                if (!CoversCertificate(kind, target, name, fullPath)) continue;
+                if (paths.Contains(target, StringComparer.OrdinalIgnoreCase)) continue;
+                paths.Add(target);
             }
         }
         return paths;
     }
 
-    internal static bool ReferencesCertificate(string raw, string name)
+    /// <summary>
+    /// True when an operand covers the given certificate.
+    ///
+    /// A "crt" operand is either a file or a directory: with a directory HAProxy
+    /// loads every PEM inside it, so "/etc/haproxy/ssl/" covers any file in that
+    /// directory. Deciding that needs the file's own path, which the storage
+    /// listing provides; when it is not known, a directory operand is treated as
+    /// covering the name, because refusing a delete is recoverable and breaking
+    /// a running frontend is not.
+    ///
+    /// A "crt-list" points at a file whose lines name the certificates: its
+    /// content is not in the raw configuration, so it is an unresolved reference
+    /// and counts as covering the name.
+    /// </summary>
+    private static bool CoversCertificate(
+        string kind, string operand, string name, string? fullPath)
+    {
+        if (kind == "crt-list") return true;
+
+        if (operand.Contains(name, StringComparison.OrdinalIgnoreCase)) return true;
+
+        // A file operand that is not this file covers nothing.
+        var isDirectory = operand.EndsWith('/');
+        if (!isDirectory) return false;
+
+        if (fullPath is null) return true;
+        return fullPath.StartsWith(
+            operand.EndsWith('/') ? operand : operand + "/",
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Every "ssl crt" and "crt-list" operand in the raw configuration, with
+    /// the keyword that introduced it. Comments are skipped; a line with both
+    /// keywords is read twice, once per keyword.
+    /// </summary>
+    private static IEnumerable<(string Kind, List<string> Targets)>
+        CertificateOperands(string raw)
     {
         foreach (var line in raw.Replace("\r\n", "\n").Split('\n'))
         {
-            if (!line.Contains("ssl crt", StringComparison.OrdinalIgnoreCase) &&
-                !line.Contains("crt-list", StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (line.Contains(name, StringComparison.OrdinalIgnoreCase))
-                return true;
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+            var hash = trimmed.IndexOf('#');
+            if (hash > 0) trimmed = trimmed[..hash].TrimEnd();
+            var tokens = trimmed.Split(
+                new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < tokens.Length - 1; i++)
+            {
+                var kind = tokens[i].ToLowerInvariant();
+                if (kind is not ("crt" or "crt-list")) continue;
+                // Only the "ssl crt" form counts for crt; a bare "crt" is not a
+                // certificate binding in HAProxy.
+                var previous = i > 0 ? tokens[i - 1].ToLowerInvariant() : "";
+                if (kind == "crt" && previous != "ssl") continue;
+                var targets = new List<string>();
+                for (var j = i + 1; j < tokens.Length; j++)
+                {
+                    var token = tokens[j];
+                    if (!token.StartsWith('/')) break;
+                    targets.Add(token);
+                }
+                if (targets.Count > 0)
+                    yield return (kind, targets);
+                i += targets.Count;
+            }
         }
-        return false;
     }
+
+    /// <summary>
+    /// True when the running configuration references the certificate, whether
+    /// by naming the file, through a directory operand that holds it, or through
+    /// a crt-list.
+    /// </summary>
+    internal static bool ReferencesCertificate(
+        string raw, string name, string? fullPath = null) =>
+        ReferencedCertificatePaths(raw, name, fullPath).Count > 0;
 
     private static string SafeCertificateName(string value)
     {
