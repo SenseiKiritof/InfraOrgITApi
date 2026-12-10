@@ -1842,6 +1842,11 @@ public sealed class HaproxyClient : IAsyncDisposable
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException(
                     $"Data Plane API HTTP {(int)response.StatusCode} sul certificato {name}.");
+            var reloadId = response.Headers.TryGetValues("Reload-ID", out var values)
+                ? values.FirstOrDefault()
+                : null;
+            if (!string.IsNullOrEmpty(reloadId))
+                await WaitReloadAsync(version, reloadId, ct);
         }
     }
 
@@ -1889,6 +1894,11 @@ public sealed class HaproxyClient : IAsyncDisposable
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException(
                 $"Data Plane API HTTP {(int)response.StatusCode} sul certificato {name}.");
+        var reloadId = response.Headers.TryGetValues("Reload-ID", out var values)
+            ? values.FirstOrDefault()
+            : null;
+        if (!string.IsNullOrEmpty(reloadId))
+            await WaitReloadAsync(version, reloadId, ct);
     }
 
     public async Task SetServerStateAsync(

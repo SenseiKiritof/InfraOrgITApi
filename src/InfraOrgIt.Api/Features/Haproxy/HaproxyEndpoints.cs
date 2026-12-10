@@ -9,6 +9,7 @@ using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Pagination;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
+using InfraOrgIt.Api.Features.Certificates;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using Microsoft.AspNetCore.Mvc;
@@ -2456,11 +2457,17 @@ public static class HaproxyEndpoints
             .OrderBy(x => x.NotAfter).ThenBy(x => x.StorageName)
             .Select(x => new HaproxyCertificateDto(
                 x.Id, x.StorageName, x.Path, x.Domains, x.Issuer,
-                x.NotBefore, x.NotAfter, x.Size, x.CollectedAt))
+                x.NotBefore, x.NotAfter, x.Size, x.CollectedAt,
+                false, false))
             .ToListAsync(ct);
+        var now = DateTime.UtcNow;
         return Results.Ok(items.Select(x => x with
         {
-            CollectedAt = DateTime.SpecifyKind(x.CollectedAt, DateTimeKind.Utc)
+            CollectedAt = DateTime.SpecifyKind(x.CollectedAt, DateTimeKind.Utc),
+            Expiring30 = CertificateExpiry.Within(
+                x.NotAfter, now, CertificateExpiry.WarningDays),
+            Expiring7 = CertificateExpiry.Within(
+                x.NotAfter, now, CertificateExpiry.CriticalDays)
         }).ToList());
     }
 
@@ -3162,7 +3169,9 @@ public sealed record HaproxyCertificateDto(
     DateTime? NotBefore,
     DateTime? NotAfter,
     long Size,
-    DateTime CollectedAt);
+    DateTime CollectedAt,
+    bool Expiring30,
+    bool Expiring7);
 
 public sealed record HaproxyClusterDto(
     int Id,
