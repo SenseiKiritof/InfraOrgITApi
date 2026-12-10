@@ -45,15 +45,43 @@ public sealed record HaproxyLiveSnapshot(
     IReadOnlyList<HaproxyLiveSeries> Series,
     HaproxyLiveProcess? Process);
 
-public sealed class HaproxyMetricsCache
+public sealed class HaproxyMetricsCache(IConfiguration configuration)
 {
-    private readonly ConcurrentDictionary<int, HaproxyLiveSnapshot> latest = new();
+    private sealed class Ring
+    {
+        public readonly List<HaproxyLiveSnapshot> Items = [];
+        public HaproxyLiveSnapshot? Last;
+    }
 
-    public void Set(int instanceId, HaproxyLiveSnapshot snapshot) =>
-        latest[instanceId] = snapshot;
+    private readonly ConcurrentDictionary<int, Ring> rings = new();
+    private readonly TimeSpan window = TimeSpan.FromMinutes(Math.Clamp(
+        configuration.GetValue("Haproxy:MetricsLiveMinutes", 60), 1, 1440));
+
+    public void Set(int instanceId, HaproxyLiveSnapshot snapshot)
+    {
+        var ring = rings.GetOrAdd(instanceId, _ => new Ring());
+        lock (ring)
+        {
+            ring.Items.Add(snapshot);
+            ring.Last = snapshot;
+            var cutoff = snapshot.At - window;
+            var keep = ring.Items.FindIndex(x => x.At >= cutoff);
+            if (keep > 0) ring.Items.RemoveRange(0, keep);
+        }
+    }
 
     public HaproxyLiveSnapshot? Get(int instanceId) =>
-        latest.TryGetValue(instanceId, out var snapshot) ? snapshot : null;
+        rings.TryGetValue(instanceId, out var ring) ? ring.Last : null;
+
+    public IReadOnlyList<HaproxyLiveSnapshot> Recent(int instanceId, int minutes)
+    {
+        if (!rings.TryGetValue(instanceId, out var ring)) return [];
+        var span = TimeSpan.FromMinutes(Math.Clamp(minutes, 1,
+            (int)window.TotalMinutes));
+        var cutoff = DateTime.UtcNow - span;
+        lock (ring)
+            return ring.Items.Where(x => x.At >= cutoff).ToList();
+    }
 }
 
 public sealed class HaproxyMetricsRunner(
@@ -74,6 +102,10 @@ public sealed class HaproxyMetricsRunner(
     private readonly ConcurrentDictionary<int, Saved> saved = new();
     private readonly TimeSpan statsOnlyInterval = TimeSpan.FromSeconds(
         configuration.GetValue("Haproxy:StatsOnlyIntervalSeconds", 15));
+    private readonly int rollupMinutes = Math.Clamp(
+        configuration.GetValue("Haproxy:MetricsRollupMinutes", 5), 1, 60);
+    private readonly int concurrency = Math.Clamp(
+        configuration.GetValue("Haproxy:MetricsConcurrency", 4), 1, 32);
     private readonly TimeSpan rawRetention = TimeSpan.FromDays(Math.Clamp(
         configuration.GetValue("Haproxy:MetricsRawRetentionDays", 7), 1, 3650));
     private readonly TimeSpan longRetention = TimeSpan.FromDays(Math.Clamp(
@@ -92,8 +124,10 @@ public sealed class HaproxyMetricsRunner(
                               x.Username != null))
             .Select(x => x.Id)
             .ToListAsync(ct);
-        foreach (var id in ids)
+        using var gate = new SemaphoreSlim(concurrency);
+        await Task.WhenAll(ids.Select(async id =>
         {
+            await gate.WaitAsync(ct);
             try
             {
                 await CollectAsync(id, ct);
@@ -103,7 +137,11 @@ public sealed class HaproxyMetricsRunner(
                 logger.LogWarning(exception,
                     "Metriche HAProxy non raccolte per l'istanza {InstanceId}", id);
             }
-        }
+            finally
+            {
+                gate.Release();
+            }
+        }));
     }
 
     private async Task CollectAsync(int instanceId, CancellationToken ct)
@@ -158,7 +196,7 @@ public sealed class HaproxyMetricsRunner(
         var minute = new DateTime(at.Year, at.Month, at.Day, at.Hour,
             at.Minute, 0, DateTimeKind.Utc);
         var five = new DateTime(at.Year, at.Month, at.Day, at.Hour,
-            at.Minute / 5 * 5, 0, DateTimeKind.Utc);
+            at.Minute / rollupMinutes * rollupMinutes, 0, DateTimeKind.Utc);
         var wrote = false;
         if (state.LastMinute != minute)
         {
@@ -168,7 +206,7 @@ public sealed class HaproxyMetricsRunner(
         }
         if (state.LastFiveMinutes != five)
         {
-            await SaveAsync(db, instanceId, 5, five, stats, process, ct);
+            await SaveAsync(db, instanceId, rollupMinutes, five, stats, process, ct);
             state.LastFiveMinutes = five;
             wrote = true;
         }
@@ -181,12 +219,12 @@ public sealed class HaproxyMetricsRunner(
             await db.HaproxyMetricSamples
                 .Where(x => x.HaproxyInstanceId == instanceId &&
                             ((x.ResolutionMinutes == 1 && x.Bucket < raw) ||
-                             (x.ResolutionMinutes == 5 && x.Bucket < longTerm)))
+                             (x.ResolutionMinutes == rollupMinutes && x.Bucket < longTerm)))
                 .ExecuteDeleteAsync(ct);
             await db.HaproxyProcessMetricSamples
                 .Where(x => x.HaproxyInstanceId == instanceId &&
                             ((x.ResolutionMinutes == 1 && x.Bucket < raw) ||
-                             (x.ResolutionMinutes == 5 && x.Bucket < longTerm)))
+                             (x.ResolutionMinutes == rollupMinutes && x.Bucket < longTerm)))
                 .ExecuteDeleteAsync(ct);
             state.LastPrune = at;
         }

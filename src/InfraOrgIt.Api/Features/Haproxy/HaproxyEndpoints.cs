@@ -13,6 +13,7 @@ using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using MySql.EntityFrameworkCore.Extensions;
 
 namespace InfraOrgIt.Api.Features.Haproxy;
 
@@ -100,7 +101,17 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-read");
         group.MapGet("/instances/{id:int}/metrics/series", MetricsSeriesAsync)
             .RequireRateLimiting("haproxy-read");
+        group.MapGet("/overview/live", OverviewLiveAsync)
+            .RequireRateLimiting("haproxy-read");
+        group.MapGet("/overview", GlobalMetricsAsync)
+            .RequireRateLimiting("haproxy-read");
+        group.MapGet("/routes", GlobalRoutesAsync)
+            .RequireRateLimiting("haproxy-read");
+        group.MapGet("/servers", GlobalServersAsync)
+            .RequireRateLimiting("haproxy-read");
         group.MapGet("/instances/{id:int}/protocol", ProtocolAsync)
+            .RequireRateLimiting("haproxy-read");
+        group.MapGet("/instances/{id:int}/protocol/live", ProtocolLiveAsync)
             .RequireRateLimiting("haproxy-read");
         group.MapGet("/instances/{id:int}/certificates", ListCertificatesAsync)
             .RequireRateLimiting("haproxy-read");
@@ -2139,6 +2150,224 @@ public static class HaproxyEndpoints
             StringComparer.Ordinal);
     }
 
+
+    private static async Task<IResult> OverviewLiveAsync(
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyMetricsCache cache,
+        CancellationToken ct)
+    {
+        var info = await access.GetAsync(user, ct);
+        if (info.OperatorEnvironmentIds.Count == 0)
+            return Results.Ok(Array.Empty<HaproxyOverviewLiveDto>());
+        var ids = info.OperatorEnvironmentIds.ToList();
+        var instances = await db.HaproxyInstances.AsNoTracking()
+            .Where(x => ids.Contains(x.Server!.ProviderEnvironmentId) &&
+                        x.MonitoringChoice == "Enabled")
+            .OrderBy(x => x.Server!.Name)
+            .ThenBy(x => x.Name)
+            .Select(x => new
+            {
+                x.Id,
+                x.ServerId,
+                x.Name,
+                ServerName = x.Server!.Name
+            })
+            .ToListAsync(ct);
+        var result = new List<HaproxyOverviewLiveDto>();
+        foreach (var item in instances)
+        {
+            var live = cache.Get(item.Id);
+            if (live is null) continue;
+            result.Add(new HaproxyOverviewLiveDto(
+                item.Id, item.ServerId, item.Name, item.ServerName,
+                live.At, live.Series, live.Process));
+        }
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> GlobalMetricsAsync(
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var info = await access.GetAsync(user, ct);
+        if (info.OperatorEnvironmentIds.Count == 0)
+            return Results.Ok(Array.Empty<HaproxyGlobalMetricsDto>());
+        var minutes = Math.Clamp(
+            PageRequest.IntQuery(http, "range") ?? 60, 5, 129_600);
+        var resolution = minutes > 10_080 ? 5 : 1;
+        var since = DateTime.UtcNow.AddMinutes(-minutes);
+        var ids = info.OperatorEnvironmentIds.ToList();
+        var instances = await db.HaproxyInstances.AsNoTracking()
+            .Where(x => ids.Contains(x.Server!.ProviderEnvironmentId))
+            .OrderBy(x => x.Server!.Name).ThenBy(x => x.Name)
+            .Select(x => new { x.Id, x.Name })
+            .ToListAsync(ct);
+        var instanceIds = instances.Select(x => x.Id).ToList();
+        var rows = await db.HaproxyMetricSamples.AsNoTracking()
+            .Where(x => instanceIds.Contains(x.HaproxyInstanceId) &&
+                        x.ResolutionMinutes == resolution &&
+                        x.Bucket >= since)
+            .OrderBy(x => x.HaproxyInstanceId)
+            .ThenBy(x => x.Bucket)
+            .ThenBy(x => x.Proxy)
+            .ThenBy(x => x.Server)
+            .ToListAsync(ct);
+        var result = new List<HaproxyGlobalMetricsDto>();
+        foreach (var instance in instances)
+        {
+            var instanceRows = rows.Where(x => x.HaproxyInstanceId == instance.Id);
+            var previous = new Dictionary<string, HaproxyMetricSample>();
+            var points = new Dictionary<DateTime, MetricAccumulator>();
+            foreach (var row in instanceRows)
+            {
+                var key = $"{row.Kind}|{row.Proxy}|{row.Server}";
+                previous.TryGetValue(key, out var before);
+                previous[key] = row;
+                if (!points.TryGetValue(row.Bucket, out var accumulator))
+                    points[row.Bucket] = accumulator = new MetricAccumulator();
+                accumulator.Add(row, before);
+            }
+            var list = Downsample(points.OrderBy(x => x.Key)
+                .Select(x => x.Value.ToDto(x.Key))
+                .ToList());
+            result.Add(new HaproxyGlobalMetricsDto(instance.Id, instance.Name, list));
+        }
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> GlobalRoutesAsync(
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var ids = await OperatorIdsAsync(access, user, ct);
+        if (ids.Count == 0) return Results.Ok(Array.Empty<HaproxyGlobalRouteDto>());
+        var limit = Math.Clamp(PageRequest.IntQuery(http, "limit") ?? 200, 1, 1000);
+        var serverId = PageRequest.IntQuery(http, "serverId");
+        var q = http.Request.Query["q"].ToString().Trim();
+        var query = db.HaproxyRouteSnapshots.AsNoTracking()
+            .Where(x => ids.Contains(x.HaproxyInstance!.Server!.ProviderEnvironmentId));
+        if (serverId is not null)
+            query = query.Where(x => x.HaproxyInstance!.ServerId == serverId.Value);
+        if (q.Length > 0)
+            query = query.Where(x => x.Host.Contains(q) || x.Backend.Contains(q));
+        var items = await query.OrderBy(x => x.HaproxyInstanceId)
+            .ThenBy(x => x.Host).ThenBy(x => x.Path)
+            .Take(limit)
+            .Select(x => new HaproxyGlobalRouteDto(
+                x.HaproxyInstanceId, x.Id, x.Frontend, x.Bind, x.Mode,
+                x.Host, x.Path, x.Backend, x.IsDefault, x.RawCondition,
+                x.ConfigurationVersion, x.CollectedAt))
+            .ToListAsync(ct);
+        return Results.Ok(items);
+    }
+
+    private static async Task<IResult> GlobalServersAsync(
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        CancellationToken ct)
+    {
+        var ids = await OperatorIdsAsync(access, user, ct);
+        if (ids.Count == 0) return Results.Ok(Array.Empty<HaproxyGlobalServerDto>());
+        var limit = Math.Clamp(PageRequest.IntQuery(http, "limit") ?? 200, 1, 1000);
+        var serverId = PageRequest.IntQuery(http, "serverId");
+        var q = http.Request.Query["q"].ToString().Trim();
+        var query = db.HaproxyServerSnapshots.AsNoTracking()
+            .Where(x => ids.Contains(x.HaproxyInstance!.Server!.ProviderEnvironmentId));
+        if (serverId is not null)
+            query = query.Where(x => x.HaproxyInstance!.ServerId == serverId.Value);
+        if (q.Length > 0)
+            query = query.Where(x => x.Backend.Contains(q) || x.Server.Contains(q));
+        var items = await query.OrderBy(x => x.HaproxyInstanceId)
+            .ThenBy(x => x.Backend).ThenBy(x => x.Server)
+            .Take(limit)
+            .Select(x => new HaproxyGlobalServerDto(
+                x.HaproxyInstanceId, x.Id, x.Backend, x.Server, x.Address,
+                x.Status, x.CheckStatus, x.Weight, x.Configured, x.Runtime,
+                x.Check, x.Backup, x.CollectedAt))
+            .ToListAsync(ct);
+        return Results.Ok(items);
+    }
+
+    private static async Task<IResult> ProtocolLiveAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyStatsClientFactory statsClients,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireOperatorAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        if (string.IsNullOrWhiteSpace(instance.StatsBaseUrl))
+            throw Guard.Unprocessable(
+                "Azione disponibile solo con la pagina stats configurata.");
+        try
+        {
+            await using var client = await statsClients.CreateAsync(
+                instance, instance.Server, ct);
+            var (columns, rows) = HaproxyStatsCsv.SplitTable(
+                await client.GetCsvAsync(ct));
+            return Results.Ok(
+                new HaproxyProtocolLiveDto(DateTime.UtcNow, columns, rows));
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_stats_failed",
+                "Errore nella comunicazione con la pagina stats.", exception);
+        }
+    }
+
+    private static async Task<List<int>> OperatorIdsAsync(
+        EnvironmentAccessService access,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var info = await access.GetAsync(user, ct);
+        return info.OperatorEnvironmentIds.ToList();
+    }
+
+    private static IReadOnlyList<HaproxyMetricPointDto> Downsample(
+        List<HaproxyMetricPointDto> points, int max = 100)
+    {
+        if (points.Count <= max) return points;
+        var size = (int)Math.Ceiling(points.Count / (double)max);
+        var result = new List<HaproxyMetricPointDto>();
+        for (var i = 0; i < points.Count; i += size)
+        {
+            var chunk = points.Skip(i).Take(size).ToList();
+            result.Add(new HaproxyMetricPointDto(
+                chunk[^1].Timestamp,
+                chunk.Sum(x => x.Req),
+                chunk.Sum(x => x.H4xx),
+                chunk.Sum(x => x.H5xx),
+                chunk.Sum(x => x.Bin),
+                chunk.Sum(x => x.Bout),
+                chunk.Sum(x => x.Scur),
+                chunk.Sum(x => x.Qcur),
+                (long)chunk.Average(x => x.Rtime),
+                (long)chunk.Average(x => x.Ctime),
+                (long)chunk.Average(x => x.Ttime),
+                (long)chunk.Average(x => x.Qtime)));
+        }
+        return result;
+    }
+
     private static async Task<IResult> ProtocolAsync(
         int id,
         HttpContext http,
@@ -2481,9 +2710,9 @@ public static class HaproxyEndpoints
             point.Add(row, before);
         }
 
-        return Results.Ok(points.OrderBy(x => x.Key)
+        return Results.Ok(Downsample(points.OrderBy(x => x.Key)
             .Select(x => x.Value.ToDto(x.Key))
-            .ToList());
+            .ToList()));
     }
 
     private static async Task<IResult> MetricsSeriesAsync(
@@ -2847,6 +3076,54 @@ public sealed record HaproxyDeploymentDto(
     string ServerAddress,
     int? HostPort,
     string? ApplicationName);
+
+public sealed record HaproxyOverviewLiveDto(
+    int InstanceId,
+    int ServerId,
+    string Name,
+    string ServerName,
+    DateTime At,
+    IReadOnlyList<HaproxyLiveSeries> Series,
+    HaproxyLiveProcess? Process);
+
+public sealed record HaproxyGlobalMetricsDto(
+    int InstanceId,
+    string Name,
+    IReadOnlyList<HaproxyMetricPointDto> Points);
+
+public sealed record HaproxyGlobalRouteDto(
+    int InstanceId,
+    int Id,
+    string Frontend,
+    string Bind,
+    string Mode,
+    string Host,
+    string Path,
+    string Backend,
+    bool IsDefault,
+    string? RawCondition,
+    int? ConfigurationVersion,
+    DateTime CollectedAt);
+
+public sealed record HaproxyGlobalServerDto(
+    int InstanceId,
+    int Id,
+    string Backend,
+    string Server,
+    string Address,
+    string Status,
+    string? CheckStatus,
+    int? Weight,
+    bool Configured,
+    bool Runtime,
+    string? Check,
+    bool Backup,
+    DateTime CollectedAt);
+
+public sealed record HaproxyProtocolLiveDto(
+    DateTime At,
+    IReadOnlyList<string> Columns,
+    IReadOnlyList<IReadOnlyList<string>> Rows);
 
 public sealed record HaproxyMetricPointDto(
     DateTime Timestamp,
