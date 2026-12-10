@@ -332,6 +332,137 @@ public sealed class HaproxyCertificateTabTests : IAsyncLifetime
         Assert.Equal(1, versions);
     }
 
+
+    // 7. replace con thumbprint NUOVO su un record che ha target anche in un
+    //    ambiente dove l'utente non e' ServerAdmin: 403 e nessuna versione.
+    [Fact]
+    public async Task Replace_with_a_new_thumbprint_on_a_shared_record_is_forbidden()
+    {
+        var suffix = "repl" + Guid.NewGuid().ToString("N")[..6];
+        var seeded = await SeedAsync(suffix);
+        using var admin = await ClientForAsync("tab.repl",
+            seeded.ProviderEnvironmentId);
+
+        // The certificate currently deployed here, with a target in a foreign
+        // environment. Its own thumbprint is the OLD one; the replace brings a
+        // NEW one, which is why a thumbprint lookup alone would skip the check.
+        int sharedCertificateId;
+        await using (var db = Db())
+        {
+            var foreignProvider = new Provider { Name = "Repl Foreign " + suffix };
+            var foreignEnvironment = new EnvironmentDefinition
+            {
+                Name = "Repl Foreign Env " + suffix,
+                Description = ""
+            };
+            db.Providers.Add(foreignProvider);
+            db.EnvironmentDefinitions.Add(foreignEnvironment);
+            await db.SaveChangesAsync();
+            var foreign = new ProviderEnvironment
+            {
+                ProviderId = foreignProvider.Id,
+                EnvironmentDefinitionId = foreignEnvironment.Id
+            };
+            db.ProviderEnvironments.Add(foreign);
+            await db.SaveChangesAsync();
+
+            var shared = new Certificate
+            {
+                Name = "Repl shared " + suffix,
+                Source = "Imported",
+                Status = "Valid",
+                Subject = "",
+                Issuer = "",
+                SerialNumber = "",
+                Thumbprint = "old-" + suffix,
+                HasPrivateKey = true
+            };
+            db.Certificates.Add(shared);
+            await db.SaveChangesAsync();
+            db.CertificateVersions.Add(new CertificateVersion
+            {
+                CertificateId = shared.Id,
+                Pem = "",
+                Thumbprint = shared.Thumbprint,
+                Issuer = "",
+                Subject = "",
+                Source = "Imported"
+            });
+            db.CertificateTargets.Add(new CertificateTarget
+            {
+                CertificateId = shared.Id,
+                Host = $"repl-{suffix}.example",
+                Port = 443,
+                Source = "ProxyRoute",
+                ProviderEnvironmentId = foreign.Id
+            });
+            // Deployed to this instance under the storage name the replace uses.
+            db.CertificateDeployments.Add(new CertificateDeployment
+            {
+                CertificateId = shared.Id,
+                Kind = "HaproxyStorage",
+                HaproxyInstanceId = seeded.InstanceId,
+                StorageName = "site.pem",
+                Status = "Ok"
+            });
+            await db.SaveChangesAsync();
+            sharedCertificateId = shared.Id;
+        }
+
+        using var newCertificate = SelfSigned($"repl-{suffix}.example", withKey: true);
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(
+                System.Text.Encoding.UTF8.GetBytes(
+                    $"{newCertificate.Pem}\n{newCertificate.KeyPem}")),
+            "file", "site.pem");
+        using var response = await SendFormAsync(
+            admin,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates/site.pem",
+            form, HttpMethod.Put);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(_executor.Deployments);
+        await using var check = Db();
+        var versions = await check.CertificateVersions.CountAsync(x =>
+            x.CertificateId == sharedCertificateId);
+        Assert.Equal(1, versions);
+    }
+
+    // 8. certificato referenziato ma fuori dallo storage gestito: delete e
+    //    replace devono rispondere 4xx con un messaggio chiaro, non 404/500.
+    [Fact]
+    public async Task Certificate_outside_the_managed_storage_is_refused_with_a_message()
+    {
+        var seeded = await SeedAsync("outside");
+        _executor.UnmanagedCertificates.Add("external.pem");
+        _executor.ReferencedPaths["external.pem"] =
+            ["/etc/haproxy/certs/external.pem"];
+        using var admin = await ClientForAsync("tab.outside",
+            seeded.ProviderEnvironmentId);
+
+        using var deleteResponse = await SendAsync(
+            admin, HttpMethod.Delete,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates/external.pem");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, deleteResponse.StatusCode);
+        var deleteBody = await deleteResponse.Content.ReadAsStringAsync();
+        Assert.Contains("storage gestito", deleteBody);
+
+        using var certificate = SelfSigned("outside.example", withKey: true);
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(
+                System.Text.Encoding.UTF8.GetBytes(
+                    $"{certificate.Pem}\n{certificate.KeyPem}")),
+            "file", "external.pem");
+        using var replaceResponse = await SendFormAsync(
+            admin,
+            $"/api/haproxy/instances/{seeded.InstanceId}/certificates/external.pem",
+            form, HttpMethod.Put);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, replaceResponse.StatusCode);
+        var replaceBody = await replaceResponse.Content.ReadAsStringAsync();
+        Assert.Contains("storage gestito", replaceBody);
+        Assert.Contains("/etc/haproxy/certs/external.pem", replaceBody);
+    }
+
     private InfraOrgItDbContext Db() =>
         new(new DbContextOptionsBuilder<InfraOrgItDbContext>()
             .UseMySQL(_connectionString).Options);
@@ -454,10 +585,17 @@ public sealed class HaproxyCertificateTabTests : IAsyncLifetime
         return await client.SendAsync(request);
     }
 
+    private static Task<HttpResponseMessage> SendFormAsync(
+        HttpClient client, string url, MultipartFormDataContent form) =>
+        SendFormAsync(client, url, form, HttpMethod.Post);
+
     private static async Task<HttpResponseMessage> SendFormAsync(
-        HttpClient client, string url, MultipartFormDataContent form)
+        HttpClient client,
+        string url,
+        MultipartFormDataContent form,
+        HttpMethod method)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
+        using var request = new HttpRequestMessage(method, url)
         {
             Content = form
         };
@@ -507,11 +645,32 @@ public sealed class HaproxyCertificateTabTests : IAsyncLifetime
         public List<CertificateDeployment> Deployments { get; } = [];
         public List<(int InstanceId, string StorageName)> Removals { get; } = [];
 
+        /// <summary>Names the fake treats as outside the managed storage.</summary>
+        public HashSet<string> UnmanagedCertificates { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Paths the fake says the configuration references per name.</summary>
+        public Dictionary<string, List<string>> ReferencedPaths { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
         public Task<CertificateDeployment> ExecuteAsync(
             CertificateDeployment deployment,
             ClaimsPrincipal user,
             CancellationToken ct)
         {
+            // Same guard the real service applies to a deploy: a certificate
+            // whose configuration path is outside the managed storage cannot be
+            // written from here.
+            if (deployment.StorageName is string name &&
+                UnmanagedCertificates.Contains(name))
+                throw new InfraOrgIt.Api.BuildingBlocks.Errors.ApiException(
+                    StatusCodes.Status422UnprocessableEntity,
+                    "unprocessable",
+                    "Il certificato non è nello storage gestito dalla Data Plane API " +
+                    "dell'istanza: non è possibile sostituirlo o eliminarlo da qui." +
+                    (ReferencedPaths.TryGetValue(name, out var paths)
+                        ? $" La configurazione lo usa da: {string.Join(", ", paths)}."
+                        : ""));
             deployment.Status = "Ok";
             deployment.LastDeployedAt = DateTime.UtcNow;
             deployment.LastDeployedBy = user.Identity?.Name;
@@ -525,6 +684,17 @@ public sealed class HaproxyCertificateTabTests : IAsyncLifetime
             ClaimsPrincipal user,
             CancellationToken ct)
         {
+            // Same order the real service applies: managed storage first, then
+            // the referenced-certificate guard.
+            if (UnmanagedCertificates.Contains(storageName))
+                throw new InfraOrgIt.Api.BuildingBlocks.Errors.ApiException(
+                    StatusCodes.Status422UnprocessableEntity,
+                    "unprocessable",
+                    "Il certificato non è nello storage gestito dalla Data Plane API " +
+                    "dell'istanza: non è possibile sostituirlo o eliminarlo da qui." +
+                    (ReferencedPaths.TryGetValue(storageName, out var paths)
+                        ? $" La configurazione lo usa da: {string.Join(", ", paths)}."
+                        : ""));
             if (ReferencesCertificate)
                 throw new InfraOrgIt.Api.BuildingBlocks.Errors.ApiException(
                     StatusCodes.Status422UnprocessableEntity,

@@ -4083,34 +4083,36 @@ public static class HaproxyEndpoints
     }
 
     /// <summary>
-    /// The certificate identity is its thumbprint. When the catalogue already
-    /// holds it and its targets sit in environments the caller cannot
-    /// administer, writing a new version would change what those environments
-    /// serve: answer 403 before any write.
+    /// A certificate write reaches the environments of every target of the
+    /// record it touches, not only the environment of this instance. The record
+    /// is the one the import will write to: the current one already deployed
+    /// here under this storage name (a replace carries a new thumbprint, so the
+    /// thumbprint alone would resolve to nothing), otherwise the record the
+    /// incoming thumbprint matches. If any target sits in an environment the
+    /// caller does not administer, the answer is 403 before anything is written.
     /// </summary>
     private static async Task RequireAccessToCertificateEnvironmentsAsync(
         ClaimsPrincipal user,
         EnvironmentAccessService access,
         InfraOrgItDbContext db,
+        int instanceId,
+        string storageName,
         string pem,
+        CertificateImportService imports,
         CancellationToken ct)
     {
-        var certificates = CertificateProbe.ParsePem(pem);
-        if (certificates.Count == 0) return;
-        string thumbprint;
-        try
-        {
-            thumbprint = CertificateProbe.ThumbprintOf(certificates[0]);
-        }
-        finally
-        {
-            foreach (var item in certificates) item.Dispose();
-        }
-
-        var certificateId = await db.Certificates.AsNoTracking()
-            .Where(x => x.Thumbprint == thumbprint)
-            .Select(x => (int?)x.Id)
+        // The record this write lands on: the one already deployed to this
+        // instance under the same storage name wins, because that is what a
+        // replace rewrites. A brand-new certificate resolves to nothing.
+        var certificateId = await db.CertificateDeployments.AsNoTracking()
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Kind == "HaproxyStorage" &&
+                        x.StorageName == storageName)
+            .OrderByDescending(x => x.Id)
+            .Select(x => (int?)x.CertificateId)
             .FirstOrDefaultAsync(ct);
+        certificateId ??= await imports.ResolveTargetCertificateIdAsync(
+            new CertificateImportRequest(CombinedPem: pem), ct);
         if (certificateId is null) return;
 
         var environmentIds = await db.CertificateTargets.AsNoTracking()
@@ -4152,7 +4154,7 @@ public static class HaproxyEndpoints
             // record, so the caller must administer every environment those
             // targets belong to, not just the instance's.
             await RequireAccessToCertificateEnvironmentsAsync(
-                user, access, db, pem, ct);
+                user, access, db, id, name, pem, imports, ct);
 
             var imported = await imports.ImportAsync(
                 new CertificateImportRequest(
@@ -4325,6 +4327,36 @@ public static class HaproxyEndpoints
                 "HAProxy non serve TLS senza chiave: caricare un PEM con certificato e chiave privata.");
         HaproxyCertificatePem.Validate(pem);
         return (name, pem);
+    }
+
+    /// <summary>
+    /// The absolute paths the running configuration points at for a given
+    /// certificate name, taken from every "ssl crt" and "crt-list" line. Used to
+    /// tell "managed by the Data Plane API storage" from "a file someone placed
+    /// by hand", and to say where the configuration actually expects it.
+    /// </summary>
+    internal static IReadOnlyList<string> ReferencedCertificatePaths(
+        string raw, string name)
+    {
+        var paths = new List<string>();
+        foreach (var line in raw.Replace("\r\n", "\n").Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+            if (!trimmed.Contains("ssl crt", StringComparison.OrdinalIgnoreCase) &&
+                !trimmed.Contains("crt-list", StringComparison.OrdinalIgnoreCase))
+                continue;
+            foreach (var token in trimmed.Split(
+                         new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!token.Contains(name, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!token.StartsWith('/')) continue;
+                if (paths.Contains(token, StringComparer.OrdinalIgnoreCase)) continue;
+                paths.Add(token);
+            }
+        }
+        return paths;
     }
 
     internal static bool ReferencesCertificate(string raw, string name)

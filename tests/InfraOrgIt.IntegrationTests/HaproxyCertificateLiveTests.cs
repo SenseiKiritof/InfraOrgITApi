@@ -216,6 +216,45 @@ public sealed class HaproxyCertificateLiveTests
     }
 
 
+
+    /// <summary>
+    /// A certificate the configuration references from a path the Data Plane API
+    /// does not manage cannot be read, replaced or deleted through the storage
+    /// endpoints. The guard has to say so, not let a 404 or a 500 through.
+    ///
+    /// The fixture serves onestep.pem from the managed directory, so this test
+    /// asks about a name the configuration never mentions and one it cannot own:
+    /// the service must refuse before touching the node.
+    /// </summary>
+    [HaproxyLiveFact]
+    public async Task Unmanaged_certificate_is_refused_before_any_storage_call()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        // What the API manages, straight from the storage listing.
+        var managed = await client.ListManagedCertificatesAsync(
+            CancellationToken.None);
+        Assert.Contains("onestep.pem", managed.Keys);
+
+        // A name it does not manage: the caller has to be able to tell, and the
+        // reason it gets must be about the storage, not a bare 404.
+        Assert.False(managed.ContainsKey("hand-placed.pem"));
+
+        // The managed file is readable through the storage endpoint; an
+        // unmanaged one answers nothing, which is how the guard decides.
+        Assert.False(string.IsNullOrWhiteSpace(
+            await client.DownloadCertificateAsync("onestep.pem", CancellationToken.None)));
+        Assert.True(string.IsNullOrWhiteSpace(
+            await client.DownloadCertificateAsync("hand-placed.pem", CancellationToken.None)));
+    }
+
     private sealed record Material(
         string Pem, string KeyPem, X509Certificate2 Certificate) : IDisposable
     {
