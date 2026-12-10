@@ -364,6 +364,7 @@ public static class CertificateEndpoints
         InfraOrgItDbContext db,
         IOptions<CertificateOptions> options,
         CertificateKeyCipher cipher,
+        CertificateImportService imports,
         CancellationToken ct)
     {
         await access.RequireSystemAdminAsync(user, ct);
@@ -411,194 +412,28 @@ public static class CertificateEndpoints
             CertificateProbe.ExtractPemBlocks(allPem).Count == 0)
             throw Guard.Unprocessable("Il PEM non contiene un certificato.");
 
-        var certificates = CertificateProbe.ParsePem(allPem);
-        if (certificates.Count == 0)
-            throw Guard.Unprocessable("Il PEM non è un certificato leggibile.");
-
         var keyPem = keyParts
             .Select(CertificateKeyMaterial.ExtractPrivateKeyPem)
             .FirstOrDefault(x => x is not null)
             ?? CertificateKeyMaterial.ExtractPrivateKeyPem(allPem);
 
-        string? storedKeyPem = null;
-        if (keyPem is not null)
-        {
-            if (!cipher.CanEncrypt)
-                throw Guard.Unprocessable(
-                    "Configurare Certificates:KeyEncryptionKeys per conservare la chiave privata.");
-            if (!CertificateKeyMaterial.TryCreateWithKey(
-                    CertificateKeyMaterial.PublicPem(certificates), keyPem,
-                    out var withKey, out var keyError))
-                throw Guard.Unprocessable(keyError ?? "Chiave privata non valida.");
-            try
-            {
-                storedKeyPem = CertificateKeyMaterial.ExportPrivateKeyPem(withKey!);
-            }
-            finally
-            {
-                withKey?.Dispose();
-            }
-        }
+        var imported = await imports.ImportAsync(
+            new CertificateImportRequest(
+                CombinedPem: allPem,
+                PrivateKeyPem: keyPem,
+                Name: form["name"].ToString(),
+                Host: form["host"].ToString(),
+                Port: int.TryParse(form["port"].ToString(), out var parsedPort)
+                    ? parsedPort
+                    : null,
+                Environment: form["environment"].ToString(),
+                Owner: form["owner"].ToString(),
+                Notes: form["notes"].ToString(),
+                AutoRenew: ParseBool(form["autoRenew"].ToString()),
+                RenewalDays: ParseInt(form["renewalDays"].ToString())),
+            user, ct);
 
-        var hasKey = storedKeyPem is not null;
-        var leaf = certificates[0];
-        var thumbprint = CertificateProbe.ThumbprintOf(leaf);
-        var now = DateTime.UtcNow;
-        var warningDays = options.Value.ExpiryWarningDays;
-
-        var name = CertificateNames.Optional(form["name"].ToString());
-        var host = CertificateProbe.NormalizeHost(form["host"].ToString());
-        var port = int.TryParse(form["port"].ToString(), out var parsedPort)
-            ? Guard.Port(parsedPort, "port")
-            : 443;
-        var environment = Guard.OptionalText(
-            form["environment"].ToString(), "environment", 200);
-        var owner = Guard.OptionalText(form["owner"].ToString(), "owner", 200);
-        var notes = Guard.OptionalText(form["notes"].ToString(), "notes", 1000);
-        var autoRenew = ParseBool(form["autoRenew"].ToString());
-        var renewalDays = ParseInt(form["renewalDays"].ToString());
-
-        var certificate = await db.Certificates
-            .FirstOrDefaultAsync(x => x.Thumbprint == thumbprint, ct);
-
-        if (certificate is null)
-        {
-            certificate = new Certificate
-            {
-                Name = name ?? CertificateNames.Sanitized(CertificateName(leaf)) ?? host ?? "Certificato",
-                Source = "Imported",
-                Status = CertificateProbe.CertificateStatus(
-                    leaf.NotAfter.ToUniversalTime(), now, warningDays),
-                Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
-                Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
-                SerialNumber = CertificateProbe.Clip(leaf.SerialNumber, 100) ?? "",
-                Thumbprint = thumbprint,
-                NotBefore = leaf.NotBefore.ToUniversalTime(),
-                NotAfter = leaf.NotAfter.ToUniversalTime(),
-                SubjectAlternativeNames =
-                    CertificateProbe.Clip(CertificateProbe.DnsNames(leaf), 1000) ?? "",
-                KeyAlgorithm = CertificateProbe.KeyAlgorithmOf(leaf),
-                HasPrivateKey = hasKey,
-                EnvironmentLabel = environment,
-                RenewalDays = renewalDays ?? 30
-            };
-            if (owner is not null) certificate.Owner = owner;
-            if (notes is not null) certificate.Notes = notes;
-            if (autoRenew is not null) certificate.AutoRenew = autoRenew.Value;
-            db.Certificates.Add(certificate);
-            await db.SaveChangesAsync(ct);
-        }
-        else
-        {
-            if (certificate.Source == "Discovered")
-                certificate.Source = "Imported";
-            if (owner is not null) certificate.Owner = owner;
-            if (notes is not null) certificate.Notes = notes;
-            if (autoRenew is not null) certificate.AutoRenew = autoRenew.Value;
-            if (renewalDays is not null) certificate.RenewalDays = renewalDays.Value;
-            if (hasKey) certificate.HasPrivateKey = true;
-            await db.SaveChangesAsync(ct);
-        }
-
-        var version = await db.CertificateVersions
-            .FirstOrDefaultAsync(x => x.CertificateId == certificate.Id &&
-                                      x.Thumbprint == thumbprint, ct);
-        if (version is null)
-        {
-            version = new CertificateVersion
-            {
-                CertificateId = certificate.Id,
-                Pem = CertificateKeyMaterial.PublicPem(certificates),
-                Thumbprint = thumbprint,
-                NotBefore = leaf.NotBefore.ToUniversalTime(),
-                NotAfter = leaf.NotAfter.ToUniversalTime(),
-                Issuer = CertificateProbe.Clip(leaf.Issuer, 500) ?? "",
-                Subject = CertificateProbe.Clip(leaf.Subject, 500) ?? "",
-                Source = certificate.Source
-            };
-            db.CertificateVersions.Add(version);
-            await db.SaveChangesAsync(ct);
-        }
-
-        if (hasKey)
-        {
-            var (ciphertext, keyVersion) =
-                cipher.Encrypt(storedKeyPem!);
-            var stored = await db.CertificateKeys.FirstOrDefaultAsync(
-                x => x.CertificateVersionId == version.Id && x.Purpose == "Deploy", ct);
-            if (stored is null)
-            {
-                stored = new CertificateKey
-                {
-                    CertificateId = certificate.Id,
-                    CertificateVersionId = version.Id,
-                    Purpose = "Deploy"
-                };
-                db.CertificateKeys.Add(stored);
-            }
-
-            stored.Ciphertext = ciphertext;
-            stored.KeyVersion = keyVersion;
-            stored.RetainUntil = now.AddDays(Math.Max(options.Value.KeyRetentionDays, 1));
-            stored.CreatedBy = user.Identity?.Name;
-            await db.SaveChangesAsync(ct);
-        }
-
-        if (host is not null)
-        {
-            var target = await db.CertificateTargets
-                .FirstOrDefaultAsync(x => x.Host == host && x.Port == port, ct);
-            if (target is null)
-            {
-                target = new CertificateTarget
-                {
-                    Host = host,
-                    Port = port,
-                    Source = "Manual",
-                    EnvironmentLabel = environment
-                };
-                db.CertificateTargets.Add(target);
-            }
-
-            target.CertificateId = certificate.Id;
-            target.MatchStatus = MatchStatusFor(target);
-            await db.SaveChangesAsync(ct);
-        }
-        else
-        {
-            var names = CertificateProbe.DnsNames(leaf)?
-                .Split(',', StringSplitOptions.RemoveEmptyEntries)
-                .Select(CertificateProbe.NormalizeHost)
-                .OfType<string>()
-                .ToList() ?? [];
-            List<CertificateTarget> targets = names.Count == 0
-                ? []
-                : await db.CertificateTargets
-                    .Where(x => x.IsActive && names.Contains(x.Host))
-                    .ToListAsync(ct);
-            if (targets.Count == 0 && names.Count > 0)
-            {
-                var created = new CertificateTarget
-                {
-                    Host = names[0],
-                    Port = 443,
-                    Source = "Manual",
-                    EnvironmentLabel = environment
-                };
-                db.CertificateTargets.Add(created);
-                targets = [created];
-            }
-
-            foreach (var target in targets)
-            {
-                target.CertificateId = certificate.Id;
-                target.MatchStatus = MatchStatusFor(target);
-            }
-
-            await db.SaveChangesAsync(ct);
-        }
-
-        var detail = await BuildDetailAsync(db, certificate.Id, ct);
+        var detail = await BuildDetailAsync(db, imported.Certificate.Id, ct);
         return Results.Ok(detail);
     }
 
