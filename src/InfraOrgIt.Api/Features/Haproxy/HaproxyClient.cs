@@ -1862,6 +1862,21 @@ public sealed class HaproxyClient : IAsyncDisposable
         }
     }
 
+    public async Task<string?> DownloadCertificateAsync(
+        string name, CancellationToken ct)
+    {
+        var version = await DetectVersionAsync(ct);
+        using var response = await http.GetAsync(
+            $"{version}/services/haproxy/storage/ssl_certificates/{Uri.EscapeDataString(name)}",
+            ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException(
+                $"Data Plane API HTTP {(int)response.StatusCode} sul certificato {name}.");
+        return await response.Content.ReadAsStringAsync(ct);
+    }
+
     public async Task DeleteCertificateAsync(string name, CancellationToken ct)
     {
         var version = await DetectVersionAsync(ct);

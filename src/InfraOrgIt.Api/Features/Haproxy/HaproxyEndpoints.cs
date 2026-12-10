@@ -2549,7 +2549,15 @@ public static class HaproxyEndpoints
         {
             await using var client = await clients.CreateAsync(
                 loaded.Instance, loaded.Server, ct);
+            var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+            if (ReferencesCertificate(raw, clean))
+                throw Guard.Unprocessable(
+                    "Il certificato è referenziato da bind o crt-list: rimuovere i riferimenti prima di eliminarlo.");
             await client.DeleteCertificateAsync(clean, ct);
+        }
+        catch (ApiException)
+        {
+            throw;
         }
         catch (Exception)
         {
@@ -2617,20 +2625,21 @@ public static class HaproxyEndpoints
             !pem.Contains("CERTIFICATE", StringComparison.Ordinal))
             throw Guard.Unprocessable(
                 "Il PEM deve contenere certificato e chiave privata.");
-        try
-        {
-            var certificates = new X509Certificate2Collection();
-            certificates.ImportFromPem(pem);
-            if (certificates.Count == 0)
-                throw new FormatException();
-        }
-        catch (Exception exception) when (exception is CryptographicException
-                                              or FormatException
-                                              or ArgumentException)
-        {
-            throw Guard.Unprocessable("PEM non valido.");
-        }
+        HaproxyCertificatePem.Validate(pem);
         return (name, pem);
+    }
+
+    internal static bool ReferencesCertificate(string raw, string name)
+    {
+        foreach (var line in raw.Replace("\r\n", "\n").Split('\n'))
+        {
+            if (!line.Contains("ssl crt", StringComparison.OrdinalIgnoreCase) &&
+                !line.Contains("crt-list", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (line.Contains(name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static string SafeCertificateName(string value)

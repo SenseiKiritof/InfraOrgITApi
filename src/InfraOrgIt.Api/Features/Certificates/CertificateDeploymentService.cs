@@ -189,10 +189,21 @@ public sealed partial class CertificateDeploymentService(
             : deployment.StorageName;
 
         await using var client = await factory.CreateAsync(instance, server, ct);
+        var previous = await client.DownloadCertificateAsync(storageName, ct);
         await client.UploadOrReplaceCertificateAsync(storageName, combinedPem, ct);
         await cache.InvalidateAsync(instance.Id);
 
-        return await VerifyServedAsync(certificate, deployment, ct);
+        var verified = await VerifyServedAsync(certificate, deployment, ct);
+        if (verified.Status == "Mismatch" && !string.IsNullOrEmpty(previous))
+        {
+            await client.UploadOrReplaceCertificateAsync(
+                storageName, previous, ct);
+            await cache.InvalidateAsync(instance.Id);
+            return ("Mismatch",
+                (verified.Warning ?? "") +
+                " Ripristinato il certificato precedente.");
+        }
+        return verified;
     }
 
     private async Task<(string Status, string? Warning)> DeployFilesAsync(
