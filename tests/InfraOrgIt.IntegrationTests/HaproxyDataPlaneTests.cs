@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
@@ -11,20 +12,40 @@ namespace InfraOrgIt.IntegrationTests;
 /// Runs against the disposable HAProxy 3.2 / Data Plane API 3.2.20 stack in
 /// tools/haproxy-test. Skipped when HAPROXY_TEST_URL is not set.
 /// </summary>
+public sealed class HaproxyLiveFactAttribute : FactAttribute
+{
+    public HaproxyLiveFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("HAPROXY_TEST_URL")))
+            Skip = "HAPROXY_TEST_URL non impostata";
+    }
+}
+
+/// <summary>
+/// Shares one live HAProxy and reloads it, so the tests must not run in
+/// parallel: a concurrent reload leaves the stats socket in a state where the
+/// Data Plane API panics with a 500.
+/// </summary>
+[CollectionDefinition("haproxy-live", DisableParallelization = true)]
+public sealed class HaproxyLiveCollection
+{
+}
+
+[Collection("haproxy-live")]
 public sealed class HaproxyDataPlaneTests
 {
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_applies_and_deletes_a_route_preserving_fixture_directives()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
         var configuration = await client.ReadConfigurationAsync(
@@ -35,7 +56,6 @@ public sealed class HaproxyDataPlaneTests
             item.GetProperty("name").GetString() == "be_onestep_portal");
         Assert.Contains("http-request normalize-uri path-merge-slashes",
             configuration.Raw);
-        Assert.NotEmpty(configuration.Reloads);
 
         var refresh = await client.RefreshAsync(CancellationToken.None);
         var configuredServer = Assert.Single(refresh.Servers,
@@ -49,8 +69,12 @@ public sealed class HaproxyDataPlaneTests
             null, null, null,
             host, "/");
 
-        var applied = await client.ApplyConfigAsync(input, CancellationToken.None);
+        var applied = await client.ApplyConfigAsync(input, CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", applied.Status);
+
+        var reloadsAfterApply = await client.ReadConfigurationAsync(
+            CancellationToken.None);
+        Assert.NotEmpty(reloadsAfterApply.Reloads);
 
         var rawAfterCreate = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
@@ -61,7 +85,7 @@ public sealed class HaproxyDataPlaneTests
 
         var deleted = await client.DeleteRouteAsync(
             "fe_onestep_https", host, "/", "be_onestep_portal",
-            CancellationToken.None);
+            CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", deleted.Status);
 
         var rawAfterDelete = await http.GetStringAsync(
@@ -77,28 +101,56 @@ public sealed class HaproxyDataPlaneTests
             "be_conflict_test", true, "http",
             "srv_conflict", "127.0.0.1", 51010,
             "conflict.example", "/");
+        var conflictVersion = await CurrentVersionAsync(client);
         await Assert.ThrowsAsync<ApiException>(() =>
-            client.ApplyConfigAsync(conflict, CancellationToken.None));
+            client.ApplyConfigAsync(conflict, CancellationToken.None, conflictVersion));
     }
 
-    [Fact]
+
+    [HaproxyLiveFact]
+    public async Task Client_previews_a_route_without_changing_the_version()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var before = await client.ReadConfigurationAsync(CancellationToken.None);
+        var host = $"preview-{Guid.NewGuid():N}.example";
+        var preview = await client.PreviewConfigAsync(
+            new HaproxyConfigInput(
+                "fe_onestep_https", false, null, null,
+                "be_onestep_portal", false, null, null, null, null, host, "/"),
+            CancellationToken.None,
+            await CurrentVersionAsync(client));
+
+        Assert.Contains(host, preview.AfterRaw);
+        var after = await client.ReadConfigurationAsync(CancellationToken.None);
+        Assert.Equal(before.ConfigurationVersion, after.ConfigurationVersion);
+        Assert.DoesNotContain(host, after.Raw);
+    }
+
+    [HaproxyLiveFact]
     public async Task Client_creates_and_deletes_a_bind_preserving_fixture_directives()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
         try
         {
             await client.DeleteBindAsync(
-                "fe_onestep_https", "bind_19443", CancellationToken.None);
+                "fe_onestep_https", "bind_19443", CancellationToken.None, await CurrentVersionAsync(client));
         }
         catch (ApiException)
         {
@@ -108,7 +160,7 @@ public sealed class HaproxyDataPlaneTests
         var created = await client.CreateBindAsync(
             "fe_onestep_https",
             new HaproxyBindInput(null, 19443, false, null, null),
-            CancellationToken.None);
+            CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", created.Status);
 
         var rawAfterCreate = await http.GetStringAsync(
@@ -120,7 +172,7 @@ public sealed class HaproxyDataPlaneTests
         var updated = await client.UpdateBindAsync(
             "fe_onestep_https", "bind_19443",
             new HaproxyBindInput(null, 19444, false, null, null),
-            CancellationToken.None);
+            CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", updated.Status);
         var rawAfterUpdate = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
@@ -129,7 +181,7 @@ public sealed class HaproxyDataPlaneTests
             rawAfterUpdate);
 
         var deleted = await client.DeleteBindAsync(
-            "fe_onestep_https", "bind_19443", CancellationToken.None);
+            "fe_onestep_https", "bind_19443", CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", deleted.Status);
 
         var rawAfterDelete = await http.GetStringAsync(
@@ -142,21 +194,21 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("8443", rawAfterDelete);
     }
 
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_reads_validates_and_applies_raw_configuration()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
-        var raw = await client.GetRawConfigurationAsync(CancellationToken.None);
+        var raw = (await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw;
         Assert.Contains("normalize-uri path-merge-slashes", raw);
 
         await client.ValidateRawConfigurationAsync(raw, CancellationToken.None);
@@ -173,47 +225,54 @@ public sealed class HaproxyDataPlaneTests
         // Config identica a quella in esecuzione: la Data Plane API risponde 201
         // senza Reload-ID (nessun reload), altrimenti 202 + Reload-ID.
         var applied = await client.ApplyRawConfigurationAsync(
-            raw, CancellationToken.None);
+            raw, CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
 
-        var after = await client.GetRawConfigurationAsync(CancellationToken.None);
+        var after = (await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw;
         Assert.Contains("normalize-uri path-merge-slashes", after);
     }
 
-    [Fact]
+    [HaproxyLiveFact]
     public async Task Client_updates_server_and_health_check_of_a_dedicated_backend()
     {
         var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
-        if (string.IsNullOrWhiteSpace(url)) return;
         var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
                    ?? "admin:local-test";
 
-        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var http = new HttpClient { BaseAddress = new Uri(url!) };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
-        var instance = new HaproxyInstance { BaseUrl = url, ApiVersion = "v3" };
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         await using var client = new HaproxyClient(http, instance);
 
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var frontend = $"fe_phase5_{suffix}";
+        var backend = $"be_phase5_{suffix}";
+        var server = $"srv_phase5_{suffix}";
+        var port = Random.Shared.Next(20000, 30000);
+        var updatedPort = port + 1;
+
         await client.ApplyConfigAsync(new HaproxyConfigInput(
-            "fe_phase5_test", true, "http", ":19445",
-            "be_phase5_test", true, "http",
-            "srv_phase5", "127.0.0.1", 59998,
-            "phase5.example", "/"), CancellationToken.None);
+            frontend, true, "http", $":{port}",
+            backend, true, "http",
+            server, "127.0.0.1", port,
+            "phase5.example", "/"), CancellationToken.None, await CurrentVersionAsync(client));
 
         var updatedServer = await client.UpdateServerAsync(
-            "be_phase5_test", "srv_phase5",
-            new HaproxyServerInput("srv_phase5", "127.0.0.1", 59999, true, null, false),
-            CancellationToken.None);
+            backend, server,
+            new HaproxyServerInput(server, "127.0.0.1", updatedPort, true, null, false),
+            CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", updatedServer.Status);
         var rawAfterServerUpdate = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
-        Assert.Contains("59999", rawAfterServerUpdate);
+        Assert.Contains(updatedPort.ToString(), rawAfterServerUpdate);
 
         var healthCheck = await client.UpdateHealthCheckAsync(
-            "be_phase5_test",
+            backend,
             new HaproxyHealthCheckInput(
                 "http", "GET", "/health", "phase5.example", "200"),
-            CancellationToken.None);
+            CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", healthCheck.Status);
         var rawAfterHealthCheck = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
@@ -222,22 +281,141 @@ public sealed class HaproxyDataPlaneTests
         Assert.Contains("http-check expect", rawAfterHealthCheck);
 
         var deleted = await client.DeleteServerAsync(
-            "be_phase5_test", "srv_phase5", CancellationToken.None);
+            backend, server, CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", deleted.Status);
         var rawAfterDelete = await http.GetStringAsync(
             "/v3/services/haproxy/configuration/raw");
-        Assert.DoesNotContain("59999", rawAfterDelete);
+        Assert.DoesNotContain(updatedPort.ToString(), rawAfterDelete);
 
         var cleared = await client.UpdateHealthCheckAsync(
-            "be_phase5_test",
+            backend,
             new HaproxyHealthCheckInput("none", null, null, null, null),
-            CancellationToken.None);
+            CancellationToken.None, await CurrentVersionAsync(client));
         Assert.Equal("succeeded", cleared.Status);
-        var backend = await http.GetFromJsonAsync<JsonElement>(
-            "/v3/services/haproxy/configuration/backends/be_phase5_test");
-        Assert.False(backend.TryGetProperty("adv_check", out _));
+        var backendJson = await http.GetFromJsonAsync<JsonElement>(
+            $"/v3/services/haproxy/configuration/backends/{backend}");
+        Assert.False(backendJson.TryGetProperty("adv_check", out _));
         var checks = await http.GetStringAsync(
-            "/v3/services/haproxy/configuration/backends/be_phase5_test/http_checks");
+            $"/v3/services/haproxy/configuration/backends/{backend}/http_checks");
         Assert.Equal("[]", checks.Trim());
     }
+
+    [HaproxyLiveFact]
+    public async Task Client_rejects_a_stale_version_and_accepts_the_same_apply_once()
+    {
+        var (client, http) = await CreateClientAsync();
+        var raw = (await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw;
+        var baseline = StripHash(raw);
+        var version = await CurrentVersionAsync(client);
+
+        // Drift: la versione attesa non è più quella del nodo.
+        var stale = await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyRawConfigurationAsync(raw, CancellationToken.None,
+                version - 1));
+        Assert.Contains("configurazione", stale.Message,
+            StringComparison.OrdinalIgnoreCase);
+
+        // Primo apply: consuma la versione.
+        var applied = await client.ApplyRawConfigurationAsync(
+            raw, CancellationToken.None, version);
+        Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
+
+        // Secondo apply con la stessa versione di base: rifiutato, nessuna
+        // scrittura. È il doppio apply che il claim del piano deve impedire.
+        var current = await CurrentVersionAsync(client);
+        Assert.NotEqual(version, current);
+        var repeated = await Assert.ThrowsAsync<ApiException>(() =>
+            client.ApplyRawConfigurationAsync(raw, CancellationToken.None,
+                version));
+        Assert.Contains("configurazione", repeated.Message,
+            StringComparison.OrdinalIgnoreCase);
+        var after = StripHash((await client.GetRawConfigurationAsync(
+            CancellationToken.None)).Raw);
+        Assert.Equal(baseline, after);
+        await WaitHealthyAsync(http);
+    }
+
+    [HaproxyLiveFact]
+    public async Task Client_rolls_the_raw_configuration_back_to_the_snapshot()
+    {
+        var (client, http) = await CreateClientAsync();
+        var before = await client.GetRawConfigurationAsync(
+            CancellationToken.None);
+        var baseline = StripHash(before.Raw);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var host = $"rollback-{suffix}.example";
+        var changed = baseline.Replace(
+            "default_backend be_onestep_portal",
+            $"default_backend be_onestep_portal\n\thttp-request set-header X-Rollback {host}",
+            StringComparison.Ordinal);
+        Assert.NotEqual(baseline, changed);
+
+        var applied = await client.ApplyRawConfigurationAsync(
+            changed, CancellationToken.None, before.ConfigurationVersion ?? 0);
+        Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
+        var live = await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw");
+        Assert.Contains(host, live);
+
+        // Il rollback riusa lo snapshot pre-apply, marker compresi: sono la
+        // versione che la Data Plane API usa come base.
+        var current = await CurrentVersionAsync(client);
+        var rolledBack = await client.ApplyRawConfigurationAsync(
+            before.Raw, CancellationToken.None, current);
+        Assert.Contains(rolledBack.Status, new[] { "succeeded", "applied" });
+        var restored = StripHash(await http.GetStringAsync(
+            "/v3/services/haproxy/configuration/raw"));
+        Assert.DoesNotContain(host, restored);
+        Assert.Equal(baseline, restored);
+
+        // Due reload reali: attendere che la stats socket torni disponibile,
+        // altrimenti i test successivi trovano la stats API in 500.
+        await WaitHealthyAsync(http);
+    }
+
+    private static async Task WaitHealthyAsync(HttpClient http)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            using var response = await http.GetAsync(
+                "/v3/services/haproxy/stats/native");
+            if (response.IsSuccessStatusCode) return;
+            if (DateTime.UtcNow >= deadline)
+                throw new InvalidOperationException(
+                    "HAProxy non è tornato sano dopo il reload: HTTP " +
+                    (int)response.StatusCode);
+            await Task.Delay(TimeSpan.FromMilliseconds(300));
+        }
+    }
+
+    /// <summary>
+    /// The Data Plane API rewrites its own `# _md5hash` and `# _version`
+    /// headers on every write, so they cannot take part in a content compare.
+    /// </summary>
+    private static string StripHash(string raw) =>
+        string.Join('\n', raw.Split('\n')
+            .Where(x => !x.StartsWith("# _md5hash=", StringComparison.Ordinal) &&
+                        !x.StartsWith("# _version=", StringComparison.Ordinal)));
+
+    private static async Task<(HaproxyClient Client, HttpClient Http)>
+        CreateClientAsync()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL");
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        var http = new HttpClient { BaseAddress = new Uri(url!) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Basic",
+            Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(auth)));
+        var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
+        var client = new HaproxyClient(http, instance);
+        return (client, http);
+    }
+
+    private static async Task<int> CurrentVersionAsync(HaproxyClient client) =>
+        await client.GetVersionAsync(CancellationToken.None)
+        ?? throw new InvalidOperationException(
+            "Configuration-Version non disponibile.");
 }

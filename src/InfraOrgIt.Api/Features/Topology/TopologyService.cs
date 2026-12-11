@@ -149,6 +149,25 @@ public sealed class TopologyService(InfraOrgItDbContext db)
             .SelectMany(e => e.Servers)
             .ToDictionary(s => s.Id, s => s.Projects);
 
+        // Solo binding Confirmed: un arco senza binding confermato non esiste.
+        // Lo scope è lo stesso dei server del diagramma, quindi un binding di
+        // un ambiente non visibile non entra mai nel grafo.
+        var haproxyEdges = await db.HaproxyRouteBindings
+            .AsNoTracking()
+            .Where(x => x.Status == "Confirmed" &&
+                        x.ProxyRouteId != null &&
+                        serverIds.Contains(x.HaproxyInstance!.ServerId))
+            .OrderBy(x => x.Id)
+            .Select(x => new TopologyHaproxyEdgeDto(
+                x.Id,
+                x.HaproxyInstance!.ServerId,
+                x.HaproxyInstance.ServerApplicationId,
+                x.ProxyRouteId!.Value,
+                x.ProxyRoute!.ProxyConnectionId,
+                x.HaproxyRouteSnapshot!.Host,
+                x.HaproxyRouteSnapshot.Path))
+            .ToListAsync(ct);
+
         return new TopologyDto(
             providers,
             connections.Select(c => new TopologyProxyConnectionDto(
@@ -165,7 +184,8 @@ public sealed class TopologyService(InfraOrgItDbContext db)
                     r.VirtualHost, r.ListenPort)).ToList()))
             .ToList(),
             virtualHosts,
-            resolvedDependencies);
+            resolvedDependencies,
+            haproxyEdges);
     }
 
     public async Task<DeletePreviewDto> GetDeletePreviewAsync(DiagramNodeType nodeType, int id, CancellationToken ct)

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
@@ -33,7 +34,8 @@ public sealed class ConsoleSessionRegistry(
         string username,
         ISshSession ssh,
         IShellSession shell,
-        int executionId)
+        int executionId,
+        string markerToken)
     {
         var session = new ConsoleSession(
             CryptoRandom.Token(),
@@ -42,6 +44,7 @@ public sealed class ConsoleSessionRegistry(
             ssh,
             shell,
             executionId,
+            markerToken,
             options.Value,
             Remove,
             CompleteAuditAsync,
@@ -90,14 +93,25 @@ public sealed class ConsoleSessionRegistry(
     }
 }
 
+public enum TmuxStatus
+{
+    Unknown = 0,
+    Tmux = 1,
+    NoTmux = 2
+}
+
 public sealed class ConsoleSession : IAsyncDisposable
 {
     private const int MaxReplayBytes = 256 * 1024;
+    private const int MarkerWaitMilliseconds = 2000;
 
     private readonly object gate = new();
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private readonly List<byte> replay = [];
+    private readonly List<byte> scan = [];
+    private readonly byte[] hitMarker;
+    private readonly byte[] missMarker;
     private readonly ServerAccessOptions options;
     private readonly Action<string> remove;
     private readonly Func<int, string, Task> completeAudit;
@@ -107,6 +121,7 @@ public sealed class ConsoleSession : IAsyncDisposable
     private bool attached;
     private CancellationTokenSource? expiry;
     private int terminated;
+    private int tmuxStatus;
 
     public ConsoleSession(
         string id,
@@ -115,6 +130,7 @@ public sealed class ConsoleSession : IAsyncDisposable
         ISshSession ssh,
         IShellSession shell,
         int executionId,
+        string markerToken,
         ServerAccessOptions options,
         Action<string> remove,
         Func<int, string, Task> completeAudit,
@@ -126,6 +142,8 @@ public sealed class ConsoleSession : IAsyncDisposable
         Ssh = ssh;
         Shell = shell;
         ExecutionId = executionId;
+        hitMarker = BuildMarker(markerToken, "hit");
+        missMarker = BuildMarker(markerToken, "miss");
         this.options = options;
         this.remove = remove;
         this.completeAudit = completeAudit;
@@ -253,18 +271,33 @@ public sealed class ConsoleSession : IAsyncDisposable
         }
     }
 
-    public Task DetachAsync(WebSocket webSocket)
+    public async Task DetachAsync(WebSocket webSocket)
     {
         lock (gate)
         {
             if (!ReferenceEquals(socket, webSocket))
-                return Task.CompletedTask;
+                return;
             socket = null;
             attached = false;
         }
 
+        var status = await WaitForTmuxStatusAsync();
+
+        // Un nuovo client può essersi riagganciato durante l'attesa: in quel
+        // caso né terminare né pianificare la scadenza.
+        lock (gate)
+        {
+            if (socket is not null)
+                return;
+        }
+
+        if (status == TmuxStatus.Tmux)
+        {
+            await TerminateAsync("console chiusa: sessione tmux mantenuta");
+            return;
+        }
+
         ScheduleExpiry();
-        return Task.CompletedTask;
     }
 
     public async Task TerminateAsync(string reason)
@@ -328,6 +361,8 @@ public sealed class ConsoleSession : IAsyncDisposable
                     current = attached ? socket : null;
                 }
 
+                DetectMarker(buffer.AsSpan(0, read));
+
                 if (current is { State: WebSocketState.Open })
                 {
                     var failed = false;
@@ -380,6 +415,51 @@ public sealed class ConsoleSession : IAsyncDisposable
             replay.Add(value);
         if (replay.Count > MaxReplayBytes)
             replay.RemoveRange(0, replay.Count - MaxReplayBytes);
+    }
+
+    private static byte[] BuildMarker(string token, string kind)
+    {
+        var core = Encoding.ASCII.GetBytes($"]1337;InfraOrgITTmux={token}={kind}");
+        var marker = new byte[core.Length + 2];
+        marker[0] = 0x1b;
+        core.CopyTo(marker, 1);
+        marker[^1] = 0x07;
+        return marker;
+    }
+
+    private void DetectMarker(ReadOnlySpan<byte> data)
+    {
+        scan.AddRange(data.ToArray());
+        var window = CollectionsMarshal.AsSpan(scan);
+        for (var i = 0; i < window.Length; i++)
+        {
+            if (MatchesAt(window, i, hitMarker))
+                Volatile.Write(ref tmuxStatus, (int)TmuxStatus.Tmux);
+            else if (MatchesAt(window, i, missMarker))
+                Volatile.Write(ref tmuxStatus, (int)TmuxStatus.NoTmux);
+        }
+
+        var keep = Math.Max(hitMarker.Length, missMarker.Length) - 1;
+        if (scan.Count > keep)
+            scan.RemoveRange(0, scan.Count - keep);
+    }
+
+    private static bool MatchesAt(ReadOnlySpan<byte> window, int index, byte[] marker) =>
+        index + marker.Length <= window.Length &&
+        window.Slice(index, marker.Length).SequenceEqual(marker);
+
+    private async Task<TmuxStatus> WaitForTmuxStatusAsync()
+    {
+        var deadline = Environment.TickCount64 + MarkerWaitMilliseconds;
+        while (true)
+        {
+            var status = (TmuxStatus)Volatile.Read(ref tmuxStatus);
+            if (status != TmuxStatus.Unknown)
+                return status;
+            if (Environment.TickCount64 >= deadline)
+                return TmuxStatus.Unknown;
+            await Task.Delay(50);
+        }
     }
 
     private void ScheduleExpiry()

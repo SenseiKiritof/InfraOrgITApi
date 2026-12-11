@@ -1554,6 +1554,32 @@
             "session": [ ]
           }
         ]
+      },
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyInstanceCreateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
       }
     },
     "/api/haproxy/clusters": {
@@ -1667,7 +1693,186 @@
         ]
       }
     },
+    "/api/haproxy/clusters/{id}/status": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyClusterActionInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/bindings": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/bindings/{bindingId}": {
+      "put": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "bindingId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyRouteBindingInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/bindings/confirm": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyRouteBindingBulkInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/bindings/routes": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
     "/api/haproxy/instances/{id}": {
+      "delete": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      },
       "put": {
         "tags": [
           "HaproxyEndpoints"
@@ -1703,6 +1908,23 @@
           {
             "session": [ ],
             "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/discovery": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
           }
         ]
       }
@@ -1817,6 +2039,192 @@
         ]
       }
     },
+    "/api/haproxy/instances/{id}/changes/preview": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "clusterId",
+            "in": "query",
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyConfigInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/instances/{id}/raw/changes/preview": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyRawConfigInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/instances/{id}/listen/changes/preview": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyListenInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/changes/{planId}/apply": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "planId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "canaryInstanceId",
+            "in": "query",
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int32"
+            }
+          },
+          {
+            "name": "healthCheckTimeoutSeconds",
+            "in": "query",
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
     "/api/haproxy/instances/{id}/config": {
       "post": {
         "tags": [
@@ -1857,7 +2265,7 @@
         ]
       }
     },
-    "/api/haproxy/instances/{id}/routes/{routeId}": {
+    "/api/haproxy/instances/{id}/routes": {
       "put": {
         "tags": [
           "HaproxyEndpoints"
@@ -1872,23 +2280,13 @@
               "type": "integer",
               "format": "int32"
             }
-          },
-          {
-            "name": "routeId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "pattern": "^-?(?:0|[1-9]\\d*)$",
-              "type": "integer",
-              "format": "int32"
-            }
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/HaproxyRouteUpdateInput"
+                "$ref": "#/components/schemas/HaproxyRouteUpdateRequest"
               }
             }
           },
@@ -1920,9 +2318,37 @@
               "type": "integer",
               "format": "int32"
             }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HaproxyRouteKey"
+              }
+            }
           },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
           {
-            "name": "routeId",
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      },
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
             "in": "path",
             "required": true,
             "schema": {
@@ -1939,8 +2365,7 @@
         },
         "security": [
           {
-            "session": [ ],
-            "csrf": [ ]
+            "session": [ ]
           }
         ]
       }
@@ -2455,35 +2880,6 @@
         ]
       }
     },
-    "/api/haproxy/instances/{id}/routes": {
-      "get": {
-        "tags": [
-          "HaproxyEndpoints"
-        ],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "pattern": "^-?(?:0|[1-9]\\d*)$",
-              "type": "integer",
-              "format": "int32"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK"
-          }
-        },
-        "security": [
-          {
-            "session": [ ]
-          }
-        ]
-      }
-    },
     "/api/haproxy/instances/{id}/servers": {
       "get": {
         "tags": [
@@ -2765,6 +3161,74 @@
         ]
       }
     },
+    "/api/haproxy/overview/live": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/overview": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/routes": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/servers": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
     "/api/haproxy/instances/{id}/protocol": {
       "get": {
         "tags": [
@@ -2790,6 +3254,82 @@
         "security": [
           {
             "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/instances/{id}/protocol/live": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/snapshots": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/snapshots/{snapshotId}/rollback": {
+      "post": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
           }
         ]
       }
@@ -2889,6 +3429,44 @@
         ]
       },
       "delete": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      }
+    },
+    "/api/haproxy/instances/{id}/certificates/{name}/adopt": {
+      "post": {
         "tags": [
           "HaproxyEndpoints"
         ],
@@ -10646,6 +11224,35 @@
           }
         }
       },
+      "HaproxyClusterActionInput": {
+        "required": [
+          "backend",
+          "server",
+          "action",
+          "instanceId"
+        ],
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "instanceId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "HaproxyClusterInput": {
         "required": [
           "providerEnvironmentId",
@@ -10852,6 +11459,136 @@
           }
         }
       },
+      "HaproxyInstanceCreateInput": {
+        "required": [
+          "serverId",
+          "name",
+          "baseUrl",
+          "transport",
+          "apiHost",
+          "apiPort",
+          "apiVersion",
+          "username",
+          "statsUsername",
+          "caPem",
+          "allowSelfSigned",
+          "serverApplicationId"
+        ],
+        "type": "object",
+        "properties": {
+          "serverId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "baseUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "transport": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "apiHost": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "apiPort": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "apiVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "username": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "statsUsername": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "caPem": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "allowSelfSigned": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "serverApplicationId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "clusterId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "statsBaseUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "HaproxyListenInput": {
+        "required": [
+          "name",
+          "block"
+        ],
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "block": {
+            "type": "string"
+          }
+        }
+      },
       "HaproxyRawConfigInput": {
         "required": [
           "raw"
@@ -10859,6 +11596,88 @@
         "type": "object",
         "properties": {
           "raw": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "HaproxyRouteBindingBulkInput": {
+        "required": [
+          "bindingIds"
+        ],
+        "type": "object",
+        "properties": {
+          "bindingIds": {
+            "type": "array",
+            "items": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": [
+                "integer",
+                "string"
+              ],
+              "format": "int32"
+            }
+          }
+        }
+      },
+      "HaproxyRouteBindingInput": {
+        "required": [
+          "status",
+          "proxyRouteId"
+        ],
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "proxyRouteId": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "HaproxyRouteKey": {
+        "required": [
+          "frontend",
+          "bind",
+          "mode",
+          "host",
+          "path",
+          "backend",
+          "isDefault",
+          "rawCondition"
+        ],
+        "type": "object",
+        "properties": {
+          "frontend": {
+            "type": "string"
+          },
+          "bind": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "backend": {
+            "type": "string"
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "rawCondition": {
             "type": [
               "null",
               "string"
@@ -10891,6 +11710,21 @@
               "null",
               "string"
             ]
+          }
+        }
+      },
+      "HaproxyRouteUpdateRequest": {
+        "required": [
+          "key",
+          "input"
+        ],
+        "type": "object",
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/HaproxyRouteKey"
+          },
+          "input": {
+            "$ref": "#/components/schemas/HaproxyRouteUpdateInput"
           }
         }
       },
@@ -11766,7 +12600,8 @@
           "credentialId",
           "jumps",
           "hostKeyFingerprint",
-          "fileTransferProtocol"
+          "fileTransferProtocol",
+          "consoleSessionPrefix"
         ],
         "type": "object",
         "properties": {
@@ -11824,6 +12659,9 @@
               "null",
               "string"
             ]
+          },
+          "consoleSessionPrefix": {
+            "type": "string"
           }
         }
       },

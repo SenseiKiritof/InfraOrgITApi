@@ -117,59 +117,7 @@ public sealed class HaproxyRefreshRunner(
 
             await using var transaction =
                 await db.Database.BeginTransactionAsync(ct);
-            await db.HaproxyRouteSnapshots
-                .Where(x => x.HaproxyInstanceId == instance.Id)
-                .ExecuteDeleteAsync(ct);
-            await db.HaproxyServerSnapshots
-                .Where(x => x.HaproxyInstanceId == instance.Id)
-                .ExecuteDeleteAsync(ct);
-            await db.HaproxyCertificateSnapshots
-                .Where(x => x.HaproxyInstanceId == instance.Id)
-                .ExecuteDeleteAsync(ct);
-            foreach (var route in result.Routes)
-                db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
-                {
-                    HaproxyInstanceId = instance.Id,
-                    Frontend = route.Frontend,
-                    Bind = route.Bind,
-                    Mode = route.Mode,
-                    Host = route.Host,
-                    Path = route.Path,
-                    Backend = route.Backend,
-                    IsDefault = route.IsDefault,
-                    RawCondition = route.RawCondition,
-                    ConfigurationVersion = result.ConfigurationVersion,
-                    CollectedAt = now
-                });
-            foreach (var server in result.Servers)
-                db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
-                {
-                    HaproxyInstanceId = instance.Id,
-                    Backend = server.Backend,
-                    Server = server.Server,
-                    Address = server.Address,
-                    Status = server.Status,
-                    CheckStatus = server.CheckStatus,
-                    Weight = server.Weight,
-                    Configured = server.Configured,
-                    Runtime = server.Runtime,
-                    Check = server.Check,
-                    Backup = server.Backup,
-                    CollectedAt = now
-                });
-            foreach (var certificate in result.Certificates)
-                db.HaproxyCertificateSnapshots.Add(new HaproxyCertificateSnapshot
-                {
-                    HaproxyInstanceId = instance.Id,
-                    StorageName = certificate.StorageName,
-                    Path = certificate.Path,
-                    Domains = certificate.Domains,
-                    Issuer = certificate.Issuer,
-                    NotBefore = certificate.NotBefore,
-                    NotAfter = certificate.NotAfter,
-                    Size = certificate.Size,
-                    CollectedAt = now
-                });
+            await SyncSnapshotsAsync(db, instance.Id, result, now, ct);
 
             instance.ConfigurationVersion = result.ConfigurationVersion;
             instance.LastRefreshAt = now;
@@ -181,6 +129,19 @@ public sealed class HaproxyRefreshRunner(
             instance.DiscoveryStatus = "Ready";
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            // Fuori transazione: il binding propone soltanto, un errore qui non
+            // deve invalidare il refresh appena riuscito.
+            try
+            {
+                await new HaproxyRouteBindingService(db)
+                    .ReconcileAsync(instanceId, now, ct);
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception,
+                    "Binding delle rotte HAProxy non riuscito per l'istanza {InstanceId}",
+                    instanceId);
+            }
             return new HaproxyRefreshOutcome(
                 result.Routes.Count, result.Servers.Count,
                 result.Certificates.Count, now);
@@ -189,10 +150,10 @@ public sealed class HaproxyRefreshRunner(
         {
             instance.LastRefreshAt = now;
             instance.LastRefreshStatus = "Error";
-            instance.LastRefreshDetail = Trim(exception.Message, 500);
+            instance.LastRefreshDetail = "Aggiornamento non riuscito.";
             instance.LastTestAt = now;
             instance.LastTestStatus = "Error";
-            instance.LastTestDetail = Trim(exception.Message, 500);
+            instance.LastTestDetail = "Test di connessione non riuscito.";
             instance.DiscoveryStatus = "Unreachable";
             await db.SaveChangesAsync(CancellationToken.None);
             logger.LogWarning(exception,
@@ -202,8 +163,161 @@ public sealed class HaproxyRefreshRunner(
         }
     }
 
-    private static string Trim(string value, int max) =>
-        value.Length <= max ? value : value[..max];
+    /// <summary>
+    /// Upserts the live snapshot rows instead of replacing them: the route
+    /// endpoints address a snapshot by Id, so an unchanged row keeps its Id
+    /// across refreshes. Rows gone from the result are deleted.
+    /// </summary>
+    internal static async Task SyncSnapshotsAsync(
+        InfraOrgItDbContext db,
+        int instanceId,
+        HaproxyRefreshResult result,
+        DateTime now,
+        CancellationToken ct)
+    {
+        var existingRoutes = await db.HaproxyRouteSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId)
+            .ToListAsync(ct);
+        var routesByKey = IndexBy(existingRoutes, RouteKey);
+        var keptRoutes = new HashSet<HaproxyRouteSnapshot>();
+        foreach (var route in IndexBy(result.Routes, RouteKey).Values)
+        {
+            if (routesByKey.TryGetValue(RouteKey(route), out var row))
+            {
+                row.ConfigurationVersion = result.ConfigurationVersion;
+                row.CollectedAt = now;
+                keptRoutes.Add(row);
+                continue;
+            }
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instanceId,
+                Frontend = route.Frontend,
+                Bind = route.Bind,
+                Mode = route.Mode,
+                Host = route.Host,
+                Path = route.Path,
+                Backend = route.Backend,
+                IsDefault = route.IsDefault,
+                RawCondition = route.RawCondition,
+                ConfigurationVersion = result.ConfigurationVersion,
+                CollectedAt = now
+            });
+        }
+        foreach (var row in existingRoutes)
+            if (!keptRoutes.Contains(row))
+                db.HaproxyRouteSnapshots.Remove(row);
+
+        var existingServers = await db.HaproxyServerSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId)
+            .ToListAsync(ct);
+        var serversByKey = IndexBy(existingServers, ServerKey);
+        var keptServers = new HashSet<HaproxyServerSnapshot>();
+        foreach (var server in IndexBy(result.Servers, ServerKey).Values)
+        {
+            if (serversByKey.TryGetValue(ServerKey(server), out var row))
+            {
+                row.Address = server.Address;
+                row.Status = server.Status;
+                row.CheckStatus = server.CheckStatus;
+                row.Weight = server.Weight;
+                row.Configured = server.Configured;
+                row.Runtime = server.Runtime;
+                row.Check = server.Check;
+                row.Backup = server.Backup;
+                row.CollectedAt = now;
+                keptServers.Add(row);
+                continue;
+            }
+            db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
+            {
+                HaproxyInstanceId = instanceId,
+                Backend = server.Backend,
+                Server = server.Server,
+                Address = server.Address,
+                Status = server.Status,
+                CheckStatus = server.CheckStatus,
+                Weight = server.Weight,
+                Configured = server.Configured,
+                Runtime = server.Runtime,
+                Check = server.Check,
+                Backup = server.Backup,
+                CollectedAt = now
+            });
+        }
+        foreach (var row in existingServers)
+            if (!keptServers.Contains(row))
+                db.HaproxyServerSnapshots.Remove(row);
+
+        var existingCertificates = await db.HaproxyCertificateSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId)
+            .ToListAsync(ct);
+        var certificatesByKey = IndexBy(existingCertificates, CertificateKey);
+        var keptCertificates = new HashSet<HaproxyCertificateSnapshot>();
+        foreach (var certificate in
+                 IndexBy(result.Certificates, CertificateKey).Values)
+        {
+            if (certificatesByKey.TryGetValue(CertificateKey(certificate),
+                    out var row))
+            {
+                row.Path = certificate.Path;
+                row.Domains = certificate.Domains;
+                row.Issuer = certificate.Issuer;
+                row.NotBefore = certificate.NotBefore;
+                row.NotAfter = certificate.NotAfter;
+                row.Size = certificate.Size;
+                row.CollectedAt = now;
+                keptCertificates.Add(row);
+                continue;
+            }
+            db.HaproxyCertificateSnapshots.Add(new HaproxyCertificateSnapshot
+            {
+                HaproxyInstanceId = instanceId,
+                StorageName = certificate.StorageName,
+                Path = certificate.Path,
+                Domains = certificate.Domains,
+                Issuer = certificate.Issuer,
+                NotBefore = certificate.NotBefore,
+                NotAfter = certificate.NotAfter,
+                Size = certificate.Size,
+                CollectedAt = now
+            });
+        }
+        foreach (var row in existingCertificates)
+            if (!keptCertificates.Contains(row))
+                db.HaproxyCertificateSnapshots.Remove(row);
+    }
+
+    private static (string, string, string, string, string, string, bool, string?)
+        RouteKey(HaproxyRouteSnapshot row) =>
+        (row.Frontend, row.Bind, row.Mode, row.Host, row.Path, row.Backend,
+            row.IsDefault, row.RawCondition);
+
+    private static (string, string, string, string, string, string, bool, string?)
+        RouteKey(HaproxyRouteResult route) =>
+        (route.Frontend, route.Bind, route.Mode, route.Host, route.Path,
+            route.Backend, route.IsDefault, route.RawCondition);
+
+    private static (string, string) ServerKey(HaproxyServerSnapshot row) =>
+        (row.Backend, row.Server);
+
+    private static (string, string) ServerKey(HaproxyServerResult server) =>
+        (server.Backend, server.Server);
+
+    private static string CertificateKey(HaproxyCertificateSnapshot row) =>
+        row.StorageName;
+
+    private static string CertificateKey(HaproxyCertificateResult certificate) =>
+        certificate.StorageName;
+
+    private static Dictionary<TKey, T> IndexBy<TKey, T>(
+        IEnumerable<T> items,
+        Func<T, TKey> key) where TKey : notnull
+    {
+        var index = new Dictionary<TKey, T>();
+        foreach (var item in items) index[key(item)] = item;
+        return index;
+    }
 }
 
 public sealed record HaproxyRefreshOutcome(
@@ -255,6 +369,7 @@ public sealed class HaproxyRefreshService(
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
         var ids = await db.HaproxyInstances.AsNoTracking()
             .Where(x => x.MonitoringChoice == "Enabled" &&
+                        x.Transport != "DesktopRelay" &&
                         (x.ApiVersion == "stats"
                             ? x.StatsBaseUrl != null
                             : x.EncryptedPassword != null &&

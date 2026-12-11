@@ -3,10 +3,12 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
 using InfraOrgIt.Api.BuildingBlocks.Security;
+using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Features.Inventory;
 using InfraOrgIt.Api.Infrastructure.Files;
 using InfraOrgIt.Api.Infrastructure.Persistence;
@@ -991,6 +993,23 @@ public sealed class InventoryApiTests : IAsyncLifetime
 
         var deniedList = await SendAsync(admin, HttpMethod.Get, "/api/command-executions");
         Assert.Equal(HttpStatusCode.OK, deniedList.StatusCode);
+
+        var updated = await SendAsync(admin, HttpMethod.Put,
+            $"/api/application-actions/{actionId}", new
+            {
+                label = "Esegui",
+                order = 1,
+                commandTemplateId = template.GetProperty("id").GetInt32(),
+                parameterValues = new Dictionary<string, string> { ["Value"] = "secret-value" },
+                requiresConfirmation = true,
+                requiresSudo = true
+            });
+        Assert.Equal(HttpStatusCode.NoContent, updated.StatusCode);
+        var configured = await ReadAsync(await admin.GetAsync(
+            $"/api/applications/{catalog.ApplicationId}/actions"));
+        var stored = configured.EnumerateArray()
+            .Single(x => x.GetProperty("id").GetInt32() == actionId);
+        Assert.True(stored.GetProperty("requiresSudo").GetBoolean());
     }
 
     [Fact]
@@ -1131,6 +1150,58 @@ public sealed class InventoryApiTests : IAsyncLifetime
                 serverApplicationId = (int?)null
             });
         Assert.Equal(HttpStatusCode.NoContent, settings.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_apply_rate_limit_returns_429()
+    {
+        using var admin = await ClientForAsync("hap.rate", systemAdmin: true);
+        var seeded = await SeedEnvironmentAsync("rate");
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-rate",
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "SshForward",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "auto",
+                MonitoringChoice = "Undecided",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        for (var attempt = 1; attempt <= 11; attempt++)
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/config")
+            {
+                Content = JsonContent.Create(new
+                {
+                    frontendName = "fe_rate",
+                    newFrontend = false,
+                    backendName = "be_rate",
+                    newBackend = false
+                })
+            };
+            request.Headers.Add("X-CSRF-Token", "csrf");
+            request.Headers.Add("Origin", "http://localhost:3000");
+            request.Headers.Add("If-Match", "\"1\"");
+            using var response = await admin.SendAsync(request);
+            if (attempt < 11)
+                Assert.NotEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
+            else
+                Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+        }
     }
 
     [Fact]
@@ -1394,6 +1465,973 @@ public sealed class InventoryApiTests : IAsyncLifetime
         var billingNames = rows["billing"].GetProperty("applicationNames")
             .EnumerateArray().Select(x => x.GetString()).ToList();
         Assert.Equal(["Billing " + suffix], billingNames);
+    }
+
+    [Fact]
+    public async Task Haproxy_server_action_requires_stats_page()
+    {
+        using var system = await ClientForAsync("hap.act.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.act.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.act.manager", "ServerAdmin", manager);
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-" + suffix,
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "SshForward",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                MonitoringChoice = "Enabled",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        var rejected = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/instances/{instanceId}/server-actions",
+            new { backend = "be_shop", server = "web01", action = "check-on" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        Assert.Contains("pagina stats",
+            await rejected.Content.ReadAsStringAsync());
+
+        var unknown = await SendAsync(manager, HttpMethod.Post,
+            $"/api/haproxy/instances/{instanceId}/server-actions",
+            new { backend = "be_shop", server = "web01", action = "reload" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, unknown.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_server_action_succeeds_through_stats_and_is_audited()
+    {
+        using var system = await ClientForAsync("hap.ok.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.ok.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.ok.manager", "ServerAdmin", manager);
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-ok-" + suffix,
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "Direct",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                StatsBaseUrl = $"http://127.0.0.1:{port}",
+                MonitoringChoice = "Enabled",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        try
+        {
+            var answered = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.Headers["Location"] =
+                    $"http://127.0.0.1:{port}/;st=DONE";
+                context.Response.StatusCode = 303;
+                context.Response.Close();
+            });
+
+            var response = await SendAsync(manager, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/server-actions",
+                new { backend = "be_shop", server = "web01", action = "check-on" });
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            await answered;
+
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var audit = await db.AuditEvents.AsNoTracking().SingleAsync(x =>
+                x.Action == "haproxy.server-action" && x.TargetId == instanceId);
+            Assert.Equal("AdminChange", audit.Kind);
+            Assert.Equal("Ok", audit.Outcome);
+            Assert.Null(audit.ErrorCode);
+            using var detail = JsonDocument.Parse(audit.DetailJson!);
+            Assert.Equal("be_shop",
+                detail.RootElement.GetProperty("backend").GetString());
+            Assert.Equal("web01",
+                detail.RootElement.GetProperty("server").GetString());
+            Assert.Equal("check-on",
+                detail.RootElement.GetProperty("action").GetString());
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+
+
+
+    [Fact]
+    public async Task Haproxy_global_metrics_routes_overview_and_protocol_live()
+    {
+        using var system = await ClientForAsync("hap.p6.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.p6.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.p6.manager", "ServerAdmin", manager);
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "p6-" + suffix,
+                BaseUrl = "https://127.0.0.1:5555",
+                Transport = "Direct",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                StatsBaseUrl = $"http://127.0.0.1:{port}",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+            var now = DateTime.UtcNow;
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                Frontend = "fe_p6",
+                Bind = ":443",
+                Mode = "http",
+                Host = "p6.example",
+                Path = "/",
+                Backend = "be_p6",
+                CollectedAt = now
+            });
+            db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                Backend = "be_p6",
+                Server = "srv_p6",
+                Address = "10.0.0.1:8080",
+                Status = "UP",
+                Weight = 1,
+                CollectedAt = now
+            });
+            for (var i = 0; i < 130; i++)
+            {
+                db.HaproxyMetricSamples.Add(new HaproxyMetricSample
+                {
+                    HaproxyInstanceId = instance.Id,
+                    ResolutionMinutes = 1,
+                    Bucket = now.AddMinutes(-i),
+                    Kind = "server",
+                    Proxy = "be_p6",
+                    Server = "srv_p6",
+                    Status = "UP",
+                    Req = i * 10,
+                    H4xx = 0,
+                    H5xx = 0,
+                    Bin = 0,
+                    Bout = 0,
+                    Scur = 1,
+                    Qcur = 0,
+                    Rtime = 5,
+                    Ctime = 1,
+                    Ttime = 1,
+                    Qtime = 0
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+
+        var cache = _factory.Services.GetRequiredService<HaproxyMetricsCache>();
+        cache.Set(instanceId, new HaproxyLiveSnapshot(
+            DateTime.UtcNow,
+            [new HaproxyLiveSeries("server", "be_p6", "srv_p6", "UP", "UP",
+                1, 0, 0, 1, 0, 0, 1, 5, 1, 1, 0, 0)],
+            null));
+
+        try
+        {
+            var answered = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.StatusCode = 200;
+                context.Response.ContentType = "text/csv";
+                var bytes = Encoding.UTF8.GetBytes(
+                    "# pxname,svname,status\nbe_p6,srv_p6,UP\n");
+                await context.Response.OutputStream.WriteAsync(bytes);
+                context.Response.Close();
+            });
+
+            var overview = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/overview/live"));
+            Assert.Single(overview.EnumerateArray());
+
+            var routes = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/routes"));
+            Assert.Single(routes.EnumerateArray());
+
+            var servers = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/servers"));
+            Assert.Single(servers.EnumerateArray());
+
+            var metrics = await ReadAsync(await manager.GetAsync(
+                "/api/haproxy/overview?range=1440"));
+            var metricItems = metrics.EnumerateArray().ToList();
+            Assert.Single(metricItems);
+            Assert.True(metricItems[0].GetProperty("points")
+                .EnumerateArray().Count() <= 100);
+
+            var csv = await manager.GetAsync(
+                $"/api/haproxy/instances/{instanceId}/protocol/live");
+            Assert.True(csv.IsSuccessStatusCode,
+                await csv.Content.ReadAsStringAsync());
+            var live = await csv.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Contains("pxname",
+                live.GetProperty("columns").EnumerateArray()
+                    .Select(x => x.GetString()));
+            Assert.NotEmpty(live.GetProperty("rows").EnumerateArray());
+            await answered;
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+
+
+
+
+    [HaproxyLiveFact]
+    public async Task Haproxy_change_plan_live_double_apply_rollback_and_drift()
+    {
+        var url = Environment.GetEnvironmentVariable("HAPROXY_TEST_URL")!;
+        var auth = Environment.GetEnvironmentVariable("HAPROXY_TEST_AUTH")
+                   ?? "admin:local-test";
+        var split = auth.Split(':', 2);
+        using var system = await ClientForAsync("hap.live.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.live.admin");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.live.admin", "ServerAdmin", admin);
+
+        int instanceId;
+        HaproxyInstance instance;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var (secret, version) = cipher.Encrypt(split[1]);
+            instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "live-" + suffix,
+                BaseUrl = url,
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = split[0],
+                EncryptedPassword = secret,
+                PasswordKeyVersion = version,
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        HaproxyClient client;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var factory = scope.ServiceProvider.GetRequiredService<HaproxyClientFactory>();
+            var server = await scope.ServiceProvider
+                .GetRequiredService<InfraOrgItDbContext>().Servers
+                .SingleAsync(x => x.Id == seeded.ServerId);
+            client = await factory.CreateAsync(instance, server, CancellationToken.None);
+        }
+        await using (client)
+        {
+            var current = await client.GetRawConfigurationAsync(CancellationToken.None);
+            var preview = await SendWithMatchAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/raw/changes/preview",
+                new { raw = current.Raw }, current.ConfigurationVersion!.Value.ToString());
+            Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+            var previewBody = await ReadAsync(preview);
+            var planId = previewBody.GetProperty("planId").GetInt32();
+
+            using (var applied = await SendAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/changes/{planId}/apply"))
+                Assert.Equal(HttpStatusCode.OK, applied.StatusCode);
+            using (var again = await SendAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/changes/{planId}/apply"))
+                Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+
+            var snapshots = await ReadAsync(await admin.GetAsync(
+                $"/api/haproxy/snapshots?instanceId={instanceId}"));
+            var pre = snapshots.EnumerateArray()
+                .First(x => x.GetProperty("reason").GetString() == "Pre-apply");
+            var snapshotId = pre.GetProperty("id").GetInt32();
+            var rollbackVersion = (await client.GetRawConfigurationAsync(
+                CancellationToken.None)).ConfigurationVersion!.Value;
+            using (var rolled = await SendWithMatchAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/snapshots/{snapshotId}/rollback",
+                       new { }, rollbackVersion.ToString()))
+                Assert.Equal(HttpStatusCode.OK, rolled.StatusCode);
+
+            var beforeDrift = await client.GetRawConfigurationAsync(CancellationToken.None);
+            var driftPreview = await SendWithMatchAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/raw/changes/preview",
+                new { raw = beforeDrift.Raw }, beforeDrift.ConfigurationVersion!.Value.ToString());
+            var driftBody = await ReadAsync(driftPreview);
+            var driftPlanId = driftBody.GetProperty("planId").GetInt32();
+            await client.ApplyRawConfigurationAsync(
+                beforeDrift.Raw + "\n# drift " + suffix + "\n",
+                CancellationToken.None, beforeDrift.ConfigurationVersion.Value);
+            using (var drift = await SendAsync(admin, HttpMethod.Post,
+                       $"/api/haproxy/changes/{driftPlanId}/apply"))
+                Assert.Equal(HttpStatusCode.Conflict, drift.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task Haproxy_change_plan_rbac_expiry_creator_and_double_apply()
+    {
+        using var system = await ClientForAsync("hap.plan.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.plan.admin");
+        using var operatorUser = await ClientForAsync("hap.plan.operator");
+        using var none = await ClientForAsync("hap.plan.none");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.plan.admin", "ServerAdmin", admin);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.plan.operator", "ServerOperator", operatorUser);
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "plan-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        using (var hidden = await SendAsync(none, HttpMethod.Post,
+                   $"/api/haproxy/instances/{instanceId}/changes/preview", new { }))
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        using (var forbidden = await SendAsync(operatorUser, HttpMethod.Post,
+                   $"/api/haproxy/instances/{instanceId}/changes/preview", new { }))
+            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using (var noVersion = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/instances/{instanceId}/changes/preview", new { }))
+            Assert.Equal(HttpStatusCode.BadRequest, noVersion.StatusCode);
+
+        int otherPlan;
+        int expiredPlan;
+        int appliedPlan;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var encrypted = cipher.Encrypt("{}");
+            HaproxyChangePlan Plan(string createdBy, DateTime expires,
+                string status) => new()
+            {
+                HaproxyInstanceId = instanceId,
+                CreatedBy = createdBy,
+                ExpiresAt = expires,
+                BaseVersion = 1,
+                InputCiphertext = encrypted.Ciphertext,
+                InputKeyVersion = encrypted.KeyVersion,
+                Status = status
+            };
+            var other = Plan("other-user", DateTime.UtcNow.AddMinutes(5), "Pending");
+            var expired = Plan("hap.plan.admin", DateTime.UtcNow.AddMinutes(-1), "Pending");
+            var applied = Plan("hap.plan.admin", DateTime.UtcNow.AddMinutes(5), "Applied");
+            applied.AppliedAt = DateTime.UtcNow;
+            db.HaproxyChangePlans.AddRange(other, expired, applied);
+            await db.SaveChangesAsync();
+            otherPlan = other.Id;
+            expiredPlan = expired.Id;
+            appliedPlan = applied.Id;
+        }
+
+        using (var other = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/changes/{otherPlan}/apply", new { }))
+            Assert.Equal(HttpStatusCode.Forbidden, other.StatusCode);
+        using (var expired = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/changes/{expiredPlan}/apply", new { }))
+            Assert.Equal(HttpStatusCode.Conflict, expired.StatusCode);
+        using (var applied = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/changes/{appliedPlan}/apply", new { }))
+            Assert.Equal(HttpStatusCode.Conflict, applied.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_snapshots_rbac_and_version_order()
+    {
+        using var system = await ClientForAsync("hap.snap.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.snap.admin");
+        using var operatorUser = await ClientForAsync("hap.snap.operator");
+        using var none = await ClientForAsync("hap.snap.none");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.snap.admin", "ServerAdmin", admin);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.snap.operator", "ServerOperator", operatorUser);
+
+        int instanceId;
+        int snapshotId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "snapshot-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            var raw = cipher.Encrypt("global\n");
+            var snapshot = new HaproxyConfigSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                CreatedBy = "test",
+                ConfigurationVersion = 1,
+                RawCiphertext = raw.Ciphertext,
+                RawKeyVersion = raw.KeyVersion,
+                Reason = "Test"
+            };
+            db.HaproxyConfigSnapshots.Add(snapshot);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+            snapshotId = snapshot.Id;
+        }
+
+        using (var hidden = await SendAsync(none, HttpMethod.Get,
+                   $"/api/haproxy/snapshots?instanceId={instanceId}"))
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+
+        using (var listed = await SendAsync(admin, HttpMethod.Get,
+                   $"/api/haproxy/snapshots?instanceId={instanceId}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, listed.StatusCode);
+            var items = await ReadAsync(listed);
+            Assert.Single(items.EnumerateArray());
+            Assert.False(items.EnumerateArray().First()
+                .TryGetProperty("raw", out _));
+        }
+
+        using (var noVersion = await SendAsync(admin, HttpMethod.Post,
+                   $"/api/haproxy/snapshots/{snapshotId}/rollback"))
+            Assert.Equal(HttpStatusCode.BadRequest, noVersion.StatusCode);
+
+        using (var forbidden = await SendAsync(operatorUser, HttpMethod.Post,
+                   $"/api/haproxy/snapshots/{snapshotId}/rollback"))
+            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_certificate_adoption_stores_only_public_certificate()
+    {
+        using var system = await ClientForAsync("hap.adopt.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.adopt.admin");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.adopt.admin", "ServerAdmin", admin);
+
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            "CN=adopt.example", rsa, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("adopt.example");
+        request.CertificateExtensions.Add(san.Build());
+        using var certificate = request.CreateSelfSigned(
+            DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(30));
+        var storagePem = certificate.ExportCertificatePem() + "\n" +
+                         rsa.ExportPkcs8PrivateKeyPem();
+        var publicPem = certificate.ExportCertificatePem();
+        var thumbprint = Convert.ToHexString(
+            SHA256.HashData(certificate.RawData)).ToLowerInvariant();
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var (ciphertext, version) = cipher.Encrypt("secret");
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "adopt-" + suffix,
+                BaseUrl = $"http://127.0.0.1:{port}",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = ciphertext,
+                PasswordKeyVersion = version,
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var context = await listener.GetContextAsync();
+                    var path = context.Request.Url?.AbsolutePath ?? "";
+                    var body = path.Contains("/storage/ssl_certificates/",
+                        StringComparison.Ordinal)
+                        ? storagePem
+                        : "{\"api\":{\"version\":\"v3.0\"}}";
+                    context.Response.StatusCode = 200;
+                    context.Response.ContentType = path.Contains(
+                        "/storage/ssl_certificates/", StringComparison.Ordinal)
+                        ? "application/x-pem-file"
+                        : "application/json";
+                    await context.Response.OutputStream.WriteAsync(
+                        Encoding.UTF8.GetBytes(body));
+                    context.Response.Close();
+                }
+            }
+            catch (HttpListenerException)
+            {
+                // stopped at the end of the test
+            }
+        });
+
+        try
+        {
+            var first = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/certificates/app.pem/adopt"));
+            var certificateId = first.GetProperty("certificateId").GetInt32();
+            Assert.True(first.GetProperty("created").GetBoolean());
+            Assert.Equal(thumbprint,
+                first.GetProperty("thumbprint").GetString());
+
+            var second = await ReadAsync(await SendAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/certificates/app.pem/adopt"));
+            Assert.False(second.GetProperty("created").GetBoolean());
+            Assert.Equal(certificateId,
+                second.GetProperty("certificateId").GetInt32());
+
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            Assert.Single(await db.Certificates
+                .Where(x => x.Thumbprint == thumbprint).ToListAsync());
+            var stored = await db.CertificateVersions
+                .SingleAsync(x => x.CertificateId == certificateId);
+            Assert.DoesNotContain("PRIVATE KEY", stored.Pem);
+            Assert.Equal(publicPem.Trim(), stored.Pem.Trim());
+            Assert.False(await db.CertificateKeys
+                .AnyAsync(x => x.CertificateId == certificateId));
+            var adopted = await db.Certificates.AsNoTracking()
+                .SingleAsync(x => x.Id == certificateId);
+            Assert.False(adopted.HasPrivateKey);
+            var audit = await db.AuditEvents.AsNoTracking()
+                .Where(x => x.Action == "haproxy.certificate.adopt" &&
+                            x.TargetId == instanceId)
+                .OrderByDescending(x => x.Id)
+                .FirstAsync();
+            Assert.DoesNotContain("PRIVATE KEY", audit.DetailJson!);
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+    [Fact]
+    public async Task Haproxy_instances_can_be_created_listed_and_deleted()
+    {
+        using var system = await ClientForAsync("hap.p5.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.p5.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.p5.manager", "ServerAdmin", manager);
+
+        var createBody = new
+        {
+            serverId = seeded.ServerId,
+            name = "p5-" + suffix,
+            baseUrl = "https://127.0.0.1:5555",
+            transport = "SshForward",
+            apiHost = "127.0.0.1",
+            apiPort = 5555,
+            apiVersion = "auto",
+            username = "",
+            statsUsername = "",
+            statsBaseUrl = "",
+            caPem = "",
+            allowSelfSigned = true,
+            serverApplicationId = (int?)null,
+            clusterId = (int?)null
+        };
+
+        int firstId;
+        using (var response = await SendAsync(manager, HttpMethod.Post,
+                   "/api/haproxy/instances", createBody))
+        {
+            Assert.True(response.IsSuccessStatusCode,
+                await response.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            var created = await ReadAsync(response);
+            firstId = created.GetProperty("id").GetInt32();
+            Assert.Equal(JsonValueKind.Null,
+                created.GetProperty("monitoringChangedAt").ValueKind);
+        }
+
+        using (var second = await SendAsync(manager, HttpMethod.Post,
+                   "/api/haproxy/instances", createBody))
+        {
+            Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        }
+
+        var listed = await ReadAsync(await manager.GetAsync(
+            $"/api/haproxy/instances?serverId={seeded.ServerId}"));
+        var items = listed.EnumerateArray().ToList();
+        Assert.Equal(2, items.Count);
+        Assert.All(items, item =>
+            Assert.True(item.TryGetProperty("monitoringChangedAt", out _)));
+
+        var discovery = await ReadAsync(await manager.GetAsync("/api/haproxy/discovery"));
+        Assert.Equal(2, discovery.EnumerateArray().Count());
+
+        using (var deleted = await SendAsync(manager, HttpMethod.Delete,
+                   $"/api/haproxy/instances/{firstId}"))
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+
+        using (var missing = await SendAsync(manager, HttpMethod.Delete,
+                   $"/api/haproxy/instances/{firstId}"))
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_route_by_natural_key_returns_not_found_for_stale_key()
+    {
+        using var system = await ClientForAsync("hap.route.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.route.admin");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.route.admin", "ServerAdmin", admin);
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-route-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instance.Id,
+                Frontend = "fe_app",
+                Bind = ":443",
+                Mode = "http",
+                Host = "app.example",
+                Path = "/",
+                Backend = "be_app",
+                IsDefault = false,
+                CollectedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        var wrongKey = new
+        {
+            frontend = "fe_app",
+            bind = ":443",
+            mode = "http",
+            host = "other.example",
+            path = "/",
+            backend = "be_app",
+            isDefault = false,
+            rawCondition = (string?)null
+        };
+        var put = await SendWithMatchAsync(admin, HttpMethod.Put,
+            $"/api/haproxy/instances/{instanceId}/routes",
+            new
+            {
+                key = wrongKey,
+                input = new { host = "other.example", path = "/", backendName = "be_app" }
+            }, "1");
+        Assert.Equal(HttpStatusCode.NotFound, put.StatusCode);
+
+        var delete = await SendWithMatchAsync(admin, HttpMethod.Delete,
+            $"/api/haproxy/instances/{instanceId}/routes", wrongKey, "1");
+        Assert.Equal(HttpStatusCode.NotFound, delete.StatusCode);
+    }
+
+    [Fact]
+    public async Task Haproxy_raw_validate_hides_the_parser_message_and_audits()
+    {
+        using var system = await ClientForAsync("hap.raw.system", systemAdmin: true);
+        using var admin = await ClientForAsync("hap.raw.admin");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.raw.admin", "ServerAdmin", admin);
+
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var (ciphertext, version) = cipher.Encrypt("secret");
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-raw-" + suffix,
+                BaseUrl = $"http://127.0.0.1:{port}",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = ciphertext,
+                PasswordKeyVersion = version,
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var context = await listener.GetContextAsync();
+                    var path = context.Request.Url?.AbsolutePath ?? "";
+                    var isRaw = path == "/v3/services/haproxy/configuration/raw";
+                    var (status, body) = (path, context.Request.HttpMethod) switch
+                    {
+                        ("/v3/info", _) => (200, "{\"api\":{\"version\":\"v3.0\"}}"),
+                        (var p, "GET") when p == "/v3/services/haproxy/configuration/raw" =>
+                            (200, "global\n"),
+                        ("/v3/services/haproxy/configuration/version", _) => (200, "1"),
+                        _ when isRaw => (400, "{\"message\":\"unknown normalizer\"}"),
+                        _ => (404, "{}")
+                    };
+                    context.Response.StatusCode = status;
+                    var bytes = Encoding.UTF8.GetBytes(body);
+                    context.Response.ContentType = "application/json";
+                    await context.Response.OutputStream.WriteAsync(bytes);
+                    context.Response.Close();
+                }
+            }
+            catch (HttpListenerException)
+            {
+                // listener stopped at the end of the test
+            }
+        });
+
+        try
+        {
+            var response = await SendAsync(admin, HttpMethod.Post,
+                $"/api/haproxy/instances/{instanceId}/raw/validate",
+                new { raw = "global\n" });
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            var text = await response.Content.ReadAsStringAsync();
+            Assert.Contains("Configurazione HAProxy non valida.", text);
+            Assert.DoesNotContain("unknown normalizer", text);
+
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var audit = await db.AuditEvents.AsNoTracking().SingleAsync(x =>
+                x.Action == "haproxy.config.invalid" && x.TargetId == instanceId);
+            Assert.Equal("Error", audit.Outcome);
+            Assert.Equal("invalid_config", audit.ErrorCode);
+            Assert.Contains("unknown normalizer", audit.DetailJson!);
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+    [Fact]
+    public async Task Haproxy_refresh_failure_stores_only_generic_details()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var cipher = scope.ServiceProvider.GetRequiredService<CredentialCipher>();
+            var (ciphertext, version) = cipher.Encrypt("secret");
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-refresh-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = ciphertext,
+                PasswordKeyVersion = version,
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var runner = scope.ServiceProvider.GetRequiredService<HaproxyRefreshRunner>();
+            await Assert.ThrowsAnyAsync<Exception>(
+                () => runner.RefreshAsync(instanceId, CancellationToken.None));
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = await db.HaproxyInstances.AsNoTracking()
+                .SingleAsync(x => x.Id == instanceId);
+            Assert.Equal("Aggiornamento non riuscito.", instance.LastRefreshDetail);
+            Assert.Equal("Test di connessione non riuscito.", instance.LastTestDetail);
+            Assert.Equal("Unreachable", instance.DiscoveryStatus);
+            Assert.DoesNotContain("127.0.0.1", instance.LastRefreshDetail!);
+        }
+    }
+
+    [Fact]
+    public async Task Haproxy_metrics_runner_skips_desktop_relay_instances()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-relay-" + suffix,
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "DesktopRelay",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var runner = scope.ServiceProvider.GetRequiredService<HaproxyMetricsRunner>();
+            await runner.TickAsync(CancellationToken.None);
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            Assert.False(await db.HaproxyMetricSamples
+                .AnyAsync(x => x.HaproxyInstanceId == instanceId));
+            var instance = await db.HaproxyInstances.AsNoTracking()
+                .SingleAsync(x => x.Id == instanceId);
+            Assert.Null(instance.LastRefreshAt);
+        }
+    }
+
+    private static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
     }
 
     [Fact]
@@ -1845,6 +2883,109 @@ public sealed class InventoryApiTests : IAsyncLifetime
         var third = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
         Assert.NotEqual(sessionId, await ReadSessionIdAsync(third));
         third.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_tmux_hit_closes_the_shell_after_socket_close()
+    {
+        using var admin = await ClientForAsync("console.hit", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.hit", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=hit\u0007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.NotEqual(sessionId, await ReadSessionIdAsync(second));
+        Assert.Equal(2, _ssh.Shells.Count);
+        second.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_tmux_miss_resumes_after_socket_close()
+    {
+        using var admin = await ClientForAsync("console.miss", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.miss", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=miss\u0007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.Equal(sessionId, await ReadSessionIdAsync(second));
+        second.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_tmux_hit_then_miss_resumes_last_marker_wins()
+    {
+        using var admin = await ClientForAsync("console.hitmiss", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.hitmiss", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=hit\u0007");
+        await Task.Delay(200);
+        shell.Emit($"\u001b]1337;InfraOrgITTmux={token}=miss\u0007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.Equal(sessionId, await ReadSessionIdAsync(second));
+        second.Abort();
+    }
+
+    [Fact]
+    public async Task Console_with_literal_escape_text_stays_unknown_and_resumes()
+    {
+        using var admin = await ClientForAsync("console.literal", systemAdmin: true);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(admin, seeded.ProviderEnvironmentId,
+            "console.literal", "ServerAdmin", admin);
+        var cookie = admin.DefaultRequestHeaders.GetValues("Cookie").Single();
+
+        var first = await ConnectConsoleAsync(cookie, seeded.ServerId, null);
+        var sessionId = await ReadSessionIdAsync(first);
+        var shell = _ssh.Shells.Single();
+        var token = MarkerToken(await shell.ReadInputAsync());
+        shell.Emit($@"\033]1337;InfraOrgITTmux={token}=hit\007");
+        await Task.Delay(300);
+
+        first.Abort();
+        await Task.Delay(500);
+
+        var second = await ConnectConsoleAsync(cookie, seeded.ServerId, sessionId);
+        Assert.Equal(sessionId, await ReadSessionIdAsync(second));
+        second.Abort();
     }
 
     [Fact]
@@ -3117,6 +4258,16 @@ public sealed class InventoryApiTests : IAsyncLifetime
         return document.RootElement.GetProperty("id").GetString()!;
     }
 
+    private static string MarkerToken(string bootstrap)
+    {
+        const string marker = "InfraOrgITTmux=";
+        var start = bootstrap.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(start >= 0, "token del marker non trovato nel bootstrap");
+        var rest = bootstrap[(start + marker.Length)..];
+        var end = rest.IndexOf('=');
+        return rest[..end];
+    }
+
     private static async Task<string> ReadBinaryAsync(WebSocket socket)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -3242,6 +4393,14 @@ public sealed class InventoryApiTests : IAsyncLifetime
         public void Emit(string text) =>
             _output.Writer.WriteAsync(Encoding.UTF8.GetBytes(text))
                 .AsTask().GetAwaiter().GetResult();
+
+        public async Task<string> ReadInputAsync()
+        {
+            var buffer = new byte[16 * 1024];
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var read = await _input.Reader.AsStream().ReadAsync(buffer, cts.Token);
+            return Encoding.UTF8.GetString(buffer, 0, read);
+        }
 
         public void Resize(uint columns, uint rows)
         {
@@ -3402,6 +4561,22 @@ public sealed class InventoryApiTests : IAsyncLifetime
         var client = _factory.CreateClient();
         client.DefaultRequestHeaders.Add("Cookie", $"{SessionCookie.Session(false)}={sessionId}");
         return client;
+    }
+
+
+    private static async Task<HttpResponseMessage> SendWithMatchAsync(
+        HttpClient client,
+        HttpMethod method,
+        string url,
+        object body,
+        string version)
+    {
+        using var request = new HttpRequestMessage(method, url);
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        request.Headers.TryAddWithoutValidation("If-Match", version);
+        request.Content = JsonContent.Create(body);
+        return await client.SendAsync(request);
     }
 
     private static async Task<HttpResponseMessage> SendAsync(

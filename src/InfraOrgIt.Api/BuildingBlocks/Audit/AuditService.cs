@@ -64,6 +64,34 @@ public static class AuditEntries
         int? userId = int.TryParse(identifier, out var id) ? id : null;
         return (userId, user.Identity?.Name ?? "", user.FindFirstValue("api_token_id"));
     }
+
+    /// <summary>
+    /// Failed admin change: same shape as <see cref="Change"/> with an error
+    /// outcome. The detail must stay generic, never the raw exception message.
+    /// </summary>
+    public static AuditEntry Failure(
+        ClaimsPrincipal user,
+        string action,
+        string targetType,
+        int targetId,
+        string errorCode,
+        int? serverId = null,
+        object? detail = null)
+    {
+        var (userId, username, clientId) = Actor(user);
+        return new AuditEntry(
+            "AdminChange",
+            action,
+            "Error",
+            ActorUserId: userId,
+            ActorUsername: username,
+            ClientId: clientId,
+            TargetType: targetType,
+            TargetId: targetId,
+            ServerId: serverId,
+            ErrorCode: errorCode,
+            Detail: detail);
+    }
 }
 
 /// <summary>

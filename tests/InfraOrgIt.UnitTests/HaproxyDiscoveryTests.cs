@@ -35,6 +35,44 @@ public sealed class HaproxyDiscoveryTests
         Assert.Contains(5556, info.ListeningPorts);
     }
 
+
+    [Fact]
+    public void Parses_config_includes_socket_and_probe()
+    {
+        const string output = """
+            __INFRAORGIT_HAPROXY__
+            bin=/usr/sbin/haproxy
+            version=3.2.25
+            active=active
+            config=/etc/haproxy/haproxy.cfg
+            statssocket=stats socket /run/haproxy/admin.sock mode 660
+            sslcrt=ssl crt /etc/haproxy/certs/site.pem
+            crtlist=crt-list /etc/haproxy/crt-list
+            dataplane=1
+            __BINDS__
+            127.0.0.1:5555
+            0.0.0.0:443
+            __PORTS__
+            443
+            5555
+            __PROBE__
+            5555:https:v3:200
+            """;
+
+        var info = HaproxyDiscovery.Parse(output);
+
+        Assert.Equal("stats socket /run/haproxy/admin.sock mode 660",
+            info.StatsSocket);
+        Assert.Equal("ssl crt /etc/haproxy/certs/site.pem", info.SslCrt);
+        Assert.Equal("crt-list /etc/haproxy/crt-list", info.CrtList);
+        Assert.Equal(5555, info.ProbedPort);
+        Assert.Equal("https", info.ApiScheme);
+        Assert.Equal("v3", info.ApiVersion);
+        Assert.Equal(5555, info.ApiPort);
+        Assert.False(info.ApiExposed);
+        Assert.Contains(443, info.ExposedPorts!);
+    }
+
     [Fact]
     public void Parses_a_stopped_haproxy_without_dataplane()
     {
@@ -97,5 +135,17 @@ public sealed class HaproxyDiscoveryTests
         var info = HaproxyDiscovery.Parse(output);
 
         Assert.Equal(5555, info.ApiPort);
+    }
+
+    [Theory]
+    [InlineData("Ready", true)]
+    [InlineData("CredentialsRequired", true)]
+    [InlineData("Found", false)]
+    [InlineData("Inactive", false)]
+    [InlineData("Unreachable", false)]
+    public void Discovery_keeps_ready_or_pending_credentials(
+        string status, bool expected)
+    {
+        Assert.Equal(expected, HaproxyDiscoveryRunner.KeepsDiscoveryStatus(status));
     }
 }

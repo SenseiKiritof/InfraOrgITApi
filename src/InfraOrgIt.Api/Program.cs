@@ -231,6 +231,7 @@ builder.Services.AddOptions<AuditRetentionOptions>()
     .Validate(o => o.RetentionDays is >= 1 and <= 3650, "Audit:RetentionDays tra 1 e 3650.")
     .ValidateOnStart();
 builder.Services.AddHostedService<AuditRetentionService>();
+builder.Services.AddHostedService<HaproxyRetentionService>();
 builder.Services.AddOptions<AuditAnchorOptions>()
     .Bind(builder.Configuration.GetSection(AuditAnchorOptions.SectionName))
     .Validate(o => o.IntervalMinutes is >= 1 and <= 1440,
@@ -256,7 +257,9 @@ builder.Services.AddScoped<ApiTokenService>();
 builder.Services
     .AddMcpServer()
     .WithHttpTransport(options => options.Stateless = true)
-    .WithToolsFromAssembly()
+    .WithToolsFromAssembly(
+        toolAssembly: typeof(InfraOrgIt.Api.Features.Mcp.InventoryTools).Assembly,
+        serializerOptions: InfraOrgIt.Api.Features.Mcp.McpJson.Options)
     .WithResourcesFromAssembly()
     .WithPromptsFromAssembly();
 builder.Services.AddSingleton<ConsoleSessionRegistry>();
@@ -278,6 +281,7 @@ builder.Services.AddSingleton<HaproxyDiscoveryRunner>();
 builder.Services.AddHostedService<HaproxyDiscoveryService>();
 builder.Services.AddScoped<HaproxyClientFactory>();
 builder.Services.AddScoped<HaproxyStatsClientFactory>();
+builder.Services.AddScoped<HaproxyServerActionRunner>();
 builder.Services.AddSingleton<HaproxyClientCache>();
 builder.Services.AddSingleton<HaproxyMetricsCache>();
 builder.Services.AddSingleton<HaproxyMetricsRunner>();
@@ -320,6 +324,7 @@ builder.Services.AddScoped<AcmeOrderService>();
 builder.Services.AddScoped<ICertificateProbe, CertificateProbe>();
 builder.Services.AddScoped<CertificateInventoryService>();
 builder.Services.AddScoped<ICertificateDeploymentExecutor, CertificateDeploymentService>();
+builder.Services.AddScoped<CertificateImportService>();
 builder.Services.AddSingleton<CertificateKeyCipher>();
 builder.Services.AddSingleton<CertificateRefreshRunner>();
 builder.Services.AddHostedService<CertificateProbeService>();
@@ -361,6 +366,10 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("auth-callback", context => Partition(ClientKey(context), 30));
     options.AddPolicy("auth-desktop-session", context => Partition(ClientKey(context), 30));
     options.AddPolicy("remote-run", context => Partition(UserKey(context), 30));
+    // 22 istanze e due tab: il bulk manda una richiesta per server.
+    options.AddPolicy("haproxy-read", context => Partition(UserKey(context), 600));
+    options.AddPolicy("haproxy-action", context => Partition(UserKey(context), 240));
+    options.AddPolicy("haproxy-apply", context => Partition(UserKey(context), 10));
     options.AddPolicy("reachability", context => Partition(UserKey(context), 10));
     options.AddPolicy("console", context => Partition(UserKey(context), 5));
     options.AddPolicy("files", context => Partition(UserKey(context), 60));

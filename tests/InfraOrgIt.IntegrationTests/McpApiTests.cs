@@ -107,7 +107,58 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Contains("get_topology", toolNames);
         Assert.Contains("list_executions", toolNames);
         Assert.Contains("list_server_actions", toolNames);
+        Assert.Contains("list_application_actions", toolNames);
+        var readTools = new[]
+        {
+            "list_servers", "list_server_actions", "list_application_actions",
+            "list_providers", "get_server", "list_applications",
+            "get_application", "list_projects", "get_project",
+            "list_deployments", "list_reachability_tests", "get_topology",
+            "list_executions", "list_haproxy_instances", "list_haproxy_routes",
+            "list_haproxy_servers", "get_haproxy_metrics",
+            "list_haproxy_certificates"
+        };
+        var actionTools = new[]
+        {
+            "run_application_action", "run_server_action",
+            "set_haproxy_server_state", "run_reachability_tests",
+            "get_mcp_agent", "request_mcp_permission"
+        };
+        var annotations = tools.GetProperty("result").GetProperty("tools")
+            .EnumerateArray()
+            .ToDictionary(
+                x => x.GetProperty("name").GetString()!,
+                x => x.GetProperty("annotations"));
+        foreach (var name in readTools)
+        {
+            Assert.True(annotations[name].GetProperty("readOnlyHint").GetBoolean(),
+                $"{name} deve essere read-only");
+            Assert.False(annotations[name].TryGetProperty("destructiveHint", out _),
+                $"{name} non deve dichiarare destructiveHint");
+        }
+        foreach (var name in actionTools)
+        {
+            Assert.False(annotations[name].GetProperty("readOnlyHint").GetBoolean(),
+                $"{name} non deve essere read-only");
+            Assert.True(annotations[name].TryGetProperty("destructiveHint", out _),
+                $"{name} deve dichiarare destructiveHint o false esplicito");
+        }
+        foreach (var name in new[] { "run_application_action", "run_server_action",
+                     "set_haproxy_server_state" })
+            Assert.True(annotations[name].GetProperty("destructiveHint").GetBoolean(),
+                $"{name} deve essere destructive");
+        foreach (var name in new[] { "get_mcp_agent", "request_mcp_permission",
+                     "run_reachability_tests" })
+            Assert.False(annotations[name].GetProperty("destructiveHint").GetBoolean(),
+                $"{name} non deve essere destructive");
+
         Assert.Contains("run_server_action", toolNames);
+        Assert.Contains("set_haproxy_server_state", toolNames);
+        Assert.Contains("list_haproxy_certificates", toolNames);
+        Assert.Contains("get_haproxy_metrics", toolNames);
+        Assert.Contains("list_haproxy_servers", toolNames);
+        Assert.Contains("list_haproxy_routes", toolNames);
+        Assert.Contains("list_haproxy_instances", toolNames);
         Assert.Contains("get_mcp_agent", toolNames);
         Assert.Contains("request_mcp_permission", toolNames);
 
@@ -376,6 +427,14 @@ public sealed class McpApiTests : IAsyncLifetime
         Assert.Equal(443, test.GetProperty("port").GetInt32());
         Assert.Equal(seeded.Name, test.GetProperty("serverName").GetString());
 
+        // offset pages the same ordered list: skipping the only match is empty.
+        var pagedProviders = ToolPayload(await CallTool(mcp, "list_providers",
+            new { q = "MCP Provider", limit = 1, offset = 1 }));
+        Assert.Empty(pagedProviders.GetProperty("items").EnumerateArray());
+        var firstPage = ToolPayload(await CallTool(mcp, "list_providers",
+            new { q = "MCP Provider", limit = 1, offset = 0 }));
+        Assert.Single(firstPage.GetProperty("items").EnumerateArray());
+
         var topologyResult = await CallTool(mcp, "get_topology",
             new { projectId = catalog.ProjectId });
         var topology = ToolPayload(topologyResult);
@@ -623,6 +682,14 @@ public sealed class McpApiTests : IAsyncLifetime
         int EnvironmentDefinitionId);
 
     private sealed record SeededCatalog(int ApplicationId, int ProjectId);
+
+    private sealed record SeededActions(
+        int DeploymentId,
+        int ApplicationId,
+        string ApplicationName,
+        int CustomActionId,
+        int TemplateActionId,
+        int FreeActionId);
 
     [Fact]
     public async Task Mcp_action_requires_scope_and_agent_approval_then_runs()
@@ -1051,6 +1118,471 @@ public sealed class McpApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Mcp_lists_application_actions()
+    {
+        var seeded = await SeedServerAsync();
+        var app = await SeedApplicationActionsAsync(seeded.Id);
+
+        using var session = await SessionClientAsync("mcp.app.actions.read");
+        var created = await SendAsync(session, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "app-actions", scopes = "mcp:read" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        var result = await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = app.DeploymentId });
+        var text = result.GetProperty("content").EnumerateArray().Single()
+            .GetProperty("text").GetString()!;
+        Assert.DoesNotContain("script", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("customScript", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("parameterValuesJson", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("hidden-script", text);
+        Assert.DoesNotContain("hidden-param", text);
+
+        var payload = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(app.ApplicationId, payload.GetProperty("applicationId").GetInt32());
+        Assert.Equal(app.ApplicationName,
+            payload.GetProperty("applicationName").GetString());
+
+        var items = payload.GetProperty("items").EnumerateArray().ToList();
+        Assert.Equal(3, items.Count);
+        Assert.Equal(new[] { "Custom action", "Restart service", "Comando libero" },
+            items.Select(x => x.GetProperty("label").GetString()).ToArray());
+        Assert.Equal(new[] { 0, 1, 2 },
+            items.Select(x => x.GetProperty("order").GetInt32()).ToArray());
+
+        var custom = items.Single(x => x.GetProperty("id").GetInt32() == app.CustomActionId);
+        Assert.Equal("Custom action", custom.GetProperty("label").GetString());
+        Assert.False(custom.GetProperty("requiresConfirmation").GetBoolean());
+        Assert.False(custom.GetProperty("requiresSudo").GetBoolean());
+        Assert.Equal(JsonValueKind.Null,
+            custom.GetProperty("commandTemplateName").ValueKind);
+        Assert.False(custom.GetProperty("requiresCommand").GetBoolean());
+
+        var templated = items.Single(
+            x => x.GetProperty("id").GetInt32() == app.TemplateActionId);
+        Assert.Equal("Restart", templated.GetProperty("commandTemplateName").GetString());
+        Assert.True(templated.GetProperty("requiresSudo").GetBoolean());
+        Assert.True(templated.GetProperty("requiresConfirmation").GetBoolean());
+        Assert.False(templated.GetProperty("requiresCommand").GetBoolean());
+
+        var free = items.Single(x => x.GetProperty("id").GetInt32() == app.FreeActionId);
+        Assert.Equal("Comando libero",
+            free.GetProperty("commandTemplateName").GetString());
+        Assert.True(free.GetProperty("requiresCommand").GetBoolean());
+
+        var filtered = ToolPayload(await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = app.DeploymentId, q = "Restart" }));
+        var filteredItems = filtered.GetProperty("items").EnumerateArray().ToList();
+        Assert.Single(filteredItems);
+        Assert.Equal("Restart service",
+            filteredItems[0].GetProperty("label").GetString());
+
+        var limited = ToolPayload(await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = app.DeploymentId, limit = 1 }));
+        Assert.Single(limited.GetProperty("items").EnumerateArray());
+
+        var missing = await CallTool(mcp, "list_application_actions",
+            new { serverApplicationId = 999999 });
+        Assert.True(missing.GetProperty("isError").GetBoolean());
+        Assert.Contains("non trovato", ToolErrorText(missing));
+    }
+
+    [Fact]
+    public async Task Mcp_permissions_follow_the_user()
+    {
+        var seeded = await SeedServerAsync();
+        var (deploymentId, actionId) = await SeedActionAsync(seeded.Id);
+        using var userSession = await SessionClientAsync("mcp.permissions.user");
+        var created = await SendAsync(userSession, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "permissions", scopes = "mcp:read mcp:operate" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        int userId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            userId = await db.Users
+                .Where(x => x.Username == "mcp.permissions.user")
+                .Select(x => x.Id)
+                .SingleAsync();
+        }
+
+        var pending = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-" + Guid.NewGuid().ToString("N")
+            });
+        var agentId = ToolPayload(pending).GetProperty("agentId").GetInt32();
+        var approved = await ApproveAgentAsync(
+            userSession, agentId,
+            [new
+            {
+                action = "actions.run",
+                environmentDefinitionId = seeded.EnvironmentDefinitionId
+            }]);
+        Assert.Equal("Approved", approved.GetProperty("status").GetString());
+
+        // Approved agent and permission, but no environment role yet.
+        var noRole = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-a-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.True(noRole.GetProperty("isError").GetBoolean());
+        Assert.Contains("ServerOperator", ToolErrorText(noRole));
+
+        int permissionId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+            var group = new Group
+            {
+                Name = "MCP permission operators " +
+                       Guid.NewGuid().ToString("N")[..8]
+            };
+            db.Groups.Add(group);
+            await db.SaveChangesAsync();
+            db.GroupUsers.Add(new GroupUser
+            {
+                GroupsId = group.Id,
+                UsersId = userId
+            });
+            var permission = new ProviderEnvironmentGroupRole
+            {
+                ProviderEnvironmentId = seeded.ProviderEnvironmentId,
+                GroupId = group.Id,
+                RoleId = role.Id
+            };
+            db.ProviderEnvironmentGroupRoles.Add(permission);
+            await db.SaveChangesAsync();
+            permissionId = permission.Id;
+        }
+
+        var allowed = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-b-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.False(
+            allowed.TryGetProperty("isError", out var allowedError) &&
+            allowedError.GetBoolean());
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var permission = await db.ProviderEnvironmentGroupRoles
+                .SingleAsync(x => x.Id == permissionId);
+            db.ProviderEnvironmentGroupRoles.Remove(permission);
+            await db.SaveChangesAsync();
+        }
+
+        var removedRole = await CallTool(mcp, "run_application_action",
+            new
+            {
+                serverApplicationId = deploymentId,
+                actionId,
+                confirm = true,
+                idempotencyKey = "mcp-perm-c-" + Guid.NewGuid().ToString("N")
+            });
+        Assert.True(removedRole.GetProperty("isError").GetBoolean());
+        Assert.Contains("ServerOperator", ToolErrorText(removedRole));
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var user = await db.Users.SingleAsync(x => x.Id == userId);
+            db.Users.Remove(user);
+            await db.SaveChangesAsync();
+        }
+
+        var afterDelete = await mcp.PostAsJsonAsync("/mcp", InitializeBody(500));
+        Assert.Equal(HttpStatusCode.Unauthorized, afterDelete.StatusCode);
+    }
+
+
+
+    [Fact]
+    public async Task Mcp_lists_haproxy_inventory_filtered_by_environment()
+    {
+        var first = await SeedServerAsync();
+        using var userSession = await SessionClientAsync("mcp.haproxy.read");
+        var created = await SendAsync(userSession, HttpMethod.Post,
+            "/api/api-tokens",
+            new { name = "haproxy-read", scopes = "mcp:read" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        int firstInstance;
+        int secondInstance;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var user = await db.Users.SingleAsync(x => x.Username == "mcp.haproxy.read");
+            var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+            var group = new Group
+            {
+                Name = "MCP HAProxy readers " + Guid.NewGuid().ToString("N")[..8]
+            };
+            db.Groups.Add(group);
+            await db.SaveChangesAsync();
+            db.GroupUsers.Add(new GroupUser { GroupsId = group.Id, UsersId = user.Id });
+            db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+            {
+                ProviderEnvironmentId = first.ProviderEnvironmentId,
+                GroupId = group.Id,
+                RoleId = role.Id
+            });
+            await db.SaveChangesAsync();
+
+            var suffix = Guid.NewGuid().ToString("N")[..8];
+            var secondProvider = new Provider { Name = "MCP Provider 2 " + suffix };
+            var secondEnvironment = new EnvironmentDefinition
+            {
+                Name = "MCP Env 2 " + suffix,
+                Description = ""
+            };
+            db.Providers.Add(secondProvider);
+            db.EnvironmentDefinitions.Add(secondEnvironment);
+            await db.SaveChangesAsync();
+            var secondProviderEnvironment = new ProviderEnvironment
+            {
+                ProviderId = secondProvider.Id,
+                EnvironmentDefinitionId = secondEnvironment.Id
+            };
+            db.ProviderEnvironments.Add(secondProviderEnvironment);
+            await db.SaveChangesAsync();
+            var secondServer = new Server
+            {
+                ProviderEnvironmentId = secondProviderEnvironment.Id,
+                Name = "mcp-server-2-" + suffix,
+                IpAddress = "10.30.0.2",
+                Hostname = "mcp2.local"
+            };
+            db.Servers.Add(secondServer);
+            await db.SaveChangesAsync();
+            var second = new SeededServer(secondServer.Id, secondServer.Name,
+                secondProviderEnvironment.Id, secondEnvironment.Id);
+
+            var one = new HaproxyInstance
+            {
+                ServerId = first.Id,
+                Name = "haproxy-read-" + Guid.NewGuid().ToString("N")[..8],
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                MonitoringChoice = "Enabled"
+            };
+            var two = new HaproxyInstance
+            {
+                ServerId = second.Id,
+                Name = "haproxy-hidden-" + Guid.NewGuid().ToString("N")[..8],
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.AddRange(one, two);
+            await db.SaveChangesAsync();
+            firstInstance = one.Id;
+            secondInstance = two.Id;
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = one.Id,
+                Frontend = "fe_read",
+                Bind = ":443",
+                Mode = "http",
+                Host = "read.example",
+                Path = "/",
+                Backend = "be_read",
+                CollectedAt = DateTime.UtcNow
+            });
+            db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
+            {
+                HaproxyInstanceId = one.Id,
+                Backend = "be_read",
+                Server = "srv_read",
+                Address = "10.0.0.1:8080",
+                Status = "UP",
+                Weight = 10,
+                CollectedAt = DateTime.UtcNow
+            });
+            db.HaproxyCertificateSnapshots.Add(new HaproxyCertificateSnapshot
+            {
+                HaproxyInstanceId = one.Id,
+                StorageName = "read.pem",
+                Path = "/etc/haproxy/certs/read.pem",
+                Domains = "read.example",
+                Issuer = "Test CA",
+                NotAfter = DateTime.UtcNow.AddDays(30),
+                CollectedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var instances = ToolPayload(await CallTool(mcp, "list_haproxy_instances", new { }));
+        var instanceItems = instances.GetProperty("items").EnumerateArray().ToList();
+        Assert.Single(instanceItems);
+        Assert.Equal(firstInstance,
+            instanceItems[0].GetProperty("id").GetInt32());
+        var instanceJson = instances.GetRawText();
+        Assert.DoesNotContain("username", instanceJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("password", instanceJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("caPem", instanceJson, StringComparison.OrdinalIgnoreCase);
+
+        var routes = ToolPayload(await CallTool(mcp, "list_haproxy_routes",
+            new { instanceId = firstInstance }));
+        Assert.Single(routes.GetProperty("items").EnumerateArray());
+        var hiddenRoutes = await CallTool(mcp, "list_haproxy_routes",
+            new { instanceId = secondInstance });
+        Assert.True(hiddenRoutes.GetProperty("isError").GetBoolean());
+
+        var servers = ToolPayload(await CallTool(mcp, "list_haproxy_servers",
+            new { instanceId = firstInstance }));
+        Assert.Single(servers.GetProperty("items").EnumerateArray());
+        var metrics = ToolPayload(await CallTool(mcp, "get_haproxy_metrics",
+            new { instanceId = firstInstance }));
+        Assert.Equal(firstInstance, metrics.GetProperty("instanceId").GetInt32());
+        var certificates = ToolPayload(await CallTool(mcp, "list_haproxy_certificates", new { }));
+        var certificateItems = certificates.GetProperty("items").EnumerateArray().ToList();
+        Assert.Single(certificateItems);
+        Assert.Equal(firstInstance,
+            certificateItems[0].GetProperty("instanceId").GetInt32());
+    }
+
+    [Fact]
+    public async Task Mcp_sets_haproxy_server_state_with_agent_permission()
+    {
+        var seeded = await SeedServerAsync();
+        var port = FreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.Id,
+                Name = "mcp-haproxy-" + Guid.NewGuid().ToString("N")[..8],
+                BaseUrl = "http://127.0.0.1:1",
+                Transport = "Direct",
+                ApiVersion = "v3",
+                Username = "admin",
+                EncryptedPassword = "x",
+                StatsBaseUrl = $"http://127.0.0.1:{port}",
+                MonitoringChoice = "Enabled"
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+        }
+
+        try
+        {
+            using var userSession = await SessionClientAsync("mcp.haproxy.user");
+            var created = await SendAsync(userSession, HttpMethod.Post,
+                "/api/api-tokens",
+                new { name = "haproxy-state", scopes = "mcp:read mcp:operate" });
+            var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+            using var mcp = McpClientFor(rawToken);
+
+            var pending = await CallTool(mcp, "set_haproxy_server_state",
+                new { instanceId, backend = "be_shop", server = "web01", action = "check-on", confirm = true });
+            var agentId = ToolPayload(pending).GetProperty("agentId").GetInt32();
+            var approved = await ApproveAgentAsync(
+                userSession, agentId,
+                [new
+                {
+                    action = "haproxy.server-state",
+                    environmentDefinitionId = seeded.EnvironmentDefinitionId
+                }]);
+            Assert.Equal("Approved", approved.GetProperty("status").GetString());
+
+            var noRole = await CallTool(mcp, "set_haproxy_server_state",
+                new { instanceId, backend = "be_shop", server = "web01", action = "check-on", confirm = true });
+            Assert.True(noRole.GetProperty("isError").GetBoolean());
+            Assert.Contains("ServerOperator", ToolErrorText(noRole));
+
+            int userId;
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+                userId = await db.Users
+                    .Where(x => x.Username == "mcp.haproxy.user")
+                    .Select(x => x.Id)
+                    .SingleAsync();
+                var role = await db.Roles.SingleAsync(x => x.Name == "ServerOperator");
+                var group = new Group
+                {
+                    Name = "MCP HAProxy operators " + Guid.NewGuid().ToString("N")[..8]
+                };
+                db.Groups.Add(group);
+                await db.SaveChangesAsync();
+                db.GroupUsers.Add(new GroupUser
+                {
+                    GroupsId = group.Id,
+                    UsersId = userId
+                });
+                db.ProviderEnvironmentGroupRoles.Add(new ProviderEnvironmentGroupRole
+                {
+                    ProviderEnvironmentId = seeded.ProviderEnvironmentId,
+                    GroupId = group.Id,
+                    RoleId = role.Id
+                });
+                await db.SaveChangesAsync();
+            }
+
+            var answered = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                context.Response.Headers["Location"] =
+                    $"http://127.0.0.1:{port}/;st=DONE";
+                context.Response.StatusCode = 303;
+                context.Response.Close();
+            });
+
+            var run = await CallTool(mcp, "set_haproxy_server_state",
+                new { instanceId, backend = "be_shop", server = "web01", action = "check-on", confirm = true });
+            await answered;
+            Assert.False(
+                run.TryGetProperty("isError", out var isError) &&
+                isError.GetBoolean());
+
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+                var audit = await db.AuditEvents.AsNoTracking()
+                    .Where(x => x.Action == "haproxy.server-action" &&
+                                x.TargetId == instanceId)
+                    .OrderByDescending(x => x.Id)
+                    .FirstAsync();
+                Assert.Equal("Ok", audit.Outcome);
+                Assert.Equal("AdminChange", audit.Kind);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+    [Fact]
     public async Task Mcp_runs_a_configured_server_action()
     {
         var seeded = await SeedServerAsync();
@@ -1164,6 +1696,16 @@ public sealed class McpApiTests : IAsyncLifetime
         }
     }
 
+
+    private static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
     private async Task<JsonElement> ApproveAgentAsync(
         HttpClient session,
         int agentId,
@@ -1172,6 +1714,60 @@ public sealed class McpApiTests : IAsyncLifetime
         var response = await SendAsync(session, HttpMethod.Post,
             $"/api/mcp/agents/{agentId}/approve", new { permissions });
         return await ReadAsync(response);
+    }
+
+    [Fact]
+    public async Task Mcp_read_token_cannot_run_the_server_action()
+    {
+        var seeded = await SeedServerAsync();
+        using var session = await SessionClientAsync("mcp.readonly.actions");
+        var created = await SendAsync(session, HttpMethod.Post, "/api/api-tokens",
+            new { name = "read only", scopes = "mcp:read" });
+        var rawToken = (await ReadAsync(created)).GetProperty("token").GetString()!;
+        using var mcp = McpClientFor(rawToken);
+
+        var actionId = await SeedServerActionAsync();
+        var denied = await CallTool(mcp, "run_server_action",
+            new { serverId = seeded.Id, actionId, confirm = true });
+        Assert.True(denied.GetProperty("isError").GetBoolean());
+        Assert.Contains("mcp:operate", ToolErrorText(denied));
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var audit = await db.AuditEvents
+            .Where(x => x.Action == "run_server_action")
+            .OrderByDescending(x => x.Id)
+            .FirstAsync();
+        Assert.Equal("Denied", audit.Outcome);
+        Assert.Equal("missing_scope", audit.ErrorCode);
+        Assert.Equal(0, await db.CommandExecutions.CountAsync(x => x.Kind == "Action"));
+    }
+
+    private async Task<int> SeedServerActionAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var template = new CommandTemplate
+        {
+            Name = "Readonly probe",
+            Description = "",
+            Script = "uptime",
+            RequiresSudo = false
+        };
+        db.CommandTemplates.Add(template);
+        await db.SaveChangesAsync();
+        var action = new ServerAction
+        {
+            Label = "Readonly probe",
+            Order = 0,
+            CommandTemplateId = template.Id,
+            ParameterValuesJson = "{}",
+            RequiresConfirmation = false,
+            RequiresSudo = false
+        };
+        db.ServerActions.Add(action);
+        await db.SaveChangesAsync();
+        return action.Id;
     }
 
     private static string ToolErrorText(JsonElement result) =>
@@ -1224,6 +1820,95 @@ public sealed class McpApiTests : IAsyncLifetime
         db.ApplicationActions.Add(action);
         await db.SaveChangesAsync();
         return (deploy.Id, action.Id);
+    }
+
+    private async Task<SeededActions> SeedApplicationActionsAsync(int serverId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+
+        var application = new Application
+        {
+            Name = "MCP Actions App " + Guid.NewGuid().ToString("N")[..8],
+            Description = "",
+            BasePath = "/mcp-actions",
+            ListeningOnPort = 8080
+        };
+        db.Applications.Add(application);
+        await db.SaveChangesAsync();
+
+        var version = new ApplicationVersion
+        {
+            ApplicationId = application.Id,
+            VersionNumber = "1.0.0"
+        };
+        db.ApplicationVersions.Add(version);
+        await db.SaveChangesAsync();
+
+        var deploy = new ServerApplication
+        {
+            ServerId = serverId,
+            ApplicationVersionId = version.Id,
+            ExposedPort = 8080
+        };
+        db.ServerApplications.Add(deploy);
+
+        var restartTemplate = new CommandTemplate
+        {
+            Name = "Restart",
+            Description = "",
+            Script = "systemctl restart {{ApplicationName}}",
+            RequiresSudo = true
+        };
+        var freeTemplate = new CommandTemplate
+        {
+            Name = "Comando libero",
+            Description = "",
+            Script = "sh -c {{cmd}}",
+            RequiresSudo = false
+        };
+        db.CommandTemplates.AddRange(restartTemplate, freeTemplate);
+        await db.SaveChangesAsync();
+
+        var custom = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Custom action",
+            Order = 0,
+            CustomScript = "echo hidden-script",
+            ParameterValuesJson = "{\"secret\":\"hidden-param\"}",
+            RequiresConfirmation = false,
+            RequiresSudo = false
+        };
+        var templated = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Restart service",
+            Order = 1,
+            CommandTemplateId = restartTemplate.Id,
+            ParameterValuesJson = "{}",
+            RequiresConfirmation = true,
+            RequiresSudo = false
+        };
+        var free = new ApplicationAction
+        {
+            ApplicationId = application.Id,
+            Label = "Comando libero",
+            Order = 2,
+            CommandTemplateId = freeTemplate.Id,
+            ParameterValuesJson = "{}",
+            RequiresConfirmation = true
+        };
+        db.ApplicationActions.AddRange(custom, templated, free);
+        await db.SaveChangesAsync();
+
+        return new SeededActions(
+            deploy.Id,
+            application.Id,
+            application.Name,
+            custom.Id,
+            templated.Id,
+            free.Id);
     }
 
     private async Task<(int DeploymentId, int ActionId)> SeedFreeCommandActionAsync(

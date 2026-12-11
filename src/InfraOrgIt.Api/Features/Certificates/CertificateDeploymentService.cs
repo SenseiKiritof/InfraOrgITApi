@@ -21,6 +21,18 @@ public interface ICertificateDeploymentExecutor
         CertificateDeployment deployment,
         ClaimsPrincipal user,
         CancellationToken ct);
+
+    /// <summary>
+    /// Removes a certificate from one HAProxy instance's storage. This is a
+    /// deploy-side operation, not a catalogue delete: the certificate record
+    /// stays, only the file on that node goes. Refuses while the running
+    /// configuration still references the file.
+    /// </summary>
+    Task RemoveFromStorageAsync(
+        int haproxyInstanceId,
+        string storageName,
+        ClaimsPrincipal user,
+        CancellationToken ct);
 }
 
 /// <summary>
@@ -174,6 +186,95 @@ public sealed partial class CertificateDeploymentService(
         return deployment;
     }
 
+    /// <summary>
+    /// Removes one certificate file from the node's storage. The catalogue is
+    /// not touched: this is the "remove from this instance" action, and the
+    /// record with its version and key stays available for other targets.
+    ///
+    /// Order matters: read the raw configuration and refuse while a bind or a
+    /// crt-list still points at the file, because HAProxy will not reload with
+    /// a missing crt. The reload wait lives in the client's delete call.
+    /// </summary>
+    public async Task RemoveFromStorageAsync(
+        int haproxyInstanceId,
+        string storageName,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var name = (storageName ?? "").Trim();
+        if (name.Length == 0)
+            throw Guard.Unprocessable("Il nome del certificato è obbligatorio.");
+
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .FirstOrDefaultAsync(x => x.Id == haproxyInstanceId, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", haproxyInstanceId);
+        var server = instance.Server
+            ?? throw Guard.Unprocessable(
+                "L'istanza HAProxy non ha un server associato.");
+
+        var gate = DeployLocks.GetOrAdd(
+            $"delete|{haproxyInstanceId}|{name}", _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            await using var client = await factory.CreateAsync(
+                instance, server, ct);
+            var managed = await client.ListManagedCertificatesAsync(ct);
+            managed.TryGetValue(name, out var fullPath);
+            var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+
+            // Referenced first: that answer is the same whether the file sits in
+            // the managed directory or outside it, and the operator needs the
+            // real reason, not "not managed".
+            if (HaproxyEndpoints.ReferencesCertificate(raw, name, fullPath))
+                throw Guard.Unprocessable(
+                    "Il certificato è referenziato da bind o crt-list: rimuovere i riferimenti prima di eliminarlo.");
+
+            await RequireManagedStorageAsync(managed, raw, name, instance);
+
+            await client.DeleteCertificateAsync(name, ct);
+            await cache.InvalidateAsync(instance.Id);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        await audit.RecordAsync(AuditEntries.Change(
+            user, "certificate.storage.remove", "HaproxyInstance",
+            haproxyInstanceId,
+            serverId: server.Id,
+            detail: new { storageName = name }), ct);
+    }
+
+    /// <summary>
+    /// A bind can reference a file the Data Plane API does not manage (a
+    /// hand-placed PEM under /etc/haproxy/certs, for instance). The storage
+    /// endpoints can only act on their own directory, so a raw 404 or 500 would
+    /// tell the operator nothing: refuse with a message that names the cause and
+    /// the path the configuration points at.
+    /// </summary>
+    private static Task RequireManagedStorageAsync(
+        IReadOnlyDictionary<string, string> managed,
+        string raw,
+        string name,
+        HaproxyInstance instance)
+    {
+        if (managed.ContainsKey(name)) return Task.CompletedTask;
+
+        managed.TryGetValue(name, out var fullPath);
+        var referenced = HaproxyEndpoints.ReferencedCertificatePaths(
+            raw, name, fullPath);
+        var where = referenced.Count > 0
+            ? $" La configurazione lo usa da: {string.Join(", ", referenced)}."
+            : "";
+        throw Guard.Unprocessable(
+            $"Il certificato {name} non è nello storage gestito dalla Data Plane API " +
+            $"dell'istanza {instance.Name}: non è possibile sostituirlo o eliminarlo da qui." +
+            where);
+    }
+
     private async Task<(string Status, string? Warning)> DeployStorageAsync(
         Certificate certificate,
         CertificateDeployment deployment,
@@ -189,10 +290,42 @@ public sealed partial class CertificateDeploymentService(
             : deployment.StorageName;
 
         await using var client = await factory.CreateAsync(instance, server, ct);
+
+        // Replacing a file the storage manages is always allowed, even when a
+        // directory operand references it: the file is exactly where HAProxy
+        // reads it. Only a reference from outside the managed storage is
+        // refused, because writing there would not be picked up.
+        var managed = await client.ListManagedCertificatesAsync(ct);
+        if (!managed.ContainsKey(storageName))
+        {
+            var raw = (await client.GetRawConfigurationAsync(ct)).Raw;
+            // No full path here: the file is not in the listing at all, so a
+            // directory operand counts as covering the name.
+            var referenced = HaproxyEndpoints.ReferencedCertificatePaths(
+                raw, storageName);
+            if (referenced.Count > 0)
+                throw Guard.Unprocessable(
+                    $"Il certificato {storageName} non è nello storage gestito dalla " +
+                    $"Data Plane API dell'istanza {instance.Name}: la configurazione lo " +
+                    $"usa da {string.Join(", ", referenced)}. Sostituirlo da qui non " +
+                    "avrebbe effetto; va aggiornato il file sul nodo.");
+        }
+
+        var previous = await client.DownloadCertificateAsync(storageName, ct);
         await client.UploadOrReplaceCertificateAsync(storageName, combinedPem, ct);
         await cache.InvalidateAsync(instance.Id);
 
-        return await VerifyServedAsync(certificate, deployment, ct);
+        var verified = await VerifyServedAsync(certificate, deployment, ct);
+        if (verified.Status == "Mismatch" && !string.IsNullOrEmpty(previous))
+        {
+            await client.UploadOrReplaceCertificateAsync(
+                storageName, previous, ct);
+            await cache.InvalidateAsync(instance.Id);
+            return ("Mismatch",
+                (verified.Warning ?? "") +
+                " Ripristinato il certificato precedente.");
+        }
+        return verified;
     }
 
     private async Task<(string Status, string? Warning)> DeployFilesAsync(

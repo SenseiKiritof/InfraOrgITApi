@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using InfraOrgIt.Api.BuildingBlocks.Validation;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 
@@ -51,6 +52,39 @@ public static class HaproxyUrlRules
                addresses.Any(address => allowed.Any(equal =>
                    NormalizeAddress(address).Equals(NormalizeAddress(equal))));
     }
+
+    /// <summary>
+    /// Direct transport connector: resolves the target and only connects when
+    /// one of the addresses belongs to the linked server, which blocks DNS
+    /// rebinding to an unrelated host.
+    /// </summary>
+    public static Func<SocketsHttpConnectionContext, CancellationToken,
+        ValueTask<Stream>> DirectConnect(Server server) =>
+        async (context, token) =>
+        {
+            var addresses = IPAddress.TryParse(
+                context.DnsEndPoint.Host, out var literal)
+                ? new[] { literal }
+                : await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, token);
+            var allowed = addresses.FirstOrDefault(address =>
+                AddressesMatchServer([address], server));
+            if (allowed is null)
+                throw new HttpRequestException(
+                    "Il target Direct non risolve all'IP del server.");
+            var socket = new Socket(
+                allowed.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                await socket.ConnectAsync(
+                    allowed, context.DnsEndPoint.Port, token);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        };
 
     public static bool IsLoopback(string host)
     {

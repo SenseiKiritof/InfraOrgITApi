@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using InfraOrgIt.Api.Infrastructure.Ssh;
@@ -49,16 +50,32 @@ public sealed class HaproxyStatsClient(
         return await response.Content.ReadAsStringAsync(ct);
     }
 
-    public async Task SetServerStateAsync(
+    private static readonly Dictionary<string, string> Actions = new(
+        StringComparer.Ordinal)
+    {
+        ["ready"] = "ready",
+        ["drain"] = "drain",
+        ["maint"] = "maint",
+        ["check-on"] = "ehlth",
+        ["check-off"] = "dhlth",
+        ["force-up"] = "hrunn",
+        ["force-nolb"] = "hnolb",
+        ["force-down"] = "hdown",
+        ["shutdown"] = "shutdown"
+    };
+
+    public async Task SetServerActionAsync(
         string backend,
         string server,
-        string state,
+        string action,
         CancellationToken ct)
     {
+        if (!Actions.TryGetValue(action, out var mapped))
+            throw new ArgumentException("Azione stats non supportata.");
         using var content = new FormUrlEncodedContent(
         [
             new("s", server),
-            new("action", state),
+            new("action", mapped),
             new("b", backend)
         ]);
         using var response = await http.PostAsync("", content, ct);
@@ -105,11 +122,16 @@ public sealed class HaproxyStatsClientFactory(
                 await session.OpenForwardAsync(
                     baseUri.Host, baseUri.Port, token);
         }
-        else if (!string.Equals(instance.Transport, "Direct",
+        else if (string.Equals(instance.Transport, "Direct",
                      StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException(
-                $"Trasporto {instance.Transport} non supportato per stats.");
+            if (baseUri.Scheme == Uri.UriSchemeHttps)
+                handler.ConnectCallback = HaproxyUrlRules.DirectConnect(server);
+        }
+        else
+        {
+            throw new ApiException(StatusCodes.Status422UnprocessableEntity,
+                "haproxy_transport_unsupported", "Trasporto non supportato.");
         }
 
         var client = new HttpClient(handler)
@@ -224,6 +246,22 @@ public static class HaproxyStatsCsv
                 row.Number("chkfail"),
                 row.Number("chkdown")))
             .ToList();
+
+    public static (IReadOnlyList<string> Columns,
+        IReadOnlyList<IReadOnlyList<string>> Rows) SplitTable(string text)
+    {
+        var lines = text.Replace("\r\n", "\n").Split('\n');
+        if (lines.Length == 0) return ([], []);
+        var columns = Split(lines[0].TrimStart('#', ' '))
+            .Select(value => value.Trim()).ToList();
+        var rows = new List<IReadOnlyList<string>>();
+        foreach (var line in lines.Skip(1))
+        {
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            rows.Add(Split(line));
+        }
+        return (columns, rows);
+    }
 
     public static IReadOnlyList<HaproxyProtocolRow> ParseProtocol(string text) =>
         ParseRows(text)

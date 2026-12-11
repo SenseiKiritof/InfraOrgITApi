@@ -26,9 +26,12 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
     public DbSet<HaproxyRouteSnapshot> HaproxyRouteSnapshots => Set<HaproxyRouteSnapshot>();
     public DbSet<HaproxyServerSnapshot> HaproxyServerSnapshots => Set<HaproxyServerSnapshot>();
     public DbSet<HaproxyCertificateSnapshot> HaproxyCertificateSnapshots => Set<HaproxyCertificateSnapshot>();
+    public DbSet<HaproxyRouteBinding> HaproxyRouteBindings => Set<HaproxyRouteBinding>();
     public DbSet<HaproxyMetricSample> HaproxyMetricSamples => Set<HaproxyMetricSample>();
     public DbSet<HaproxyProcessMetricSample> HaproxyProcessMetricSamples => Set<HaproxyProcessMetricSample>();
     public DbSet<HaproxyProtocolMetricSample> HaproxyProtocolMetricSamples => Set<HaproxyProtocolMetricSample>();
+    public DbSet<HaproxyConfigSnapshot> HaproxyConfigSnapshots => Set<HaproxyConfigSnapshot>();
+    public DbSet<HaproxyChangePlan> HaproxyChangePlans => Set<HaproxyChangePlan>();
     public DbSet<Certificate> Certificates => Set<Certificate>();
     public DbSet<CertificateVersion> CertificateVersions => Set<CertificateVersion>();
     public DbSet<CertificateTarget> CertificateTargets => Set<CertificateTarget>();
@@ -231,6 +234,48 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 .HasForeignKey(x => x.SourceServerApplicationId).OnDelete(DeleteBehavior.Cascade);
         });
 
+        modelBuilder.Entity<HaproxyConfigSnapshot>(e =>
+        {
+            e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.Property(x => x.Reason).HasMaxLength(200);
+            e.Property(x => x.RawCiphertext).IsRequired();
+            e.HasIndex(x => new { x.HaproxyInstanceId, x.CreatedAt });
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<HaproxyChangePlan>(e =>
+        {
+            e.Property(x => x.CreatedBy).HasMaxLength(100);
+            e.Property(x => x.Kind).HasMaxLength(10).IsRequired().HasDefaultValue("Config");
+            e.Property(x => x.Status).HasMaxLength(20);
+            e.Property(x => x.NodeState).HasMaxLength(20);
+            e.Property(x => x.LastError).HasMaxLength(500);
+            e.Property(x => x.InputCiphertext).IsRequired();
+            e.HasIndex(x => new { x.HaproxyInstanceId, x.ExpiresAt });
+            e.HasIndex(x => x.ClusterId);
+            e.HasIndex(x => x.ParentPlanId);
+            e.ToTable(t =>
+            {
+                t.HasCheckConstraint(
+                    "CK_HaproxyChangePlans_Status",
+                    "`Status` IN ('Pending','Applied','Error','Expired','RollbackFailed')");
+                t.HasCheckConstraint(
+                    "CK_HaproxyChangePlans_NodeState",
+                    "`NodeState` IS NULL OR `NodeState` IN ('Pending','Applied','Failed','RolledBack','RollbackFailed')");
+            });
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.Cluster).WithMany()
+                .HasForeignKey(x => x.ClusterId)
+                .OnDelete(DeleteBehavior.Restrict);
+            e.HasOne(x => x.ParentPlan).WithMany()
+                .HasForeignKey(x => x.ParentPlanId)
+                .OnDelete(DeleteBehavior.NoAction);
+        });
+
         modelBuilder.Entity<HaproxyInstance>(e =>
         {
             e.Property(x => x.Name).HasMaxLength(64);
@@ -252,7 +297,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.Property(x => x.LastRefreshDetail).HasMaxLength(500);
             e.Property(x => x.LastTestStatus).HasMaxLength(20);
             e.Property(x => x.LastTestDetail).HasMaxLength(500);
-            e.HasIndex(x => x.ServerId).IsUnique();
+            e.HasIndex(x => x.ServerId);
             e.HasIndex(x => x.ServerApplicationId);
             e.HasIndex(x => x.ClusterId);
             e.ToTable(t =>
@@ -326,6 +371,27 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => new { x.HaproxyInstanceId, x.StorageName }).IsUnique();
             e.HasOne(x => x.HaproxyInstance).WithMany(x => x.Certificates)
                 .HasForeignKey(x => x.HaproxyInstanceId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<HaproxyRouteBinding>(e =>
+        {
+            e.Property(x => x.Status).HasMaxLength(20).IsRequired();
+            e.Property(x => x.DecidedBy).HasMaxLength(100);
+            e.HasIndex(x => new { x.HaproxyInstanceId, x.HaproxyRouteSnapshotId })
+                .IsUnique();
+            e.HasIndex(x => x.ProxyRouteId);
+            e.ToTable(t => t.HasCheckConstraint(
+                "CK_HaproxyRouteBindings_Status",
+                "`Status` IN ('Suggested','Confirmed','Ignored')"));
+            e.HasOne(x => x.HaproxyInstance).WithMany()
+                .HasForeignKey(x => x.HaproxyInstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.HaproxyRouteSnapshot).WithMany()
+                .HasForeignKey(x => x.HaproxyRouteSnapshotId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.ProxyRoute).WithMany()
+                .HasForeignKey(x => x.ProxyRouteId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<HaproxyMetricSample>(e =>
@@ -864,7 +930,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
                 t.HasCheckConstraint("CK_McpGrants_Subject",
                     "((`UserId` IS NULL) + (`GroupId` IS NULL)) = 1");
                 t.HasCheckConstraint("CK_McpGrants_Action",
-                    "`Action` IN ('reachability.run','actions.run','*')");
+                    "`Action` IN ('reachability.run','actions.run','haproxy.server-state','*')");
             });
             e.HasOne(x => x.User).WithMany()
                 .HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
@@ -897,7 +963,7 @@ public class InfraOrgItDbContext(DbContextOptions options) : DbContext(options)
             e.HasIndex(x => x.AgentId);
             e.HasIndex(x => new { x.Action, x.EnvironmentDefinitionId });
             e.ToTable(t => t.HasCheckConstraint("CK_McpAgentPermissions_Action",
-                "`Action` IN ('reachability.run','actions.run','*')"));
+                "`Action` IN ('reachability.run','actions.run','haproxy.server-state','*')"));
             e.HasOne(x => x.Agent).WithMany(x => x.Permissions)
                 .HasForeignKey(x => x.AgentId).OnDelete(DeleteBehavior.Cascade);
             e.HasOne(x => x.EnvironmentDefinition).WithMany()

@@ -5,6 +5,7 @@ using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Audit;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.BuildingBlocks.Authorization;
+using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Features.Remote;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
@@ -28,7 +29,7 @@ public static class ActionTools
         new(JsonSerializerDefaults.Web);
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "run_application_action")]
+        Name = "run_application_action", ReadOnly = false, Destructive = true)]
     [Description("Run a configured application action on a deployment. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin. For 'Comando libero' actions pass the custom command in 'command' (required); fixed actions reject it.")]
     public static async Task<string> RunApplicationAction(
         InfraOrgItDbContext db,
@@ -148,7 +149,7 @@ public static class ActionTools
     }
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "run_server_action")]
+        Name = "run_server_action", ReadOnly = false, Destructive = true)]
     [Description("Run a global server action on a server. Requires mcp:operate, an approved MCP agent with the actions.run permission, confirm=true and ServerOperator/ServerAdmin. For 'Comando libero' actions pass the custom command in 'command' (required); fixed actions reject it.")]
     public static async Task<string> RunServerAction(
         InfraOrgItDbContext db,
@@ -261,7 +262,127 @@ public static class ActionTools
     }
 
     [ModelContextProtocol.Server.McpServerTool(
-        Name = "run_reachability_tests")]
+        Name = "set_haproxy_server_state", ReadOnly = false, Destructive = true)]
+    [Description("Set the state of one HAProxy backend server (ready, drain, maint) or run a runtime health/state action (check-on, check-off, force-up, force-nolb, force-down, shutdown). Requires mcp:operate, an approved MCP agent with the haproxy.server-state permission, confirm=true and ServerOperator/ServerAdmin on the environment.")]
+    public static async Task<string> SetHaproxyServerState(
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        McpGrantService grants,
+        McpAgentService agents,
+        EnvironmentAccessService access,
+        HaproxyServerActionRunner runner,
+        ClaimsPrincipal user,
+        CancellationToken ct,
+        [Description("HAProxy instance id")] int instanceId,
+        [Description("Backend name")] string backend,
+        [Description("Server name inside the backend")] string server,
+        [Description("Action: ready, drain, maint, check-on, check-off, force-up, force-nolb, force-down, shutdown")] string action,
+        [Description("Pass true to confirm the request")] bool confirm)
+    {
+        var detail = new { instanceId, backend, server, action };
+        if (!McpToolAudit.HasScope(user, "mcp:operate"))
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "set_haproxy_server_state", "Denied",
+                detail, "missing_scope", ct,
+                targetType: "HaproxyInstance", targetId: instanceId);
+            throw new McpException("Serve lo scope mcp:operate.");
+        }
+
+        if (!confirm)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "set_haproxy_server_state", "Error",
+                detail, "confirmation_required", ct,
+                targetType: "HaproxyInstance", targetId: instanceId);
+            throw new McpException("Passa confirm=true per eseguire l'azione.");
+        }
+
+        var agent = await agents.ResolveAsync(user, ct);
+        if (agent.Status != McpAgentStatuses.Approved)
+            return await AgentRequiredAsync(
+                audit, user, agent, "set_haproxy_server_state",
+                detail, ct,
+                targetType: "HaproxyInstance", targetId: instanceId);
+
+        var instance = await db.HaproxyInstances.AsNoTracking()
+            .Include(x => x.Server)
+            .SingleOrDefaultAsync(x => x.Id == instanceId, ct);
+        if (instance?.Server is null)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "set_haproxy_server_state", "Error",
+                detail, "not_found", ct,
+                targetType: "HaproxyInstance", targetId: instanceId);
+            throw new McpException($"Istanza HAProxy {instanceId} non trovata.");
+        }
+
+        var providerEnvironmentId = instance.Server.ProviderEnvironmentId;
+        var environmentDefinitionId = await db.ProviderEnvironments
+            .Where(x => x.Id == providerEnvironmentId)
+            .Select(x => x.EnvironmentDefinitionId)
+            .SingleAsync(ct);
+
+        if (!await agents.HasPermissionAsync(
+                agent.Id, "haproxy.server-state", environmentDefinitionId, ct) &&
+            !await grants.HasAsync(
+                user, "haproxy.server-state", providerEnvironmentId, ct))
+        {
+            var request = await agents.RequestPermissionAsync(
+                agent.Id, "haproxy.server-state", environmentDefinitionId,
+                null, ct);
+            return await PermissionRequiredAsync(
+                audit, user, agent, request, "set_haproxy_server_state",
+                detail, ct, instance.ServerId,
+                "HaproxyInstance", instanceId);
+        }
+
+        var environmentAccess = await access.GetAsync(user, ct);
+        if (!environmentAccess.OperatorEnvironmentIds.Contains(
+                providerEnvironmentId))
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "set_haproxy_server_state", "Denied",
+                detail, "forbidden", ct,
+                instance.ServerId, "HaproxyInstance", instanceId);
+            throw new McpException(
+                "Serve ServerOperator o ServerAdmin sull'ambiente dell'istanza.");
+        }
+
+        try
+        {
+            await runner.ExecuteAsync(
+                user, instanceId, backend, server, action, ct);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            await McpToolAudit.RecordAsync(
+                audit, user, "set_haproxy_server_state", "Error",
+                detail,
+                exception is ApiException ? "action_rejected" : "downstream_error",
+                ct, instance.ServerId, "HaproxyInstance", instanceId);
+            throw new McpException(exception is ApiException
+                ? exception.Message
+                : "Errore nella comunicazione con HAProxy.");
+        }
+
+        await McpToolAudit.RecordAsync(
+            audit, user, "set_haproxy_server_state", "Ok",
+            detail, null, ct,
+            instance.ServerId, "HaproxyInstance", instanceId);
+
+        return JsonSerializer.Serialize(new
+        {
+            instanceId,
+            backend,
+            server,
+            action,
+            status = "done"
+        }, JsonOptions);
+    }
+
+    [ModelContextProtocol.Server.McpServerTool(
+        Name = "run_reachability_tests", ReadOnly = false, Destructive = false)]
     [Description("Run the reachability tests of a server. Requires mcp:operate, an approved MCP agent with the reachability.run permission, confirm=true and ServerOperator/ServerAdmin.")]
     public static async Task<string> RunReachabilityTests(
         InfraOrgItDbContext db,

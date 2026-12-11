@@ -23,7 +23,8 @@ use fictitious demo data.
   Data Plane API or stats endpoint, one- and five-minute metrics with 90-day
   retention, routes, servers, protocol counters, certificate metadata and
   backend-to-application reconciliation.
-- **MCP**: inventory tools, resources and prompts over `/mcp` (Streamable
+- **MCP**: inventory and HAProxy read tools with structured content, the
+  HAProxy runtime-state action, resources and prompts over `/mcp` (Streamable
   HTTP), for IDE assistants and agents.
 - **Desktop tunnels**: the tunnel API accepts the authenticated BFF session as
   well as a personal token with `tunnels:operate`, so the desktop reuses the
@@ -81,6 +82,25 @@ for the transport and permission model.
 3. Read tools and resources work immediately. Action tools need an approved
    MCP agent with an individual permission (or a legacy `McpGrant`) and the
    environment operator right.
+
+### Reading the inventory
+
+The read tools return their payload twice: a `text` block with the JSON and
+`structuredContent` with the same object, plus an `outputSchema` in
+`tools/list`. Clients that can consume structured content should read that
+field and ignore the text; the two are always the same JSON.
+
+Each read tool carries `readOnlyHint: true`. The action tools carry
+`readOnlyHint: false`, `destructiveHint: true` for
+`run_application_action`, `run_server_action` and
+`set_haproxy_server_state`, and `destructiveHint: false` for
+`run_reachability_tests` and the agent tools. A client can use the
+annotations to tell a read from a side effect without parsing descriptions.
+
+Every list accepts `offset` next to `limit`, so a large inventory can be
+walked page by page: skip `offset` rows and stop when a page comes back
+empty. The ordering is deterministic, but the response carries no total, so
+count the rows client-side.
 
 ![Personal API tokens with scopes, creation, expiry, last use and state](docs/screenshots/tokens.png)
 

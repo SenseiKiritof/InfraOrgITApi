@@ -52,3 +52,24 @@ public sealed class HaproxyCertificateSnapshot : EntityBase
 
     public HaproxyInstance? HaproxyInstance { get; set; }
 }
+
+/// <summary>
+/// Link between a HAProxy route snapshot and the inventory <c>ProxyRoute</c> it
+/// publishes. The auto-match only proposes: a unique match is confirmed, an
+/// ambiguous one stays Suggested until an admin decides, and an ignored pairing
+/// is not proposed again.
+/// </summary>
+public sealed class HaproxyRouteBinding : EntityBase
+{
+    public int HaproxyInstanceId { get; set; }
+    public int HaproxyRouteSnapshotId { get; set; }
+    public int? ProxyRouteId { get; set; }
+    /// <summary>Suggested, Confirmed or Ignored.</summary>
+    public string Status { get; set; } = "Suggested";
+    public string? DecidedBy { get; set; }
+    public DateTime? DecidedAt { get; set; }
+
+    public HaproxyInstance? HaproxyInstance { get; set; }
+    public HaproxyRouteSnapshot? HaproxyRouteSnapshot { get; set; }
+    public ProxyRoute? ProxyRoute { get; set; }
+}

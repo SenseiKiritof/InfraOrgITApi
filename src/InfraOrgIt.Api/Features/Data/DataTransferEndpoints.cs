@@ -18,7 +18,7 @@ namespace InfraOrgIt.Api.Features.Data;
 public static class DataTransferEndpoints
 {
     private const string Format = "infraorgit.inventory";
-    private const int FormatVersion = 2;
+    private const int FormatVersion = 3;
     private const int MinFormatVersion = 1;
     private const long MaxImportBytes = 20 * 1024 * 1024;
     private const string PreviewKeyPrefix = "data-import:";
@@ -94,6 +94,24 @@ public static class DataTransferEndpoints
                 .OrderBy(x => x.Id).ToListAsync(ct),
             Translations = await db.Translations.AsNoTracking()
                 .OrderBy(x => x.Id).ToListAsync(ct),
+            // HAProxy: instances and clusters only. Credentials, CA bundles and
+            // the encrypted Data Plane passwords are never exported.
+            HaproxyClusters = await db.HaproxyClusters.AsNoTracking()
+                .OrderBy(x => x.Id).ToListAsync(ct),
+            HaproxyInstances = await db.HaproxyInstances.AsNoTracking()
+                .OrderBy(x => x.Id)
+                .Select(x => new HaproxyInstanceExport(
+                    x.Id, x.ServerId, x.ServerApplicationId, x.ClusterId,
+                    x.Name, x.BaseUrl, x.Transport, x.ApiHost, x.ApiPort,
+                    x.ApiVersion, x.Username, x.StatsUsername, x.StatsBaseUrl,
+                    x.MonitoringChoice, x.DiscoverySource, x.DiscoveryStatus))
+                .ToListAsync(ct),
+            HaproxyRouteBindings = await db.HaproxyRouteBindings.AsNoTracking()
+                .OrderBy(x => x.Id)
+                .Select(x => new HaproxyRouteBindingExport(
+                    x.Id, x.HaproxyInstanceId, x.HaproxyRouteSnapshotId,
+                    x.ProxyRouteId, x.Status))
+                .ToListAsync(ct),
         };
 
         var credentialIds = data.Servers
@@ -434,6 +452,39 @@ public static class DataTransferEndpoints
         db.ApplicationEnvironments.AddRange(data.ApplicationEnvironments);
         db.Diagrams.AddRange(data.Diagrams);
         db.DiagramScopeItems.AddRange(data.DiagramScopeItems);
+        if (data.HaproxyClusters is { Count: > 0 })
+            db.HaproxyClusters.AddRange(data.HaproxyClusters);
+        if (data.HaproxyInstances is { Count: > 0 })
+            db.HaproxyInstances.AddRange(data.HaproxyInstances.Select(x =>
+                new HaproxyInstance
+                {
+                    Id = x.Id,
+                    ServerId = x.ServerId,
+                    ServerApplicationId = x.ServerApplicationId,
+                    ClusterId = x.ClusterId,
+                    Name = x.Name,
+                    BaseUrl = x.BaseUrl,
+                    Transport = x.Transport,
+                    ApiHost = x.ApiHost,
+                    ApiPort = x.ApiPort,
+                    ApiVersion = x.ApiVersion,
+                    Username = x.Username,
+                    StatsUsername = x.StatsUsername,
+                    StatsBaseUrl = x.StatsBaseUrl,
+                    MonitoringChoice = x.MonitoringChoice,
+                    DiscoverySource = x.DiscoverySource,
+                    DiscoveryStatus = x.DiscoveryStatus
+                }));
+        if (data.HaproxyRouteBindings is { Count: > 0 })
+            db.HaproxyRouteBindings.AddRange(data.HaproxyRouteBindings.Select(x =>
+                new HaproxyRouteBinding
+                {
+                    Id = x.Id,
+                    HaproxyInstanceId = x.HaproxyInstanceId,
+                    HaproxyRouteSnapshotId = x.HaproxyRouteSnapshotId,
+                    ProxyRouteId = x.ProxyRouteId,
+                    Status = x.Status
+                }));
         db.DiagramNodes.AddRange(data.DiagramNodes);
         db.DiagramEdges.AddRange(data.DiagramEdges);
         db.Translations.AddRange(data.Translations);
@@ -492,6 +543,16 @@ public static class DataTransferEndpoints
         if (data.ServerApplicationDependencies.Any(x =>
                 !data.ServerApplications.Any(a => a.Id == x.SourceServerApplicationId)))
             throw Guard.Unprocessable("Dipendenza con deployment mancante nel file di import.");
+        if ((data.HaproxyInstances ?? []).Any(x =>
+                !data.Servers.Any(s => s.Id == x.ServerId) ||
+                (x.ClusterId is int clusterId &&
+                 !(data.HaproxyClusters ?? []).Any(c => c.Id == clusterId))))
+            throw Guard.Unprocessable("Istanza HAProxy con riferimenti mancanti.");
+        if ((data.HaproxyRouteBindings ?? []).Any(x =>
+                !(data.HaproxyInstances ?? []).Any(i => i.Id == x.HaproxyInstanceId) ||
+                (x.ProxyRouteId is int routeId &&
+                 !data.ProxyRoutes.Any(r => r.Id == routeId))))
+            throw Guard.Unprocessable("Binding HAProxy con riferimenti mancanti.");
         if (data.ApplicationProjects.Any(x =>
                 !data.Applications.Any(a => a.Id == x.ApplicationsId) ||
                 !data.Projects.Any(p => p.Id == x.ProjectsId)))
@@ -520,6 +581,8 @@ public static class DataTransferEndpoints
     private static int Counts(InventoryData data, IReadOnlyList<CredentialRef> refs) =>
         data.Providers.Count + data.EnvironmentDefinitions.Count +
         data.ApplicationTypes.Count +
+        (data.HaproxyClusters ?? []).Count + (data.HaproxyInstances ?? []).Count +
+        (data.HaproxyRouteBindings ?? []).Count +
         data.ProviderEnvironments.Count + data.Servers.Count +
         data.Applications.Count + data.ApplicationVersions.Count +
         data.ServerApplications.Count + data.ServerApplicationDependencies.Count +
@@ -601,7 +664,41 @@ public sealed class InventoryData
     public List<DiagramNode> DiagramNodes { get; set; } = [];
     public List<DiagramEdge> DiagramEdges { get; set; } = [];
     public List<Translation> Translations { get; set; } = [];
+    // v3 exports add the HAProxy entities; nullable keeps v1/v2 checksums valid.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<HaproxyCluster>? HaproxyClusters { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<HaproxyInstanceExport>? HaproxyInstances { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<HaproxyRouteBindingExport>? HaproxyRouteBindings { get; set; }
 }
+
+/// <summary>Instance metadata without any secret or certificate material.</summary>
+public sealed record HaproxyInstanceExport(
+    int Id,
+    int ServerId,
+    int? ServerApplicationId,
+    int? ClusterId,
+    string Name,
+    string BaseUrl,
+    string Transport,
+    string ApiHost,
+    int ApiPort,
+    string ApiVersion,
+    string? Username,
+    string? StatsUsername,
+    string? StatsBaseUrl,
+    string MonitoringChoice,
+    string DiscoverySource,
+    string DiscoveryStatus);
+
+/// <summary>Decided or suggested link; the snapshot ids travel with the export.</summary>
+public sealed record HaproxyRouteBindingExport(
+    int Id,
+    int HaproxyInstanceId,
+    int HaproxyRouteSnapshotId,
+    int? ProxyRouteId,
+    string Status);
 
 public sealed record CredentialRef(
     int Id,

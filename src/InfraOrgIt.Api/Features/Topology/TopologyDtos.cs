@@ -4,7 +4,9 @@ public sealed record TopologyDto(
     List<TopologyProviderDto> Providers,
     List<TopologyProxyConnectionDto> ProxyConnections,
     List<TopologyVirtualHostDto> VirtualHosts,
-    List<TopologyDependencyDto> Dependencies);
+    List<TopologyDependencyDto> Dependencies,
+    // Archi derivati dai soli binding Confirmed: mai persistiti nel diagramma.
+    List<TopologyHaproxyEdgeDto> HaproxyEdges);
 
 public sealed record TopologyProviderDto(
     int Id,
@@ -69,6 +71,20 @@ public sealed record TopologyDependencyDto(
     int? HostEnvironmentId,
     int? TargetServerApplicationId,
     List<int> ProxyRouteIds);
+
+/// <summary>
+/// Edge derived from a confirmed HAProxy route binding. The diagram draws it
+/// from the instance server (or its deployment) to the target the linked
+/// ProxyConnection already has; it is never persisted.
+/// </summary>
+public sealed record TopologyHaproxyEdgeDto(
+    int BindingId,
+    int SourceServerId,
+    int? SourceServerApplicationId,
+    int ProxyRouteId,
+    int ProxyConnectionId,
+    string Host,
+    string Route);
 
 public sealed record TopologyFilter(int? ProviderId, int? EnvironmentId, int? ProjectId);
 
