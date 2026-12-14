@@ -2191,6 +2191,38 @@ public static class HaproxyEndpoints
         }
     }
 
+    /// <summary>
+    /// The pre-delete snapshot is mandatory: a delete without a snapshot could
+    /// not be rolled back, so a configuration that cannot be read refuses the
+    /// delete with the same 502 the rest of the write path gives.
+    /// </summary>
+    private static async Task SnapshotBeforeDeleteAsync(
+        HaproxyClient client,
+        InfraOrgItDbContext db,
+        CredentialCipher cipher,
+        int instanceId,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var current = await client.GetRawConfigurationAsync(ct);
+        RequireSnapshotSource(current.ConfigurationVersion, current.Raw);
+        await SnapshotAsync(db, cipher, instanceId, user,
+            current.ConfigurationVersion, current.Raw, "Pre-delete", null, ct);
+    }
+
+    /// <summary>
+    /// A snapshot needs both a version and a body; without them the delete would
+    /// look done but have no way back.
+    /// </summary>
+    internal static void RequireSnapshotSource(
+        int? configurationVersion, string raw)
+    {
+        if (configurationVersion is null || string.IsNullOrEmpty(raw))
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Snapshot pre-eliminazione non disponibile: eliminazione annullata.");
+    }
+
     private static async Task<IResult> DeleteServerAsync(
         int id,
         string backend,
@@ -2226,15 +2258,8 @@ public static class HaproxyEndpoints
                 instance, instance.Server, ct);
             var result = await client.DeleteServerAsync(
                 backend, server, ct, expectedVersion,
-                async token =>
-                {
-                    var current = await client.GetRawConfigurationAsync(token);
-                    if (current.ConfigurationVersion is int snapshotVersion &&
-                        !string.IsNullOrEmpty(current.Raw))
-                        await SnapshotAsync(db, cipher, instance.Id, user,
-                            current.ConfigurationVersion, current.Raw,
-                            "Pre-delete", null, token);
-                });
+                token => SnapshotBeforeDeleteAsync(
+                    client, db, cipher, instance.Id, user, token));
             await clientCache.InvalidateAsync(id);
             await audit.RecordAsync(AuditEntries.Change(
                 user, "haproxy.server.delete", "HaproxyInstance", id,
@@ -2301,15 +2326,8 @@ public static class HaproxyEndpoints
                 instance, instance.Server, ct);
             var result = await client.DeleteBackendAsync(
                 backend, ct, expectedVersion,
-                async token =>
-                {
-                    var current = await client.GetRawConfigurationAsync(token);
-                    if (current.ConfigurationVersion is int snapshotVersion &&
-                        !string.IsNullOrEmpty(current.Raw))
-                        await SnapshotAsync(db, cipher, instance.Id, user,
-                            current.ConfigurationVersion, current.Raw,
-                            "Pre-delete", null, token);
-                });
+                token => SnapshotBeforeDeleteAsync(
+                    client, db, cipher, instance.Id, user, token));
             await clientCache.InvalidateAsync(id);
             await audit.RecordAsync(AuditEntries.Change(
                 user, "haproxy.backend.delete", "HaproxyInstance", id,
@@ -2320,6 +2338,14 @@ public static class HaproxyEndpoints
                     result.Status
                 }), ct);
             return Results.Ok(result);
+        }
+        catch (ApiException exception) when
+            (exception.Code == "backend_in_use")
+        {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.backend.delete", "HaproxyInstance", id,
+                "backend_in_use", detail: new { Backend = backend }), ct);
+            throw;
         }
         catch (ApiException)
         {

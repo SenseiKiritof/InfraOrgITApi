@@ -1,0 +1,118 @@
+using System.Net;
+using System.Text;
+
+namespace InfraOrgIt.IntegrationTests;
+
+/// <summary>
+/// Minimal Data Plane API over loopback, enough for a backend delete to reach its
+/// guards: the version, the backend list, one frontend that owns the backend as
+/// <c>default_backend</c>, and the backend switching rules. Any write is refused
+/// so a test that expects a refusal cannot silently succeed by accident.
+/// </summary>
+internal sealed class FakeDataPlaneApi : IAsyncDisposable
+{
+    private readonly HttpListener _listener = new();
+    private readonly CancellationTokenSource _stop = new();
+    private readonly Task _loop;
+    private readonly List<(HttpMethod Method, string Path)> _requests = [];
+
+    public string BaseUrl { get; }
+    public IReadOnlyList<(HttpMethod Method, string Path)> Requests => _requests;
+
+    private FakeDataPlaneApi(string owningFrontend)
+    {
+        var port = FreePort();
+        BaseUrl = $"http://127.0.0.1:{port}";
+        _listener.Prefixes.Add(BaseUrl + "/");
+        _listener.Start();
+        _loop = Task.Run(() => LoopAsync(owningFrontend, _stop.Token));
+    }
+
+    public static FakeDataPlaneApi Start(string owningFrontend) =>
+        new(owningFrontend);
+
+    private async Task LoopAsync(string owningFrontend, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = await _listener.GetContextAsync();
+            }
+            catch (Exception) when (ct.IsCancellationRequested ||
+                                    !_listener.IsListening)
+            {
+                return;
+            }
+            try
+            {
+                var method = new HttpMethod(context.Request.HttpMethod);
+                var path = context.Request.Url?.AbsolutePath ?? "";
+                lock (_requests) _requests.Add((method, path));
+                var (status, body) = Route(method, path, owningFrontend);
+                context.Response.StatusCode = (int)status;
+                if (body.Length > 0)
+                {
+                    var bytes = Encoding.UTF8.GetBytes(body);
+                    context.Response.ContentType = "application/json";
+                    context.Response.ContentLength64 = bytes.Length;
+                    await context.Response.OutputStream.WriteAsync(bytes, ct);
+                }
+            }
+            finally
+            {
+                context.Response.Close();
+            }
+        }
+    }
+
+    private static (HttpStatusCode Status, string Body) Route(
+        HttpMethod method, string path, string owningFrontend)
+    {
+        const string prefix = "/v3/services/haproxy/configuration";
+        if (method == HttpMethod.Get && path == "/v3/info")
+            return (HttpStatusCode.OK, """{"api":{"version":"v3.0"}}""");
+        if (method == HttpMethod.Get && path == prefix + "/version")
+            return (HttpStatusCode.OK, "7");
+        if (method == HttpMethod.Get && path == prefix + "/backends")
+            return (HttpStatusCode.OK,
+                """[{"name":"be_main","mode":"http"}]""");
+        if (method == HttpMethod.Get && path == prefix + "/defaults")
+            return (HttpStatusCode.OK, """[{"name":"d","mode":"http"}]""");
+        if (method == HttpMethod.Get && path == prefix + "/frontends")
+            return (HttpStatusCode.OK,
+                $$"""[{"name":"{{owningFrontend}}","default_backend":"be_main"}]""");
+        if (method == HttpMethod.Get && path.EndsWith(
+                "/backend_switching_rules", StringComparison.Ordinal))
+            return (HttpStatusCode.OK, "[]");
+        // Anything else is a write this test must never allow through.
+        return (HttpStatusCode.Forbidden, """{"message":"stub refuses writes"}""");
+    }
+
+    private static int FreePort()
+    {
+        var listener = new System.Net.Sockets.TcpListener(
+            IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel();
+        if (_listener.IsListening) _listener.Stop();
+        try
+        {
+            await _loop;
+        }
+        catch (Exception)
+        {
+            // The listener was stopped mid-request: nothing to report.
+        }
+        _listener.Close();
+        _stop.Dispose();
+    }
+}

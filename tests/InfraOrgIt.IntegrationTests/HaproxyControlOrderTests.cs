@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Auth;
+using InfraOrgIt.Api.BuildingBlocks.Security;
 using InfraOrgIt.Api.Infrastructure.Persistence;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
 using Microsoft.AspNetCore.Hosting;
@@ -180,8 +181,8 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
     /// If-Match gives 400 with the dedicated code, not a silent apply.
     /// The full 409 drift path needs a reachable Data Plane API and is covered
     /// by the live tests on tools/haproxy-test.
-    /// The write list is kept to 9 entries: every one of these routes is on
-    /// haproxy-apply (10/min per user) and the list runs on a single client.
+    /// The six writes here all run on haproxy-apply (10/min per user) through a
+    /// single client, which leaves room under the limiter.
     /// </summary>
     [Fact]
     public async Task Structured_writes_return_400_without_version()
@@ -222,9 +223,46 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// A refused backend delete leaves an audit row. The 409 has to come out of
+    /// the real HTTP path, so this test points the instance at a stub Data Plane
+    /// API: configuring it as "the delete works" would prove nothing about the
+    /// refusal.
+    /// </summary>
+    [Fact]
+    public async Task Refused_backend_delete_is_audited()
+    {
+        await using var api = FakeDataPlaneApi.Start(owningFrontend: "fe_main");
+        var seeded = await SeedInstanceAsync("audit", api.BaseUrl);
+        using var admin = await ClientForAsync("audit.admin",
+            seeded.ProviderEnvironmentId, serverAdmin: true);
+
+        using var response = await SendWithMatchAsync(
+            admin, HttpMethod.Delete,
+            $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main",
+            null, "7");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("backend_in_use", body);
+        Assert.Contains("default_backend", body);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+        var audited = await db.AuditEvents.AsNoTracking()
+            .Where(x => x.Action == "haproxy.backend.delete")
+            .ToListAsync();
+        Assert.Single(audited);
+        Assert.Equal("Error", audited[0].Outcome);
+        Assert.Equal("backend_in_use", audited[0].ErrorCode);
+        // The refusal happens before the snapshot and before the transaction.
+        Assert.DoesNotContain(api.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
     private sealed record Seeded(int ProviderEnvironmentId, int InstanceId);
 
-    private async Task<Seeded> SeedInstanceAsync(string suffix)
+    private async Task<Seeded> SeedInstanceAsync(
+        string suffix, string? baseUrl = null)
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
@@ -257,10 +295,21 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
         {
             ServerId = server.Id,
             Name = "hap-order-" + suffix,
-            BaseUrl = "http://127.0.0.1:5555",
-            Transport = "SshForward",
+            BaseUrl = baseUrl ?? "http://127.0.0.1:5555",
+            Transport = "Direct",
             ApiVersion = "v3"
         };
+        if (baseUrl is not null)
+        {
+            // The stub needs no credentials; the real path does, so the guard at
+            // the top of each handler has to be satisfied with placeholders.
+            var cipher = scope.ServiceProvider
+                .GetRequiredService<CredentialCipher>();
+            var (secret, keyVersion) = cipher.Encrypt("stub");
+            instance.Username = "stub";
+            instance.EncryptedPassword = secret;
+            instance.PasswordKeyVersion = keyVersion;
+        }
         db.HaproxyInstances.Add(instance);
         await db.SaveChangesAsync();
         return new Seeded(providerEnvironment.Id, instance.Id);
@@ -328,6 +377,18 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
         using var request = new HttpRequestMessage(method, url);
         request.Headers.Add("X-CSRF-Token", "csrf");
         request.Headers.Add("Origin", "http://localhost:3000");
+        if (body is not null) request.Content = JsonContent.Create(body);
+        return await client.SendAsync(request);
+    }
+
+    private static async Task<HttpResponseMessage> SendWithMatchAsync(
+        HttpClient client, HttpMethod method, string url, object? body,
+        string ifMatch)
+    {
+        using var request = new HttpRequestMessage(method, url);
+        request.Headers.Add("X-CSRF-Token", "csrf");
+        request.Headers.Add("Origin", "http://localhost:3000");
+        request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
         if (body is not null) request.Content = JsonContent.Create(body);
         return await client.SendAsync(request);
     }

@@ -1178,6 +1178,57 @@ public sealed class HaproxyClientTests
     }
 
     [Fact]
+    public async Task DeleteBackend_lists_two_raw_rules_of_the_same_frontend()
+    {
+        // Same frontend, same backend, two rules with the same condition text
+        // but opposite spellings: the flattened route view would collapse them
+        // to one entry and lose the if/unless.
+        var handler = new BackendCollectionHandler
+        {
+            Frontends = """[{"name":"fe_https"}]""",
+            Rules =
+                """[{"name":"be_shop","cond":"if","cond_test":"h_shop"},{"name":"be_shop","cond":"unless","cond_test":"h_shop"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1));
+
+        Assert.Equal("backend_in_use", exception.Code);
+        Assert.Contains("use_backend if h_shop", exception.Message);
+        Assert.Contains("use_backend unless h_shop", exception.Message);
+        Assert.Equal(2, exception.Message.Split("frontend fe_https").Length - 1);
+    }
+
+    [Fact]
+    public async Task DeleteBackend_renders_an_unconditional_rule_as_such()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Frontends = """[{"name":"fe_https"}]""",
+            Rules = """[{"name":"be_shop"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1));
+
+        Assert.Contains("frontend fe_https (use_backend)", exception.Message);
+        Assert.DoesNotContain("(/)", exception.Message);
+        Assert.DoesNotContain("()", exception.Message);
+    }
+
+    [Fact]
     public async Task DeleteBackend_skips_the_snapshot_when_the_delete_is_refused()
     {
         var handler = new BackendCollectionHandler
@@ -1201,6 +1252,64 @@ public sealed class HaproxyClientTests
                 }));
 
         Assert.Equal(0, snapshotCalls);
+        Assert.DoesNotContain(handler.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task DeleteServer_fails_when_the_snapshot_cannot_be_taken()
+    {
+        var handler = new BackendCrudHandler { Servers = """[{"name":"srv1"}]""" };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteServerAsync("be_shop", "srv1", CancellationToken.None, 1,
+                _ => throw new ApiException(
+                    StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                    "Snapshot pre-eliminazione non disponibile.")));
+
+        Assert.Equal(StatusCodes.Status502BadGateway, exception.StatusCode);
+        Assert.DoesNotContain(handler.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public void RequireSnapshotSource_refuses_a_missing_version_or_body()
+    {
+        Assert.Throws<ApiException>(() =>
+            HaproxyEndpoints.RequireSnapshotSource(null, "global\n"));
+        Assert.Throws<ApiException>(() =>
+            HaproxyEndpoints.RequireSnapshotSource(3, ""));
+        // Both present: the snapshot can be taken.
+        HaproxyEndpoints.RequireSnapshotSource(3, "global\n");
+    }
+
+    [Fact]
+    public async Task DeleteBackend_fails_when_the_snapshot_cannot_be_taken()
+    {
+        var handler = new BackendCollectionHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        // The handler answers the raw read with an empty configuration: the
+        // snapshot would be meaningless, so the delete must not start.
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1,
+                _ => throw new ApiException(
+                    StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                    "Snapshot pre-eliminazione non disponibile.")));
+
+        Assert.Equal(StatusCodes.Status502BadGateway, exception.StatusCode);
+        Assert.Equal("haproxy_config_failed", exception.Code);
         Assert.DoesNotContain(handler.Requests,
             x => x.Method == HttpMethod.Delete);
     }

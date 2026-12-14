@@ -1576,12 +1576,13 @@ public sealed class HaproxyClient : IAsyncDisposable
     /// <summary>
     /// Deletes a backend in a single Data Plane API transaction, then commits and
     /// waits for the reload. The delete is refused with <c>backend_in_use</c>
-    /// when a route still references the backend; each reference is rendered as
-    /// one of <c>frontend FE (default_backend)</c> (default backend),
-    /// <c>frontend FE (use_backend COND)</c> (unparsed use_backend rule) or
-    /// <c>frontend FE (HOSTPATH)</c> (parsed host/path rule, host omitted when
-    /// empty) and joined with "; ". The message is only the reference list: the
-    /// error code carries the meaning and the caller composes the sentence.
+    /// when a frontend still references the backend; each reference is read
+    /// straight from the frontend rules, so two raw rules on the same frontend
+    /// stay two entries and <c>if</c>/<c>unless</c> survive. Rendered as
+    /// <c>frontend FE (default_backend)</c>, <c>frontend FE (use_backend COND
+    /// TEST)</c> or <c>frontend FE (use_backend)</c> for an unconditional rule,
+    /// joined with "; ". The message is only the reference list: the error code
+    /// carries the meaning and the caller composes the sentence.
     /// <c>track</c>/<c>table</c> references are left to the Data Plane API commit.
     /// <paramref name="beforeDelete"/> runs only after every guard passed, right
     /// before the transaction opens, so a refused delete leaves no snapshot.
@@ -1605,24 +1606,11 @@ public sealed class HaproxyClient : IAsyncDisposable
                 StatusCodes.Status404NotFound, "not_found",
                 $"Il backend {backend} non esiste.");
 
-        var routes = await RoutesAsync(version, configVersion, ct);
-        var used = routes.Where(r => string.Equals(r.Backend, backend,
-            StringComparison.Ordinal)).ToList();
-        if (used.Count > 0)
-        {
-            var references = used.Select(route =>
-            {
-                var target = route.IsDefault
-                    ? "default_backend"
-                    : !string.IsNullOrEmpty(route.RawCondition)
-                        ? $"use_backend {route.RawCondition}"
-                        : route.Host + route.Path;
-                return Trim($"frontend {route.Frontend} ({target})", 200);
-            });
+        var references = await BackendReferencesAsync(version, backend, ct);
+        if (references.Count > 0)
             throw new ApiException(
                 StatusCodes.Status409Conflict, "backend_in_use",
                 string.Join("; ", references));
-        }
 
         if (beforeDelete is not null) await beforeDelete(ct);
 
@@ -2507,6 +2495,48 @@ public sealed class HaproxyClient : IAsyncDisposable
             .GroupBy(x => (x.Frontend, x.Host, x.Path, x.Backend))
             .Select(x => x.First())
             .ToList();
+    }
+
+    /// <summary>
+    /// Every place the running configuration points at this backend, read from
+    /// the frontend rules themselves rather than from the flattened route view:
+    /// that view dedupes by frontend/host/path/backend and drops the two
+    /// <c>if</c>/<c>unless</c> spellings of two rules that happen to write the
+    /// same condition. One line per rule, never merged.
+    /// </summary>
+    private async Task<List<string>> BackendReferencesAsync(
+        string version, string backend, CancellationToken ct)
+    {
+        var references = new List<string>();
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends", ct);
+        foreach (var frontend in frontends)
+        {
+            var name = Text(frontend, "name");
+            if (name.Length == 0) continue;
+            if (string.Equals(Text(frontend, "default_backend"), backend,
+                    StringComparison.Ordinal))
+                references.Add(Trim($"frontend {name} (default_backend)", 200));
+
+            var rules = await GetArrayAsync(version,
+                $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(name)}/backend_switching_rules",
+                ct);
+            foreach (var rule in rules)
+            {
+                if (!string.Equals(Text(rule, "name"), backend,
+                        StringComparison.Ordinal))
+                    continue;
+                var condition = Text(rule, "cond");
+                var test = Text(rule, "cond_test");
+                // A rule without a condition is legal and unconditional: say so
+                // instead of rendering an empty pair of brackets.
+                var target = test.Length == 0
+                    ? "use_backend"
+                    : $"use_backend {condition} {test}".Trim();
+                references.Add(Trim($"frontend {name} ({target})", 200));
+            }
+        }
+        return references;
     }
 
     private static void AddRoute(
