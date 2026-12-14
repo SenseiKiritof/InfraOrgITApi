@@ -8,7 +8,8 @@ namespace InfraOrgIt.IntegrationTests;
 /// A Data Plane API over loopback whose answers a test can steer per node: the
 /// configuration version, whether a raw read fails, and whether a write is
 /// accepted. It records every write so a test can tell "the commit landed" from
-/// "the request never arrived".
+/// "the request never arrived". Requests are handled concurrently: a hanging
+/// commit must not block the calls the recovery path still needs.
 /// </summary>
 internal sealed class FakeClusterNodeApi : IAsyncDisposable
 {
@@ -32,14 +33,22 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
         get { lock (_gate) return _raw; }
     }
 
+    /// <summary>The configuration read back, for a content comparison.</summary>
+    public string ReadRaw() => Raw;
+
     /// <summary>
     /// Completes when the commit has landed on this stub, so a test can cancel the
     /// request exactly while the recovery path is still running.
     /// </summary>
     public Task Committed => _committed.Task;
-    /// <summary>The configuration read back, for a content comparison.</summary>
-    public string ReadRaw() => Raw;
     private readonly TaskCompletionSource _committed =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>
+    /// Completes when a restore has landed on this stub, so a test can wait on the
+    /// event instead of sleeping while the recovery path runs.
+    /// </summary>
+    public Task Restored => _restored.Task;
+    private readonly TaskCompletionSource _restored =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public string BaseUrl { get; }
@@ -55,11 +64,15 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
     /// <summary>When set, the process probe never answers (a timeout).</summary>
     public bool HangForever { get; set; }
     /// <summary>
-    /// When set, the commit never answers, i.e. HttpClient times out. The restore
-    /// still answers: a hanging restore would prove nothing about the recovery
-    /// path the test is checking.
+    /// When set, the commit hangs and then answers 504 without writing: the
+    /// client times out and the outcome is unknown, as with a lost response.
     /// </summary>
     public bool HangOnCommit { get; set; }
+    /// <summary>
+    /// How long a hanging answer waits before returning. Short in tests so a
+    /// deliberate timeout costs a second and not ten.
+    /// </summary>
+    public TimeSpan HangFor { get; set; } = TimeSpan.FromSeconds(2);
     /// <summary>
     /// Turns the runtime failure back off: the raw write lands and the health
     /// check succeeds again. A test that reuses the same stub needs it.
@@ -114,22 +127,13 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             {
                 return;
             }
-            try
-            {
-                // Each request runs on its own task: a deliberately slow answer
-                // must not block the other calls the recovery path still needs.
-                var context2 = context;
-                await Task.Run(() => HandleAsync(context2, _owningFrontend));
-            }
-            catch (Exception)
-            {
-                // A closed client or listener: nothing to report.
-            }
+            // Each request runs on its own task: a deliberately slow answer must
+            // not block the other calls the recovery path still needs.
+            _ = HandleAsync(context);
         }
     }
 
-    private async Task HandleAsync(
-        HttpListenerContext context, string owningFrontend)
+    private async Task HandleAsync(HttpListenerContext context)
     {
         try
         {
@@ -137,7 +141,7 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             var path = context.Request.Url?.AbsolutePath ?? "";
             var body = await ReadBodyAsync(context);
             var (status, payload) = await RouteAsync(method, path, body,
-                owningFrontend);
+                _owningFrontend);
             context.Response.StatusCode = (int)status;
             if (payload.Length > 0)
             {
@@ -146,6 +150,10 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
                 context.Response.ContentLength64 = bytes.Length;
                 await context.Response.OutputStream.WriteAsync(bytes);
             }
+        }
+        catch (Exception)
+        {
+            // The listener stopped or the client went away: nothing to report.
         }
         finally
         {
@@ -196,9 +204,10 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             // Only the commit is a PUT on the transaction; the preflight opens and
             // deletes its own transaction with POST and DELETE, so it never hangs.
             if (HangOnCommit)
-                // Longer than the API client timeout (10 s) but short enough for
-                // the test HTTP client to receive the final answer.
-                await Task.Delay(TimeSpan.FromSeconds(12));
+            {
+                await Task.Delay(HangFor, _stop.Token);
+                return (HttpStatusCode.GatewayTimeout, "{}");
+            }
             if (!AcceptWrites)
                 return (HttpStatusCode.InternalServerError,
                     """{"message":"commit rifiutato"}""");
@@ -224,6 +233,7 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
                 _raw = body;
                 _writes.Add((method, path));
             }
+            _restored.TrySetResult();
             return (HttpStatusCode.Accepted, "");
         }
         if (method == HttpMethod.Get && path == config + "/frontends")
@@ -250,7 +260,7 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
         {
             if (HangForever)
                 // Longer than the client timeout: the request never completes.
-                await Task.Delay(TimeSpan.FromSeconds(30));
+                await Task.Delay(HangFor, _stop.Token);
             lock (_gate)
             {
                 if (_failRuntime)
@@ -272,7 +282,7 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
         if (method == HttpMethod.Post &&
             path == "/v3/services/haproxy/transactions")
             return (HttpStatusCode.Created, """{"id":"tx1"}""");
-        if (method is not null && method != HttpMethod.Get)
+        if (method != HttpMethod.Get)
         {
             lock (_gate) _writes.Add((method, path));
             return (HttpStatusCode.OK, "{}");

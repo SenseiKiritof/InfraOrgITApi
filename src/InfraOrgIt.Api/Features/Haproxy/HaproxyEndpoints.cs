@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -1245,16 +1244,6 @@ public static class HaproxyEndpoints
     }
 
     private const int MaxRawConfigLength = 1_000_000;
-
-    /// <summary>
-    /// shortcut: the cluster lock only guarantees one apply at a time while the
-    /// API runs as a single replica. With more replicas it must move to the
-    /// database or a distributed lock.
-    /// </summary>
-    private static readonly ConcurrentDictionary<int, SemaphoreSlim> ClusterApplyLocks = new();
-
-    private static SemaphoreSlim ClusterLock(int clusterId) =>
-        ClusterApplyLocks.GetOrAdd(clusterId, _ => new SemaphoreSlim(1, 1));
 
     private static async Task<(HaproxyInstance Instance, Server Server)>
         LoadDataPlaneTargetAsync(
@@ -3304,6 +3293,7 @@ public static class HaproxyEndpoints
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
         HaproxyClientCache clientCache,
+        HaproxyClusterLocks clusterLocks,
         CredentialCipher cipher,
         IAuditService audit,
         CancellationToken ct)
@@ -3355,8 +3345,8 @@ public static class HaproxyEndpoints
             return await ApplyClusterPlanAsync(plan,
                 new HaproxyClusterApplyInput(canaryInstanceId,
                     healthCheckTimeoutSeconds),
-                user, db, clients, clientCache, cipher, audit, clusterId,
-                nodes, ct);
+                user, db, clients, clientCache, clusterLocks, cipher, audit,
+                clusterId, nodes, ct);
         }
         if (canaryInstanceId is not null || healthCheckTimeoutSeconds is not null)
             throw new ApiException(StatusCodes.Status400BadRequest,
@@ -3710,13 +3700,14 @@ public static class HaproxyEndpoints
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
         HaproxyClientCache clientCache,
+        HaproxyClusterLocks clusterLocks,
         CredentialCipher cipher,
         IAuditService audit,
         int clusterId,
         List<HaproxyInstance> nodes,
         CancellationToken ct)
     {
-        var gate = ClusterLock(clusterId);
+        var gate = clusterLocks.For(clusterId);
         if (!await gate.WaitAsync(TimeSpan.FromMilliseconds(1), ct))
             throw new ApiException(StatusCodes.Status409Conflict,
                 "cluster_apply_in_progress",
@@ -3754,7 +3745,7 @@ public static class HaproxyEndpoints
             // The node being written: its commit may or may not have landed, so
             // the rollback has to consider it too.
             (HaproxyChangePlan Plan, HaproxyInstance Instance, int SnapshotId,
-                int? StartingVersion)? current = null;
+                int StartingVersion)? current = null;
             try
             {
                 foreach (var node in ordered)
@@ -3769,11 +3760,11 @@ public static class HaproxyEndpoints
 
                     // Pre-apply snapshot inside the loop: the node current can
                     // fail after its commit, so it needs a way back as much as
-                    // the ones already finished. A node without a version is
-                    // still attempted: the apply tolerance for it was there
-                    // before, and the unknown outcome is handled on failure.
+                    // the ones already finished.
                     var before = await client.GetRawConfigurationAsync(ct);
-                    var startingVersion = before.ConfigurationVersion;
+                    var startingVersion = before.ConfigurationVersion
+                        ?? throw new InvalidOperationException(
+                            $"{node.Name}: Configuration-Version non disponibile.");
                     var snapshotId = await SnapshotAsync(db, cipher, node.Id,
                         user, before.ConfigurationVersion, before.Raw,
                         "Pre-apply", child.Id, ct);
@@ -3810,17 +3801,15 @@ public static class HaproxyEndpoints
 
                 // The node current: restore it when the commit may have landed.
                 // A cancellation or timeout leaves the outcome unknown (the commit
-                // can land after the read), so no comparison is made; the same
-                // holds when the node had no version to compare. Otherwise the
-                // version read back decides: moved, restore; unchanged, the
+                // can land after the read), so no comparison is made. Otherwise
+                // the version read back decides: moved, restore; unchanged, the
                 // commit did not happen.
                 if (current is { } pending)
                 {
-                    var unknown = exception is OperationCanceledException ||
-                                  pending.StartingVersion is null;
-                    var changed = unknown || await NodeVersionChangedAsync(
-                        pending.Instance, pending.StartingVersion!.Value,
-                        clients, CancellationToken.None);
+                    var changed = exception is OperationCanceledException ||
+                                  await NodeVersionChangedAsync(
+                                      pending.Instance, pending.StartingVersion,
+                                      clients, CancellationToken.None);
                     if (changed)
                     {
                         if (await RollbackNodeAsync(pending.SnapshotId, user, db,

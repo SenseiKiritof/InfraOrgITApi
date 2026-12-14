@@ -46,6 +46,9 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
                     Convert.ToBase64String(
                         Enumerable.Range(0, 32).Select(x => (byte)x).ToArray()));
                 builder.UseSetting("Haproxy:RefreshEnabled", "false");
+                // A short client timeout: the deliberate timeouts below are a
+                // second, not ten.
+                builder.UseSetting("Haproxy:ClientTimeoutSeconds", "1");
             });
     }
 
@@ -72,9 +75,10 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         // The canary commits and then never reports a healthy process: the
         // runtime probe answers 500 once the raw write landed.
         canaryApi.BreakRuntimeAfterWrite();
+        var before = canaryApi.Raw;
 
         using var response = await SendAsync(client, HttpMethod.Post,
-            $"/api/haproxy/changes/{planId}/apply");
+            $"/api/haproxy/changes/{planId}/apply?healthCheckTimeoutSeconds=5");
         var failureBody = await response.Content.ReadAsStringAsync();
         Assert.True(response.StatusCode == HttpStatusCode.BadGateway,
             $"atteso 502, ricevuto {(int)response.StatusCode}: {failureBody}");
@@ -93,9 +97,9 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         Assert.Equal("RolledBack", canary.NodeState);
         Assert.Equal("Error", canary.Status);
         Assert.Equal("Pending", other.NodeState);
-        // The restore went through the raw endpoint, with the pre-apply text.
-        Assert.Contains(canaryApi.Writes, x =>
-            x.Method == HttpMethod.Post && x.Path.EndsWith("/raw"));
+        // The restore went through the raw endpoint and put back the pre-apply
+        // text, not just the state.
+        Assert.Equal(before, canaryApi.ReadRaw());
     }
 
     /// <summary>
@@ -151,6 +155,7 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         // The canary commits and stays healthy; the second node's commit never
         // answers, so the API client times out while that write is in flight.
         secondApi.HangOnCommit = true;
+        var secondRaw = secondApi.Raw;
 
         using var response = await SendAsync(client, HttpMethod.Post,
             $"/api/haproxy/changes/{planId}/apply");
@@ -169,10 +174,12 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         Assert.True(canary.NodeState == "RolledBack",
             $"canary {canary.NodeState}, errore: {canary.LastError}; " +
             $"second {second.NodeState}, errore: {second.LastError}");
+        // The canary was restored from its pre-apply snapshot.
         Assert.Equal(canaryRaw, canaryApi.ReadRaw());
-        // The second node's commit timed out: its version is unknown, so a restore
-        // is attempted rather than compared, and its state is either way.
-        Assert.NotEqual("Pending", second.NodeState);
+        // The second node's commit timed out: the outcome is unknown, so it is
+        // restored from its snapshot without comparing versions.
+        Assert.Equal("RolledBack", second.NodeState);
+        Assert.Equal(secondRaw, secondApi.ReadRaw());
         Assert.Equal("Error", children[0].Status);
     }
 
@@ -193,9 +200,10 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         // Commit lands, the health check fails, the restore is refused too.
         canaryApi.BreakRuntimeAfterWrite();
         canaryApi.RefuseRestore = true;
+        var before = canaryApi.Raw;
 
         using var response = await SendAsync(client, HttpMethod.Post,
-            $"/api/haproxy/changes/{planId}/apply");
+            $"/api/haproxy/changes/{planId}/apply?healthCheckTimeoutSeconds=5");
         Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
         var body = await response.Content.ReadAsStringAsync();
         Assert.Contains("cluster_rollback_failed", body);
@@ -207,6 +215,8 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
                               x.HaproxyInstanceId == seeded.PrimaryInstanceId);
         Assert.Equal("RollbackFailed", canary.NodeState);
         Assert.Equal("RollbackFailed", canary.Status);
+        // The restore was refused, so the node is not back on the pre-apply text.
+        Assert.NotEqual(before, canaryApi.ReadRaw());
 
         var parent = await db.HaproxyChangePlans.AsNoTracking()
             .SingleAsync(x => x.Id == planId);
@@ -229,18 +239,25 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         canaryApi.BreakRuntimeAfterWrite();
 
         using (var first = await SendAsync(client, HttpMethod.Post,
-                   $"/api/haproxy/changes/{planId}/apply"))
+                   $"/api/haproxy/changes/{planId}/apply?healthCheckTimeoutSeconds=5"))
             Assert.Equal(HttpStatusCode.BadGateway, first.StatusCode);
 
         // A second, fresh plan on the same cluster must get past the lock: a lock
         // still held would answer cluster_apply_in_progress instead of failing on
         // the stub again.
         canaryApi.HealRuntime();
-        var secondPlanId = await SeedParentPlanAsync(seeded, "rollback.lock");
+        // The failed apply moved the canary version (commit + restore) and left
+        // the other node where it was: the fresh plan records the version the
+        // canary reports and the second node is brought to the same one.
+        var currentVersion = canaryApi.Version;
+        otherApi.Version = currentVersion;
+        var secondPlanId = await SeedParentPlanAsync(seeded, "rollback.lock",
+            currentVersion);
         using var second = await SendAsync(client, HttpMethod.Post,
             $"/api/haproxy/changes/{secondPlanId}/apply");
         var body = await second.Content.ReadAsStringAsync();
         Assert.DoesNotContain("cluster_apply_in_progress", body);
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
     }
 
     /// <summary>
@@ -263,7 +280,7 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         otherApi.BreakRuntimeAfterWrite();
 
         using var response = await SendAsync(client, HttpMethod.Post,
-            $"/api/haproxy/changes/{planId}/apply");
+            $"/api/haproxy/changes/{planId}/apply?healthCheckTimeoutSeconds=5");
         Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
 
         using var scope = _factory.Services.CreateScope();
@@ -336,6 +353,7 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
             seeded.ProviderEnvironmentId);
         var planId = await SeedParentPlanAsync(seeded, "rollback.committimeout");
 
+        var before = canaryApi.Raw;
         canaryApi.HangOnCommit = true;
 
         using var response = await SendAsync(client, HttpMethod.Post,
@@ -348,18 +366,17 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
             .SingleAsync(x => x.ParentPlanId == planId &&
                               x.HaproxyInstanceId == seeded.PrimaryInstanceId);
         // The restore was attempted although the version never moved: the
-        // outcome was unknown, so no comparison was allowed to skip it.
-        Assert.Contains(canary.NodeState,
-            new[] { "RolledBack", "RollbackFailed" });
-        Assert.Contains(canaryApi.Writes, x =>
-            x.Method == HttpMethod.Post && x.Path.EndsWith("/raw"));
+        // outcome was unknown, so no comparison was allowed to skip it. The
+        // stub accepted the restore, so the node is back on the pre-apply text.
+        Assert.Equal("RolledBack", canary.NodeState);
+        Assert.Equal(before, canaryApi.ReadRaw());
     }
 
     /// <summary>
     /// A cancelled request is a failure like any other: the rollback and the state
     /// save use CancellationToken.None, so they do not die with the request. The
-    /// cancellation is raised while the health check is still failing, which is
-    /// when the write path observes it.
+    /// cancellation is raised as soon as the commit has landed, and the test
+    /// waits on the restore event before reading the database: no sleep, no race.
     /// </summary>
     [Fact]
     public async Task A_cancelled_request_still_saves_the_outcome()
@@ -372,9 +389,10 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         var planId = await SeedParentPlanAsync(seeded, "rollback.cancelled");
 
         canaryApi.BreakRuntimeAfterWrite();
+        var before = canaryApi.Raw;
         using var cancellation = new CancellationTokenSource();
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            $"/api/haproxy/changes/{planId}/apply")
+            $"/api/haproxy/changes/{planId}/apply?healthCheckTimeoutSeconds=5")
         {
             Content = JsonContent.Create(new { })
         };
@@ -393,12 +411,32 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
         {
             // The client side is irrelevant: what matters is the stored state.
         }
+        // The recovery path finished restoring the node; the state save follows,
+        // so wait for the row to leave Pending instead of reading it blind.
+        await canaryApi.Restored.WaitAsync(TimeSpan.FromSeconds(20));
+        var parent = await WaitForParentOutcomeAsync(planId);
 
-        using var scope = _factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
-        var parent = await db.HaproxyChangePlans.AsNoTracking()
-            .SingleAsync(x => x.Id == planId);
         Assert.NotEqual("Pending", parent.Status);
+        Assert.Equal(before, canaryApi.ReadRaw());
+    }
+
+    /// <summary>
+    /// Polls the parent row until it leaves Pending, bounded by a deadline: the
+    /// restore event says the rollback finished, not that the save did.
+    /// </summary>
+    private async Task<HaproxyChangePlan> WaitForParentOutcomeAsync(int planId)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (true)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var parent = await db.HaproxyChangePlans.AsNoTracking()
+                .SingleAsync(x => x.Id == planId);
+            if (parent.Status != "Pending" || DateTime.UtcNow >= deadline)
+                return parent;
+            await Task.Delay(TimeSpan.FromMilliseconds(50));
+        }
     }
 
     private sealed record SeededCluster(
@@ -513,7 +551,7 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
     }
 
     private async Task<int> SeedParentPlanAsync(
-        SeededCluster seeded, string owner)
+        SeededCluster seeded, string owner, int baseVersion = 1)
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
@@ -533,7 +571,7 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
             ExpiresAt = DateTime.UtcNow.AddMinutes(5),
             InputCiphertext = encrypted.Ciphertext,
             InputKeyVersion = encrypted.KeyVersion,
-            BaseVersion = 1,
+            BaseVersion = baseVersion,
             Status = "Pending",
             ClusterId = seeded.ClusterId
         };
@@ -550,7 +588,7 @@ public sealed class HaproxyClusterRollbackTests : IAsyncLifetime
                 ExpiresAt = DateTime.UtcNow.AddMinutes(5),
                 InputCiphertext = encrypted.Ciphertext,
                 InputKeyVersion = encrypted.KeyVersion,
-                BaseVersion = 1,
+                BaseVersion = baseVersion,
                 Status = "Pending",
                 ClusterId = seeded.ClusterId,
                 ParentPlanId = parent.Id,

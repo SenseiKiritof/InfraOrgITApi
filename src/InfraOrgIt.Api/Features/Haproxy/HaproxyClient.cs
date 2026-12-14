@@ -2971,8 +2971,16 @@ public sealed class HaproxyClient : IAsyncDisposable
 
 public sealed class HaproxyClientFactory(
     ISshConnector ssh,
-    CredentialCipher cipher)
+    CredentialCipher cipher,
+    IConfiguration configuration)
 {
+    /// <summary>
+    /// Client timeout for the Data Plane API. Configurable so a test can set a
+    /// short one instead of waiting ten seconds for a deliberate timeout.
+    /// </summary>
+    private TimeSpan ClientTimeout => TimeSpan.FromSeconds(
+        configuration.GetValue("Haproxy:ClientTimeoutSeconds", 10));
+
     public async Task<HaproxyClient> CreateAsync(
         HaproxyInstance instance,
         Server server,
@@ -2982,7 +2990,7 @@ public sealed class HaproxyClientFactory(
         {
             UseProxy = false,
             AllowAutoRedirect = false,
-            ConnectTimeout = TimeSpan.FromSeconds(10)
+            ConnectTimeout = ClientTimeout
         };
         ConfigureTls(handler, instance);
         ISshSession? session = null;
@@ -3011,7 +3019,7 @@ public sealed class HaproxyClientFactory(
         var client = new HttpClient(handler)
         {
             BaseAddress = new Uri(instance.BaseUrl.TrimEnd('/') + "/"),
-            Timeout = TimeSpan.FromSeconds(10),
+            Timeout = ClientTimeout,
             MaxResponseContentBufferSize = 16 * 1024 * 1024
         };
         if (!string.IsNullOrEmpty(instance.Username) || password.Length > 0)
