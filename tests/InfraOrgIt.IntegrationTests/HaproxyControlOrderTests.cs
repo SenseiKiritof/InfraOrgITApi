@@ -260,25 +260,28 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The snapshot is mandatory and the real read path enforces it: a
-    /// configuration whose version is missing refuses the delete with 502, and
-    /// nothing is sent to the Data Plane API to delete.
-    /// The empty-body case cannot be reached from here: without a version to
-    /// compare, the reference guard already refuses the delete with 409, which
-    /// is the behaviour of the same read path.
+    /// The snapshot is mandatory and the real read path enforces it: the version
+    /// is readable (so the guard is not the cause) but the raw cannot be taken,
+    /// either because the read fails or because the body is empty. The delete
+    /// answers 502 haproxy_config_failed and no DELETE reaches the stub.
+    /// The backend used here has no references, so the snapshot guard is the
+    /// first thing that fails.
     /// </summary>
-    [Fact]
-    public async Task Delete_backend_refuses_when_the_snapshot_cannot_be_taken()
+    [Theory]
+    [InlineData("", false)]
+    [InlineData(null, true)]
+    public async Task Delete_backend_refuses_when_the_snapshot_cannot_be_taken(
+        string? rawBody, bool failRawRead)
     {
         await using var api = FakeDataPlaneApi.Start("fe_main",
-            versionBody: "");
+            rawBody: rawBody, failRawRead: failRawRead);
         var seeded = await SeedInstanceAsync("nosnap", api.BaseUrl);
         using var admin = await ClientForAsync("nosnap.admin",
             seeded.ProviderEnvironmentId, serverAdmin: true);
 
         using var response = await SendWithMatchAsync(
             admin, HttpMethod.Delete,
-            $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main",
+            $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_free",
             null, "7");
         Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
         var body = await response.Content.ReadAsStringAsync();

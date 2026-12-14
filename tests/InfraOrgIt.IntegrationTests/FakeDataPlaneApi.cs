@@ -29,6 +29,11 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
     /// an empty body exercises "raw not available" on the read path.
     /// </summary>
     public string? RawBody { get; init; }
+    /// <summary>
+    /// Fails the raw read with a 500: the snapshot cannot be taken although the
+    /// configuration version is readable.
+    /// </summary>
+    public bool FailRawRead { get; init; }
 
     private FakeDataPlaneApi(string owningFrontend)
     {
@@ -42,8 +47,14 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
     public static FakeDataPlaneApi Start(
         string owningFrontend,
         string? versionBody = null,
-        string? rawBody = null) =>
-        new(owningFrontend) { VersionBody = versionBody, RawBody = rawBody };
+        string? rawBody = null,
+        bool failRawRead = false) =>
+        new(owningFrontend)
+        {
+            VersionBody = versionBody,
+            RawBody = rawBody,
+            FailRawRead = failRawRead
+        };
 
     private async Task LoopAsync(string owningFrontend, CancellationToken ct)
     {
@@ -64,8 +75,7 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
                 var method = new HttpMethod(context.Request.HttpMethod);
                 var path = context.Request.Url?.AbsolutePath ?? "";
                 lock (_requests) _requests.Add((method, path));
-                var (status, body) = Route(method, path, owningFrontend,
-                    VersionBody, RawBody);
+                var (status, body) = Route(method, path, owningFrontend);
                 context.Response.StatusCode = (int)status;
                 if (body.Length > 0)
                 {
@@ -82,21 +92,25 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
         }
     }
 
-    private static (HttpStatusCode Status, string Body) Route(
-        HttpMethod method, string path, string owningFrontend,
-        string? versionBody, string? rawBody)
+    private (HttpStatusCode Status, string Body) Route(
+        HttpMethod method, string path, string owningFrontend)
     {
         const string prefix = "/v3/services/haproxy/configuration";
         if (method == HttpMethod.Get && path == "/v3/info")
             return (HttpStatusCode.OK, """{"api":{"version":"v3.0"}}""");
         if (method == HttpMethod.Get && path == prefix + "/version")
-            return (HttpStatusCode.OK, versionBody ?? "7");
+            return (HttpStatusCode.OK, VersionBody ?? "7");
         if (method == HttpMethod.Get && path == prefix + "/raw")
+        {
+            if (FailRawRead)
+                return (HttpStatusCode.InternalServerError,
+                    """{"message":"raw non leggibile"}""");
             return (HttpStatusCode.OK,
-                rawBody ?? "global\n    daemon\n");
+                RawBody ?? "global\n    daemon\n");
+        }
         if (method == HttpMethod.Get && path == prefix + "/backends")
             return (HttpStatusCode.OK,
-                """[{"name":"be_main","mode":"http"}]""");
+                """[{"name":"be_main","mode":"http"},{"name":"be_free","mode":"http"}]""");
         if (method == HttpMethod.Get && path == prefix + "/defaults")
             return (HttpStatusCode.OK, """[{"name":"d","mode":"http"}]""");
         if (method == HttpMethod.Get && path == prefix + "/frontends")

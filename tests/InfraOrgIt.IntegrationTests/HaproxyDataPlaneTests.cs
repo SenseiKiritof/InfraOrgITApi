@@ -5,6 +5,7 @@ using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Xunit.Abstractions;
 
 namespace InfraOrgIt.IntegrationTests;
 
@@ -35,6 +36,10 @@ public sealed class HaproxyLiveCollection
 [Collection("haproxy-live")]
 public sealed class HaproxyDataPlaneTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public HaproxyDataPlaneTests(ITestOutputHelper output) => _output = output;
+
     [HaproxyLiveFact]
     public async Task Client_applies_and_deletes_a_route_preserving_fixture_directives()
     {
@@ -426,6 +431,7 @@ public sealed class HaproxyDataPlaneTests
         var suffix = Guid.NewGuid().ToString("N")[..8];
         var backend = $"be_crud_{suffix}";
         var server = $"srv_crud_{suffix}";
+        var frontend = $"fe_crud_{suffix}";
         var bodyCompleted = false;
 
         try
@@ -451,7 +457,6 @@ public sealed class HaproxyDataPlaneTests
             // Referenced by a default_backend: the delete must refuse and say why.
             var rawWithDefault = (await client.GetRawConfigurationAsync(
                 CancellationToken.None)).Raw;
-            var frontend = $"fe_crud_{suffix}";
             var bound = rawWithDefault + $"\nfrontend {frontend}\n" +
                         "    bind :19555\n" +
                         $"    default_backend {backend}\n";
@@ -481,42 +486,63 @@ public sealed class HaproxyDataPlaneTests
             var after = await http.GetStringAsync(
                 "/v3/services/haproxy/configuration/raw");
             Assert.DoesNotContain(backend, after);
+            Assert.DoesNotContain(frontend, after);
             await WaitHealthyAsync(http);
             bodyCompleted = true;
         }
         finally
         {
-            // A failed body used to leave the dedicated backend and its server on
-            // the appliance. The backend delete takes the server with it; when
-            // the body already failed, a cleanup error must not hide the original
-            // one, so it is only written to the test output.
-            await CleanupBackendAsync(client, backend, bodyCompleted);
+            // A failed body used to leave the dedicated backend, its server and the
+            // frontend the test created via raw on the appliance. The cleanup
+            // removes all of them; when the body already failed, a cleanup error
+            // must not hide the original one, so it is only written to the test
+            // output.
+            await CleanupAsync(client, frontend, backend, bodyCompleted);
         }
     }
 
     /// <summary>
-    /// Removes the backend the live test created, if it still exists, together
-    /// with everything that hangs off it: the DELETE of the backend removes its
-    /// servers. A failing cleanup passes when the body succeeded and is only
-    /// written out when the body already failed.
+    /// Removes what the live test created, if it is still there: the dedicated
+    /// frontend goes through the raw configuration, the backend (and its servers)
+    /// through the backend delete. A failing cleanup fails the test when the body
+    /// succeeded and is only written out when the body already failed.
     /// </summary>
-    private static async Task CleanupBackendAsync(
-        HaproxyClient client, string backend, bool bodyCompleted)
+    private async Task CleanupAsync(
+        HaproxyClient client, string frontend, string backend, bool bodyCompleted)
     {
         try
         {
             var raw = (await client.GetRawConfigurationAsync(
                 CancellationToken.None)).Raw;
-            if (!raw.Contains($"backend {backend}", StringComparison.Ordinal))
-                return;
-            await client.DeleteBackendAsync(backend, CancellationToken.None,
-                await CurrentVersionAsync(client));
+            if (raw.Contains($"frontend {frontend}", StringComparison.Ordinal))
+            {
+                // Drop the frontend block and every indented line under it.
+                var lines = raw.Split('\n').ToList();
+                var start = lines.FindIndex(x =>
+                    x.TrimStart().StartsWith($"frontend {frontend}",
+                        StringComparison.Ordinal));
+                if (start >= 0)
+                {
+                    var end = start + 1;
+                    while (end < lines.Count && (lines[end].StartsWith(" ") ||
+                                                 lines[end].StartsWith("\t")))
+                        end++;
+                    lines.RemoveRange(start, end - start);
+                }
+                var cleaned = string.Join('\n', lines);
+                await client.ApplyRawConfigurationAsync(cleaned,
+                    CancellationToken.None, await CurrentVersionAsync(client));
+            }
+            if (raw.Contains($"backend {backend}", StringComparison.Ordinal))
+                await client.DeleteBackendAsync(backend, CancellationToken.None,
+                    await CurrentVersionAsync(client));
         }
         catch (Exception exception)
         {
             if (bodyCompleted) throw;
-            Console.WriteLine(
-                $"Cleanup del test fallito su {backend}: {exception.Message}");
+            _output.WriteLine(
+                $"Cleanup del test fallito su {frontend}/{backend}: " +
+                exception.Message);
         }
     }
 
