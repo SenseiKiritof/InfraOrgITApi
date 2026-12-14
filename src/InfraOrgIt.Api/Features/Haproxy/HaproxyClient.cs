@@ -189,7 +189,11 @@ public sealed record HaproxyBindInput(
 public sealed record HaproxyFrontendUpdateInput(
     string Mode, string? DefaultBackend);
 
-public sealed record HaproxyBackendUpdateInput(string Mode);
+public sealed record HaproxyBackendCreateInput(
+    string? Name, string? Mode, string? Balance);
+
+public sealed record HaproxyBackendUpdateInput(
+    string Mode, string? Balance = null);
 
 public sealed record HaproxyServerInput(
     string Name, string Address, int Port,
@@ -1257,6 +1261,71 @@ public sealed class HaproxyClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Creates a backend in a single Data Plane API transaction, then commits
+    /// and waits for the reload.
+    /// </summary>
+    public async Task<HaproxyConfigResult> CreateBackendAsync(
+        HaproxyBackendCreateInput input, CancellationToken ct,
+        int expectedVersion)
+    {
+        var name = Name(input.Name, "BackendName");
+        var mode = Mode(input.Mode ?? "");
+        var balance = OptionalBalance(input.Balance);
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends", ct);
+        if (backends.Any(x => string.Equals(Text(x, "name"), name,
+                StringComparison.Ordinal)))
+            throw Guard.Conflict($"Il backend {name} esiste già.");
+
+        var defaults = await GetArrayAsync(version,
+            "services/haproxy/configuration/defaults", ct);
+        var defaultsFrom = DefaultsFrom(defaults, mode);
+
+        var body = new Dictionary<string, object?>
+        {
+            ["name"] = name,
+            ["mode"] = mode
+        };
+        if (defaultsFrom is not null) body["from"] = defaultsFrom;
+        if (balance is not null)
+            body["balance"] = new Dictionary<string, object?>
+            {
+                ["algorithm"] = balance
+            };
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await PostOperationAsync(version,
+                "services/haproxy/configuration/backends",
+                configVersion, transaction, body, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Updates the mode of a backend in a single Data Plane API transaction,
     /// preserving unmodeled fields, then commits and waits for the reload.
     /// </summary>
@@ -1266,6 +1335,7 @@ public sealed class HaproxyClient : IAsyncDisposable
     {
         var backend = Name(backendName, "BackendName");
         var mode = Mode(input.Mode);
+        var balance = OptionalBalance(input.Balance);
 
         var version = await DetectVersionAsync(ct);
         var configVersion = await ConfigurationVersionAsync(version, ct)
@@ -1281,6 +1351,11 @@ public sealed class HaproxyClient : IAsyncDisposable
 
         var payload = CloneObject(existing);
         payload["mode"] = mode;
+        if (balance is not null)
+            payload["balance"] = new Dictionary<string, object?>
+            {
+                ["algorithm"] = balance
+            };
 
         string? transactionId = null;
         try
@@ -1444,11 +1519,13 @@ public sealed class HaproxyClient : IAsyncDisposable
 
     /// <summary>
     /// Deletes a server from a backend in a single Data Plane API transaction,
-    /// then commits and waits for the reload.
+    /// then commits and waits for the reload. <paramref name="beforeDelete"/>
+    /// runs only after the guards passed, so a refused delete leaves no
+    /// snapshot.
     /// </summary>
     public async Task<HaproxyConfigResult> DeleteServerAsync(
         string backendName, string serverName, CancellationToken ct,
-        int expectedVersion)
+        int expectedVersion, Func<CancellationToken, Task>? beforeDelete = null)
     {
         var backend = Name(backendName, "BackendName");
         var server = Name(serverName, "ServerName");
@@ -1467,6 +1544,8 @@ public sealed class HaproxyClient : IAsyncDisposable
                 StatusCodes.Status404NotFound, "not_found",
                 $"Il server {server} non esiste nel backend {backend}.");
 
+        if (beforeDelete is not null) await beforeDelete(ct);
+
         string? transactionId = null;
         try
         {
@@ -1482,6 +1561,74 @@ public sealed class HaproxyClient : IAsyncDisposable
             await SendJsonAsync(version, HttpMethod.Delete,
                 OperationTarget(version,
                     $"{path}/{Uri.EscapeDataString(server)}",
+                    configVersion, transaction), null, ct);
+
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Deletes a backend in a single Data Plane API transaction, then commits and
+    /// waits for the reload. The delete is refused with <c>backend_in_use</c>
+    /// when a frontend still references the backend; each reference is read
+    /// straight from the frontend rules, so two raw rules on the same frontend
+    /// stay two entries and <c>if</c>/<c>unless</c> survive. Rendered as
+    /// <c>frontend FE (default_backend)</c>, <c>frontend FE (use_backend COND
+    /// TEST)</c> or <c>frontend FE (use_backend)</c> for an unconditional rule,
+    /// joined with "; ". The message is only the reference list: the error code
+    /// carries the meaning and the caller composes the sentence.
+    /// <c>track</c>/<c>table</c> references are left to the Data Plane API commit.
+    /// <paramref name="beforeDelete"/> runs only after every guard passed, right
+    /// before the transaction opens, so a refused delete leaves no snapshot.
+    /// </summary>
+    public async Task<HaproxyConfigResult> DeleteBackendAsync(
+        string backendName, CancellationToken ct, int expectedVersion,
+        Func<CancellationToken, Task>? beforeDelete = null)
+    {
+        var backend = Name(backendName, "BackendName");
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
+        var backends = await GetArrayAsync(version,
+            "services/haproxy/configuration/backends", ct);
+        if (!backends.Any(x => string.Equals(Text(x, "name"), backend,
+                StringComparison.Ordinal)))
+            throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il backend {backend} non esiste.");
+
+        var references = await BackendReferencesAsync(version, backend, ct);
+        if (references.Count > 0)
+            throw new ApiException(
+                StatusCodes.Status409Conflict, "backend_in_use",
+                string.Join("; ", references));
+
+        if (beforeDelete is not null) await beforeDelete(ct);
+
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+
+            await SendJsonAsync(version, HttpMethod.Delete,
+                OperationTarget(version,
+                    $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
                     configVersion, transaction), null, ct);
 
             return await CommitAsync(version, configVersion, transaction, ct);
@@ -2350,6 +2497,48 @@ public sealed class HaproxyClient : IAsyncDisposable
             .ToList();
     }
 
+    /// <summary>
+    /// Every place the running configuration points at this backend, read from
+    /// the frontend rules themselves rather than from the flattened route view:
+    /// that view dedupes by frontend/host/path/backend and drops the two
+    /// <c>if</c>/<c>unless</c> spellings of two rules that happen to write the
+    /// same condition. One line per rule, never merged.
+    /// </summary>
+    private async Task<List<string>> BackendReferencesAsync(
+        string version, string backend, CancellationToken ct)
+    {
+        var references = new List<string>();
+        var frontends = await GetArrayAsync(version,
+            "services/haproxy/configuration/frontends", ct);
+        foreach (var frontend in frontends)
+        {
+            var name = Text(frontend, "name");
+            if (name.Length == 0) continue;
+            if (string.Equals(Text(frontend, "default_backend"), backend,
+                    StringComparison.Ordinal))
+                references.Add(Trim($"frontend {name} (default_backend)", 200));
+
+            var rules = await GetArrayAsync(version,
+                $"services/haproxy/configuration/frontends/{Uri.EscapeDataString(name)}/backend_switching_rules",
+                ct);
+            foreach (var rule in rules)
+            {
+                if (!string.Equals(Text(rule, "name"), backend,
+                        StringComparison.Ordinal))
+                    continue;
+                var condition = Text(rule, "cond");
+                var test = Text(rule, "cond_test");
+                // A rule without a condition is legal and unconditional: say so
+                // instead of rendering an empty pair of brackets.
+                var target = test.Length == 0
+                    ? "use_backend"
+                    : $"use_backend {condition} {test}".Trim();
+                references.Add(Trim($"frontend {name} ({target})", 200));
+            }
+        }
+        return references;
+    }
+
     private static void AddRoute(
         List<HaproxyRouteResult> routes,
         string frontend,
@@ -2842,6 +3031,18 @@ public sealed class HaproxyClient : IAsyncDisposable
             throw Guard.Unprocessable("Mode ammesso: http, tcp.");
         return mode;
     }
+
+    private static string Balance(string? value)
+    {
+        var balance = (value ?? "").Trim().ToLowerInvariant();
+        if (balance is not ("roundrobin" or "static-rr" or "leastconn" or "first" or "source" or "random"))
+            throw Guard.Unprocessable(
+                "Balance ammesso: roundrobin, static-rr, leastconn, first, source, random.");
+        return balance;
+    }
+
+    private static string? OptionalBalance(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : Balance(value);
 
     private sealed record ConfigPlan(
         string FrontendName,
