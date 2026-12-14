@@ -3572,27 +3572,24 @@ public static class HaproxyEndpoints
     }
 
     /// <summary>
-    /// Applies one node plan: snapshot before, write, reload wait and health
-    /// check. Returns the rollback snapshot id so the caller can revert.
+    /// Applies one node plan after the caller took its pre-apply snapshot: write,
+    /// reload wait and health check, then the post-apply snapshot. The pre-apply
+    /// snapshot lives in the loop so a failure after the commit can still restore
+    /// this node.
     /// </summary>
-    private static async Task<int> ApplyNodePlanAsync(
+    private static async Task ApplyNodePlanAsync(
+        HaproxyClient client,
         HaproxyChangePlan plan,
         HaproxyInstance instance,
         ClaimsPrincipal user,
         InfraOrgItDbContext db,
-        HaproxyClientFactory clients,
         HaproxyClientCache clientCache,
         CredentialCipher cipher,
         int healthCheckTimeoutSeconds,
         CancellationToken ct)
     {
-        await using var client = await clients.CreateAsync(
-            instance, instance.Server!, ct);
         var inputJson = cipher.Decrypt(plan.InputCiphertext,
             plan.InputKeyVersion!.Value);
-        var before = await client.GetRawConfigurationAsync(ct);
-        var snapshotId = await SnapshotAsync(db, cipher, instance.Id, user,
-            before.ConfigurationVersion, before.Raw, "Pre-apply", plan.Id, ct);
         var input = JsonSerializer.Deserialize<HaproxyConfigInput>(inputJson)
             ?? throw new InvalidOperationException("Input del piano non valido.");
         await client.ApplyConfigAsync(input, ct, plan.BaseVersion ?? 0);
@@ -3601,7 +3598,6 @@ public static class HaproxyEndpoints
         await SnapshotAsync(db, cipher, instance.Id, user,
             after.ConfigurationVersion, after.Raw, "Post-apply", plan.Id, ct);
         await clientCache.InvalidateAsync(instance.Id);
-        return snapshotId;
     }
 
     /// <summary>
@@ -3755,6 +3751,10 @@ public static class HaproxyEndpoints
             var applied = new List<(HaproxyChangePlan Plan,
                 HaproxyInstance Instance, int SnapshotId)>();
             var failedNode = (HaproxyChangePlan?)null;
+            // The node being written: its commit may or may not have landed, so
+            // the rollback has to consider it too.
+            (HaproxyChangePlan Plan, HaproxyInstance Instance, int SnapshotId,
+                int StartingVersion)? current = null;
             try
             {
                 foreach (var node in ordered)
@@ -3763,23 +3763,43 @@ public static class HaproxyEndpoints
                     if (node.Server is null)
                         throw new InvalidOperationException(
                             $"{node.Name}: server non configurato.");
-                    var snapshotId = await ApplyNodePlanAsync(child, node, user,
-                        db, clients, clientCache, cipher, timeout, ct);
+
+                    await using var client = await clients.CreateAsync(
+                        node, node.Server, ct);
+
+                    // Pre-apply snapshot inside the loop: the node current can
+                    // fail after its commit, so it needs a way back as much as
+                    // the ones already finished.
+                    var before = await client.GetRawConfigurationAsync(ct);
+                    var startingVersion = before.ConfigurationVersion
+                        ?? throw new InvalidOperationException(
+                            $"{node.Name}: Configuration-Version non disponibile.");
+                    var snapshotId = await SnapshotAsync(db, cipher, node.Id,
+                        user, before.ConfigurationVersion, before.Raw,
+                        "Pre-apply", child.Id, ct);
+                    current = (child, node, snapshotId, startingVersion);
+
+                    await ApplyNodePlanAsync(client, child, node, user, db,
+                        clientCache, cipher, timeout, ct);
                     child.NodeState = "Applied";
                     child.Status = "Applied";
                     child.AppliedAt = DateTime.UtcNow;
                     child.LastError = null;
                     await db.SaveChangesAsync(ct);
                     applied.Add((child, node, snapshotId));
+                    current = null;
                 }
             }
-            catch (Exception exception) when (exception is not
-                OperationCanceledException)
+            catch (Exception exception)
             {
-                failedNode = applied.Count < children.Count
-                    ? byInstance[ordered[Math.Min(applied.Count,
-                        ordered.Count - 1)].Id]
-                    : null;
+                // Timeouts and interruptions are failures too: the catch used to
+                // exclude OperationCanceledException, which skipped the rollback
+                // of nodes already written and left the states unsaved.
+                failedNode = current?.Plan
+                    ?? (applied.Count < ordered.Count
+                        ? byInstance[ordered[Math.Min(applied.Count,
+                            ordered.Count - 1)].Id]
+                        : null);
                 if (failedNode is not null)
                 {
                     failedNode.NodeState = "Failed";
@@ -3787,10 +3807,39 @@ public static class HaproxyEndpoints
                     failedNode.LastError = Trim(exception.Message, 500);
                 }
                 var rollbackFailed = false;
+
+                // The node current: restore it only if its version moved, i.e. the
+                // commit landed before the later step failed. An unreadable
+                // version is not a reason to skip the restore.
+                if (current is { } pending)
+                {
+                    var changed = await NodeVersionChangedAsync(
+                        pending.Instance, pending.StartingVersion, clients, ct);
+                    if (changed)
+                    {
+                        if (await RollbackNodeAsync(pending.SnapshotId, user, db,
+                                clients, cipher, pending.Instance,
+                                CancellationToken.None))
+                        {
+                            pending.Plan.NodeState = "RolledBack";
+                            pending.Plan.Status = "Error";
+                        }
+                        else
+                        {
+                            pending.Plan.NodeState = "RollbackFailed";
+                            pending.Plan.Status = "RollbackFailed";
+                            rollbackFailed = true;
+                            await RecordRollbackFailureAsync(
+                                audit, user, pending.Instance.Id, parent.Id,
+                                pending.SnapshotId);
+                        }
+                    }
+                }
+
                 foreach (var (plan, instance, snapshotId) in applied)
                 {
                     if (await RollbackNodeAsync(snapshotId, user, db, clients,
-                            cipher, instance, ct))
+                            cipher, instance, CancellationToken.None))
                     {
                         plan.NodeState = "RolledBack";
                         plan.Status = "Error";
@@ -3800,14 +3849,8 @@ public static class HaproxyEndpoints
                         plan.NodeState = "RollbackFailed";
                         plan.Status = "RollbackFailed";
                         rollbackFailed = true;
-                        await audit.RecordAsync(AuditEntries.Change(user,
-                            "haproxy.cluster.rollback_failed",
-                            "HaproxyInstance", instance.Id,
-                            detail: new
-                            {
-                                parentPlanId = parent.Id,
-                                snapshotId
-                            }), CancellationToken.None);
+                        await RecordRollbackFailureAsync(
+                            audit, user, instance.Id, parent.Id, snapshotId);
                     }
                 }
                 parent.Status = rollbackFailed
@@ -3886,6 +3929,46 @@ public static class HaproxyEndpoints
             "canary_required",
             "Scegliere il nodo canary: nessun nodo Primary univoco.");
     }
+
+    /// <summary>
+    /// True when the node is no longer on the version read before the write, i.e.
+    /// the commit landed. An unreadable version counts as changed: refusing a
+    /// restore is recoverable, leaving new config on a node is not.
+    /// </summary>
+    private static async Task<bool> NodeVersionChangedAsync(
+        HaproxyInstance instance,
+        int startingVersion,
+        HaproxyClientFactory clients,
+        CancellationToken ct)
+    {
+        if (instance.Server is null) return true;
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var current = await client.GetRawConfigurationAsync(ct);
+            return current.ConfigurationVersion != startingVersion;
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
+    private static Task RecordRollbackFailureAsync(
+        IAuditService audit,
+        ClaimsPrincipal user,
+        int instanceId,
+        int parentPlanId,
+        int snapshotId) =>
+        audit.RecordAsync(AuditEntries.Change(user,
+            "haproxy.cluster.rollback_failed",
+            "HaproxyInstance", instanceId,
+            detail: new
+            {
+                parentPlanId,
+                snapshotId
+            }), CancellationToken.None);
 
     private static async Task<bool> RollbackNodeAsync(
         int snapshotId,
