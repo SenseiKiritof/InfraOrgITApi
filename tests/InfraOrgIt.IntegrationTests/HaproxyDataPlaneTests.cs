@@ -5,6 +5,7 @@ using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Xunit.Abstractions;
 
 namespace InfraOrgIt.IntegrationTests;
 
@@ -35,6 +36,10 @@ public sealed class HaproxyLiveCollection
 [Collection("haproxy-live")]
 public sealed class HaproxyDataPlaneTests
 {
+    private readonly ITestOutputHelper _output;
+
+    public HaproxyDataPlaneTests(ITestOutputHelper output) => _output = output;
+
     [HaproxyLiveFact]
     public async Task Client_applies_and_deletes_a_route_preserving_fixture_directives()
     {
@@ -412,6 +417,133 @@ public sealed class HaproxyDataPlaneTests
         var instance = new HaproxyInstance { BaseUrl = url!, ApiVersion = "v3" };
         var client = new HaproxyClient(http, instance);
         return (client, http);
+    }
+
+    /// <summary>
+    /// A backend created outside the plan flow, given a server and then deleted,
+    /// leaves the appliance as it found it. Uses its own dedicated names so a
+    /// failure cannot touch the fixtures the other live tests rely on.
+    /// </summary>
+    [HaproxyLiveFact]
+    public async Task Client_creates_a_backend_with_a_server_and_deletes_it()
+    {
+        var (client, http) = await CreateClientAsync();
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var backend = $"be_crud_{suffix}";
+        var server = $"srv_crud_{suffix}";
+        var frontend = $"fe_crud_{suffix}";
+        var bodyCompleted = false;
+
+        try
+        {
+            var created = await client.CreateBackendAsync(
+                new HaproxyBackendCreateInput(backend, "http", "leastconn"),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Contains(created.Status, new[] { "succeeded", "applied" });
+
+            var raw = await http.GetStringAsync(
+                "/v3/services/haproxy/configuration/raw");
+            Assert.Contains($"backend {backend}", raw);
+            Assert.Contains("balance leastconn", raw);
+
+            var withServer = await client.CreateServerAsync(
+                backend,
+                new HaproxyServerInput(server, "127.0.0.1", 19999, true, null,
+                    false),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Contains(withServer.Status,
+                new[] { "succeeded", "applied" });
+
+            // Referenced by a default_backend: the delete must refuse and say why.
+            var rawWithDefault = (await client.GetRawConfigurationAsync(
+                CancellationToken.None)).Raw;
+            var bound = rawWithDefault + $"\nfrontend {frontend}\n" +
+                        "    bind :19555\n" +
+                        $"    default_backend {backend}\n";
+            var applied = await client.ApplyRawConfigurationAsync(
+                bound, CancellationToken.None,
+                await CurrentVersionAsync(client));
+            Assert.Contains(applied.Status, new[] { "succeeded", "applied" });
+
+            var inUse = await Assert.ThrowsAsync<ApiException>(async () =>
+                await client.DeleteBackendAsync(backend, CancellationToken.None,
+                    await CurrentVersionAsync(client)));
+            Assert.Equal(409, inUse.StatusCode);
+            Assert.Equal("backend_in_use", inUse.Code);
+            Assert.Contains(frontend, inUse.Message);
+            Assert.Contains("default_backend", inUse.Message);
+
+            // Remove the reference again (the raw snapshot drops the frontend, its
+            // bind and the backend's server together), then the backend goes too.
+            await client.ApplyRawConfigurationAsync(
+                rawWithDefault, CancellationToken.None,
+                await CurrentVersionAsync(client));
+            var deleted = await client.DeleteBackendAsync(
+                backend, CancellationToken.None,
+                await CurrentVersionAsync(client));
+            Assert.Contains(deleted.Status, new[] { "succeeded", "applied" });
+
+            var after = await http.GetStringAsync(
+                "/v3/services/haproxy/configuration/raw");
+            Assert.DoesNotContain(backend, after);
+            Assert.DoesNotContain(frontend, after);
+            await WaitHealthyAsync(http);
+            bodyCompleted = true;
+        }
+        finally
+        {
+            // A failed body used to leave the dedicated backend, its server and the
+            // frontend the test created via raw on the appliance. The cleanup
+            // removes all of them; when the body already failed, a cleanup error
+            // must not hide the original one, so it is only written to the test
+            // output.
+            await CleanupAsync(client, frontend, backend, bodyCompleted);
+        }
+    }
+
+    /// <summary>
+    /// Removes what the live test created, if it is still there: the dedicated
+    /// frontend goes through the raw configuration, the backend (and its servers)
+    /// through the backend delete. A failing cleanup fails the test when the body
+    /// succeeded and is only written out when the body already failed.
+    /// </summary>
+    private async Task CleanupAsync(
+        HaproxyClient client, string frontend, string backend, bool bodyCompleted)
+    {
+        try
+        {
+            var raw = (await client.GetRawConfigurationAsync(
+                CancellationToken.None)).Raw;
+            if (raw.Contains($"frontend {frontend}", StringComparison.Ordinal))
+            {
+                // Drop the frontend block and every indented line under it.
+                var lines = raw.Split('\n').ToList();
+                var start = lines.FindIndex(x =>
+                    x.TrimStart().StartsWith($"frontend {frontend}",
+                        StringComparison.Ordinal));
+                if (start >= 0)
+                {
+                    var end = start + 1;
+                    while (end < lines.Count && (lines[end].StartsWith(" ") ||
+                                                 lines[end].StartsWith("\t")))
+                        end++;
+                    lines.RemoveRange(start, end - start);
+                }
+                var cleaned = string.Join('\n', lines);
+                await client.ApplyRawConfigurationAsync(cleaned,
+                    CancellationToken.None, await CurrentVersionAsync(client));
+            }
+            if (raw.Contains($"backend {backend}", StringComparison.Ordinal))
+                await client.DeleteBackendAsync(backend, CancellationToken.None,
+                    await CurrentVersionAsync(client));
+        }
+        catch (Exception exception)
+        {
+            if (bodyCompleted) throw;
+            _output.WriteLine(
+                $"Cleanup del test fallito su {frontend}/{backend}: " +
+                exception.Message);
+        }
     }
 
     private static async Task<int> CurrentVersionAsync(HaproxyClient client) =>

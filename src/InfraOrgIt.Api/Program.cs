@@ -280,6 +280,7 @@ builder.Services.AddHostedService<ServerOsUpdateService>();
 builder.Services.AddSingleton<HaproxyDiscoveryRunner>();
 builder.Services.AddHostedService<HaproxyDiscoveryService>();
 builder.Services.AddScoped<HaproxyClientFactory>();
+builder.Services.AddSingleton<HaproxyClusterLocks>();
 builder.Services.AddScoped<HaproxyStatsClientFactory>();
 builder.Services.AddScoped<HaproxyServerActionRunner>();
 builder.Services.AddSingleton<HaproxyClientCache>();
