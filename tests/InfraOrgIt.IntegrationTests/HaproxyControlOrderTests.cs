@@ -96,6 +96,49 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// The backend create/delete and the server writes are on the same
+    /// haproxy-apply policy (10/min per user), so they are checked on a second
+    /// reader instead of in the loop above: the limiter is real and a longer
+    /// list would only prove it.
+    /// </summary>
+    [Fact]
+    public async Task Backend_and_server_writes_without_rights_are_forbidden()
+    {
+        var seeded = await SeedInstanceAsync("order2");
+        using var reader = await ClientForAsync("order2.reader",
+            seeded.ProviderEnvironmentId, serverAdmin: false);
+
+        var cases = new List<(string Method, string Path, object? Body)>
+        {
+            ("POST", $"/api/haproxy/instances/{seeded.InstanceId}/backends",
+                new { name = "be_new", mode = "http" }),
+            ("DELETE",
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main",
+                null),
+            ("POST",
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main/servers",
+                new { name = "srv1", address = "10.0.0.9", port = 8080 }),
+            ("PUT",
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main/servers/srv1",
+                new { name = "srv1", address = "10.0.0.9", port = 8080 }),
+            ("DELETE",
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main/servers/srv1",
+                null)
+        };
+
+        foreach (var (method, path, body) in cases)
+        {
+            using var response = await SendAsync(
+                reader, new HttpMethod(method), path, body);
+            Assert.True(
+                response.StatusCode is HttpStatusCode.Forbidden
+                    or HttpStatusCode.NotFound,
+                $"{method} {path}: atteso 403/404, ricevuto " +
+                $"{(int)response.StatusCode}");
+        }
+    }
+
+    /// <summary>
     /// A caller with rights but no If-Match still gets 400: the guard is not
     /// removed, only reordered.
     /// </summary>
@@ -137,6 +180,8 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
     /// If-Match gives 400 with the dedicated code, not a silent apply.
     /// The full 409 drift path needs a reachable Data Plane API and is covered
     /// by the live tests on tools/haproxy-test.
+    /// The write list is kept to 9 entries: every one of these routes is on
+    /// haproxy-apply (10/min per user) and the list runs on a single client.
     /// </summary>
     [Fact]
     public async Task Structured_writes_return_400_without_version()
@@ -149,7 +194,22 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
         {
             (HttpMethod.Post,
                 $"/api/haproxy/instances/{seeded.InstanceId}/config",
-                new { raw = "global\n" })
+                new { raw = "global\n" }),
+            (HttpMethod.Post,
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends",
+                new { name = "be_new", mode = "http" }),
+            (HttpMethod.Delete,
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main",
+                new { }),
+            (HttpMethod.Post,
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main/servers",
+                new { name = "srv1", address = "10.0.0.9", port = 8080 }),
+            (HttpMethod.Put,
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main/servers/srv1",
+                new { name = "srv1", address = "10.0.0.9", port = 8080 }),
+            (HttpMethod.Delete,
+                $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main/servers/srv1",
+                new { })
         };
 
         foreach (var (method, path, body) in writes)

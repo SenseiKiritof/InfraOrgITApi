@@ -4,6 +4,7 @@ using System.Text.Json;
 using InfraOrgIt.Api.BuildingBlocks.Errors;
 using InfraOrgIt.Api.Features.Haproxy;
 using InfraOrgIt.Api.Infrastructure.Persistence.Entities;
+using Microsoft.AspNetCore.Http;
 
 namespace InfraOrgIt.UnitTests;
 
@@ -1026,6 +1027,271 @@ public sealed class HaproxyClientTests
     }
 
     [Fact]
+    public async Task CreateBackend_creates_in_transaction_with_balance()
+    {
+        var handler = new BackendCollectionHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.CreateBackendAsync(
+            new HaproxyBackendCreateInput("be_new", "http", "leastconn"),
+            CancellationToken.None, 1);
+
+        Assert.Equal("r1", result.ReloadId);
+
+        var post = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Post &&
+            x.Path == "/v3/services/haproxy/configuration/backends");
+        Assert.Contains("transaction_id=tx1", post.Query);
+        var body = Body(post);
+        Assert.Equal("be_new", body.GetProperty("name").GetString());
+        Assert.Equal("http", body.GetProperty("mode").GetString());
+        Assert.Equal("leastconn",
+            body.GetProperty("balance").GetProperty("algorithm").GetString());
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/transactions/tx1");
+    }
+
+    [Fact]
+    public async Task CreateBackend_rejects_existing_name()
+    {
+        var handler = new BackendCollectionHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.CreateBackendAsync(
+                new HaproxyBackendCreateInput("be_shop", "http", null),
+                CancellationToken.None, 1));
+
+        Assert.Equal(StatusCodes.Status409Conflict, exception.StatusCode);
+        Assert.DoesNotContain(handler.Requests, x =>
+            x.Method == HttpMethod.Post &&
+            x.Path == "/v3/services/haproxy/configuration/backends");
+    }
+
+    [Fact]
+    public async Task DeleteBackend_deletes_in_transaction()
+    {
+        var handler = new BackendCollectionHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var result = await client.DeleteBackendAsync(
+            "be_shop", CancellationToken.None, 1);
+
+        Assert.Equal("r1", result.ReloadId);
+
+        var delete = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Delete &&
+            x.Path == "/v3/services/haproxy/configuration/backends/be_shop");
+        Assert.Contains("transaction_id=tx1", delete.Query);
+        Assert.Contains(handler.Requests, x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/transactions/tx1");
+    }
+
+    [Fact]
+    public async Task DeleteBackend_rejects_backend_used_as_default_backend()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Frontends = """[{"name":"fe_https","default_backend":"be_shop"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1));
+
+        Assert.Equal(StatusCodes.Status409Conflict, exception.StatusCode);
+        Assert.Equal("backend_in_use", exception.Code);
+        Assert.Contains("default_backend", exception.Message);
+        Assert.Contains("fe_https", exception.Message);
+        Assert.DoesNotContain(handler.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task DeleteBackend_rejects_backend_used_by_raw_use_backend_rule()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Frontends = """[{"name":"fe_https"}]""",
+            Rules =
+                """[{"name":"be_shop","cond":"if","cond_test":"h_shop { path_beg /app/ }"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1));
+
+        Assert.Equal(StatusCodes.Status409Conflict, exception.StatusCode);
+        Assert.Equal("backend_in_use", exception.Code);
+        Assert.Contains("path_beg /app/", exception.Message);
+        Assert.DoesNotContain(handler.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task DeleteBackend_rejects_missing_backend()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Backends = """[{"name":"be_other","mode":"http"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        var exception = await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1));
+
+        Assert.Equal(StatusCodes.Status404NotFound, exception.StatusCode);
+        Assert.DoesNotContain(handler.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task DeleteBackend_skips_the_snapshot_when_the_delete_is_refused()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Frontends = """[{"name":"fe_https","default_backend":"be_shop"}]"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var snapshotCalls = 0;
+
+        await Assert.ThrowsAsync<ApiException>(() =>
+            client.DeleteBackendAsync("be_shop", CancellationToken.None, 1,
+                _ =>
+                {
+                    snapshotCalls++;
+                    return Task.CompletedTask;
+                }));
+
+        Assert.Equal(0, snapshotCalls);
+        Assert.DoesNotContain(handler.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
+    public async Task DeleteBackend_snapshots_right_before_the_transaction()
+    {
+        var handler = new BackendCollectionHandler();
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+        var snapshotCalls = 0;
+        var snapshotBeforeTransaction = false;
+
+        var result = await client.DeleteBackendAsync(
+            "be_shop", CancellationToken.None, 1,
+            _ =>
+            {
+                snapshotCalls++;
+                snapshotBeforeTransaction = !handler.Requests.Any(x =>
+                    x.Method == HttpMethod.Post &&
+                    x.Path == "/v3/services/haproxy/transactions");
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal("r1", result.ReloadId);
+        Assert.Equal(1, snapshotCalls);
+        Assert.True(snapshotBeforeTransaction);
+    }
+
+    [Fact]
+    public async Task UpdateBackend_sets_balance_and_preserves_unmodeled_fields()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Backend =
+                """{"name":"be_shop","mode":"http","balance":{"algorithm":"roundrobin"},"retries":3,"server_timeout":60000}"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await client.UpdateBackendAsync(
+            "be_shop", new HaproxyBackendUpdateInput("http", "leastconn"),
+            CancellationToken.None, 1);
+
+        var put = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/backends/be_shop");
+        var body = Body(put);
+        Assert.Equal("leastconn",
+            body.GetProperty("balance").GetProperty("algorithm").GetString());
+        Assert.Equal(3, body.GetProperty("retries").GetInt32());
+        Assert.Equal(60000, body.GetProperty("server_timeout").GetInt32());
+    }
+
+    [Fact]
+    public async Task UpdateBackend_without_balance_keeps_the_existing_one()
+    {
+        var handler = new BackendCollectionHandler
+        {
+            Backend =
+                """{"name":"be_shop","mode":"http","balance":{"algorithm":"roundrobin"},"retries":3,"server_timeout":60000}"""
+        };
+        var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://haproxy.local/")
+        };
+        var instance = new HaproxyInstance { ApiVersion = "v3" };
+        await using var client = new HaproxyClient(http, instance);
+
+        await client.UpdateBackendAsync(
+            "be_shop", new HaproxyBackendUpdateInput("tcp"),
+            CancellationToken.None, 1);
+
+        var put = handler.Requests.Single(x =>
+            x.Method == HttpMethod.Put &&
+            x.Path == "/v3/services/haproxy/configuration/backends/be_shop");
+        var body = Body(put);
+        Assert.Equal("roundrobin",
+            body.GetProperty("balance").GetProperty("algorithm").GetString());
+        Assert.Equal("tcp", body.GetProperty("mode").GetString());
+    }
+
+    [Fact]
     public async Task CreateServer_creates_with_check_weight_backup()
     {
         var handler = new BackendCrudHandler();
@@ -1677,6 +1943,96 @@ public sealed class HaproxyClientTests
             if (request.Method == HttpMethod.Get &&
                 path == BackendPath + "/tcp_checks")
                 return Json(TcpChecks);
+            if (request.Method == HttpMethod.Post &&
+                path == "/v3/services/haproxy/transactions")
+                return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
+            if (request.Method == HttpMethod.Put &&
+                path == "/v3/services/haproxy/transactions/tx1")
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.Accepted)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+                response.Headers.Add("Reload-ID", "r1");
+                return response;
+            }
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/reloads/r1")
+                return Json("""{"id":"r1","status":"succeeded"}""");
+            if (request.Method == HttpMethod.Post ||
+                request.Method == HttpMethod.Put ||
+                request.Method == HttpMethod.Delete)
+                return Json("{}", request.Method == HttpMethod.Post
+                    ? HttpStatusCode.Created
+                    : HttpStatusCode.OK);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private static HttpResponseMessage Json(
+            string body, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+    }
+
+    private sealed class BackendCollectionHandler : HttpMessageHandler
+    {
+        private const string BackendsPath =
+            "/v3/services/haproxy/configuration/backends";
+        private const string FrontendsPath =
+            "/v3/services/haproxy/configuration/frontends";
+
+        public List<RecordedRequest> Requests { get; } = [];
+        public string Backends { get; init; } =
+            """[{"name":"be_shop","mode":"http"}]""";
+        public string Backend { get; init; } =
+            """{"name":"be_shop","mode":"http"}""";
+        public string Defaults { get; init; } =
+            """[{"name":"unnamed_defaults_1","mode":"http"}]""";
+        public string Frontends { get; init; } = "[]";
+        public string Binds { get; init; } = "[]";
+        public string Acls { get; init; } = "[]";
+        public string Rules { get; init; } = "[]";
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+            var body = request.Content is null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            Requests.Add(new RecordedRequest(
+                request.Method, path, uri.Query, body));
+
+            if (path == "/v3/info")
+                return Json("""{"api":{"version":"v3.0"}}""");
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/version")
+                return Json("1");
+            if (request.Method == HttpMethod.Get && path == BackendsPath)
+                return Json(Backends);
+            if (request.Method == HttpMethod.Get &&
+                path == BackendsPath + "/be_shop")
+                return Json(Backend);
+            if (request.Method == HttpMethod.Get &&
+                path == "/v3/services/haproxy/configuration/defaults")
+                return Json(Defaults);
+            if (request.Method == HttpMethod.Get && path == FrontendsPath)
+                return Json(Frontends);
+            if (request.Method == HttpMethod.Get &&
+                path.StartsWith(FrontendsPath + "/", StringComparison.Ordinal))
+            {
+                if (path.EndsWith("/binds", StringComparison.Ordinal))
+                    return Json(Binds);
+                if (path.EndsWith("/acls", StringComparison.Ordinal))
+                    return Json(Acls);
+                if (path.EndsWith("/backend_switching_rules",
+                        StringComparison.Ordinal))
+                    return Json(Rules);
+            }
             if (request.Method == HttpMethod.Post &&
                 path == "/v3/services/haproxy/transactions")
                 return Json("""{"id":"tx1"}""", HttpStatusCode.Created);
