@@ -3754,7 +3754,7 @@ public static class HaproxyEndpoints
             // The node being written: its commit may or may not have landed, so
             // the rollback has to consider it too.
             (HaproxyChangePlan Plan, HaproxyInstance Instance, int SnapshotId,
-                int StartingVersion)? current = null;
+                int? StartingVersion)? current = null;
             try
             {
                 foreach (var node in ordered)
@@ -3769,11 +3769,11 @@ public static class HaproxyEndpoints
 
                     // Pre-apply snapshot inside the loop: the node current can
                     // fail after its commit, so it needs a way back as much as
-                    // the ones already finished.
+                    // the ones already finished. A node without a version is
+                    // still attempted: the apply tolerance for it was there
+                    // before, and the unknown outcome is handled on failure.
                     var before = await client.GetRawConfigurationAsync(ct);
-                    var startingVersion = before.ConfigurationVersion
-                        ?? throw new InvalidOperationException(
-                            $"{node.Name}: Configuration-Version non disponibile.");
+                    var startingVersion = before.ConfigurationVersion;
                     var snapshotId = await SnapshotAsync(db, cipher, node.Id,
                         user, before.ConfigurationVersion, before.Raw,
                         "Pre-apply", child.Id, ct);
@@ -3808,13 +3808,19 @@ public static class HaproxyEndpoints
                 }
                 var rollbackFailed = false;
 
-                // The node current: restore it only if its version moved, i.e. the
-                // commit landed before the later step failed. An unreadable
-                // version is not a reason to skip the restore.
+                // The node current: restore it when the commit may have landed.
+                // A cancellation or timeout leaves the outcome unknown (the commit
+                // can land after the read), so no comparison is made; the same
+                // holds when the node had no version to compare. Otherwise the
+                // version read back decides: moved, restore; unchanged, the
+                // commit did not happen.
                 if (current is { } pending)
                 {
-                    var changed = await NodeVersionChangedAsync(
-                        pending.Instance, pending.StartingVersion, clients, ct);
+                    var unknown = exception is OperationCanceledException ||
+                                  pending.StartingVersion is null;
+                    var changed = unknown || await NodeVersionChangedAsync(
+                        pending.Instance, pending.StartingVersion!.Value,
+                        clients, CancellationToken.None);
                     if (changed)
                     {
                         if (await RollbackNodeAsync(pending.SnapshotId, user, db,

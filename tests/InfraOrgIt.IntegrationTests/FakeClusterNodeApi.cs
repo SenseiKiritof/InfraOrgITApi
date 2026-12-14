@@ -20,6 +20,27 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
     private int _version;
     private bool _breakRuntimeAfterWrite;
     private bool _failRuntime;
+    /// <summary>
+    /// The configuration the node currently serves. The commit replaces it with
+    /// the post-apply text and a restore puts the pre-apply text back, so a test
+    /// can compare the content and not only the state.
+    /// </summary>
+    private string _raw = "global\n    daemon\n    # version 1\n";
+
+    public string Raw
+    {
+        get { lock (_gate) return _raw; }
+    }
+
+    /// <summary>
+    /// Completes when the commit has landed on this stub, so a test can cancel the
+    /// request exactly while the recovery path is still running.
+    /// </summary>
+    public Task Committed => _committed.Task;
+    /// <summary>The configuration read back, for a content comparison.</summary>
+    public string ReadRaw() => Raw;
+    private readonly TaskCompletionSource _committed =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public string BaseUrl { get; }
     public int Version
@@ -33,8 +54,21 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
     public bool AcceptWrites { get; set; } = true;
     /// <summary>When set, the process probe never answers (a timeout).</summary>
     public bool HangForever { get; set; }
-    /// <summary>When set, the commit never answers, i.e. HttpClient times out.</summary>
+    /// <summary>
+    /// When set, the commit never answers, i.e. HttpClient times out. The restore
+    /// still answers: a hanging restore would prove nothing about the recovery
+    /// path the test is checking.
+    /// </summary>
     public bool HangOnCommit { get; set; }
+    /// <summary>
+    /// Turns the runtime failure back off: the raw write lands and the health
+    /// check succeeds again. A test that reuses the same stub needs it.
+    /// </summary>
+    public void HealRuntime()
+    {
+        _breakRuntimeAfterWrite = false;
+        lock (_gate) _failRuntime = false;
+    }
     /// <summary>
     /// When set, the raw write lands and every later process probe fails: the
     /// commit happened, the health check does not.
@@ -50,11 +84,15 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
         get { lock (_gate) return _writes.ToList(); }
     }
 
-    public static FakeClusterNodeApi Start(int version) =>
-        new(version);
+    public static FakeClusterNodeApi Start(
+        int version, string owningFrontend = "fe_shared") =>
+        new(version, owningFrontend);
 
-    private FakeClusterNodeApi(int version)
+    private readonly string _owningFrontend;
+
+    private FakeClusterNodeApi(int version, string owningFrontend)
     {
+        _owningFrontend = owningFrontend;
         _version = version;
         var port = FreePort();
         BaseUrl = $"http://127.0.0.1:{port}";
@@ -78,33 +116,46 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             }
             try
             {
-                var method = new HttpMethod(context.Request.HttpMethod);
-                var path = context.Request.Url?.AbsolutePath ?? "";
-                var body = await ReadBodyAsync(context);
-                var (status, payload) = Route(method, path, body);
-                context.Response.StatusCode = (int)status;
-                if (payload.Length > 0)
-                {
-                    var bytes = Encoding.UTF8.GetBytes(payload);
-                    context.Response.ContentType = "application/json";
-                    context.Response.ContentLength64 = bytes.Length;
-                    await context.Response.OutputStream.WriteAsync(bytes);
-                }
+                // Each request runs on its own task: a deliberately slow answer
+                // must not block the other calls the recovery path still needs.
+                var context2 = context;
+                await Task.Run(() => HandleAsync(context2, _owningFrontend));
             }
             catch (Exception)
             {
-                // A closed listener mid-request: nothing to report.
+                // A closed client or listener: nothing to report.
             }
-            finally
+        }
+    }
+
+    private async Task HandleAsync(
+        HttpListenerContext context, string owningFrontend)
+    {
+        try
+        {
+            var method = new HttpMethod(context.Request.HttpMethod);
+            var path = context.Request.Url?.AbsolutePath ?? "";
+            var body = await ReadBodyAsync(context);
+            var (status, payload) = await RouteAsync(method, path, body,
+                owningFrontend);
+            context.Response.StatusCode = (int)status;
+            if (payload.Length > 0)
             {
-                try
-                {
-                    context.Response.Close();
-                }
-                catch (Exception)
-                {
-                    // Already closed.
-                }
+                var bytes = Encoding.UTF8.GetBytes(payload);
+                context.Response.ContentType = "application/json";
+                context.Response.ContentLength64 = bytes.Length;
+                await context.Response.OutputStream.WriteAsync(bytes);
+            }
+        }
+        finally
+        {
+            try
+            {
+                context.Response.Close();
+            }
+            catch (Exception)
+            {
+                // Already closed.
             }
         }
     }
@@ -117,8 +168,9 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
         return await reader.ReadToEndAsync();
     }
 
-    private (HttpStatusCode Status, string Body) Route(
-        HttpMethod method, string path, string body)
+    private async Task<(HttpStatusCode Status, string Body)> RouteAsync(
+        HttpMethod method, string path, string body,
+        string owningFrontend)
     {
         const string config = "/v3/services/haproxy/configuration";
         if (method == HttpMethod.Get && path == "/v3/info")
@@ -133,8 +185,7 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
                 return (HttpStatusCode.InternalServerError,
                     """{"message":"raw non leggibile"}""");
             lock (_gate)
-                return (HttpStatusCode.OK,
-                    $"global\n    daemon\n    # version {_version}\n");
+                return (HttpStatusCode.OK, Raw);
         }
         // The commit of a structured change: this is the write that lands (or
         // not) on the appliance.
@@ -142,8 +193,12 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             path.StartsWith("/v3/services/haproxy/transactions/",
                 StringComparison.Ordinal))
         {
+            // Only the commit is a PUT on the transaction; the preflight opens and
+            // deletes its own transaction with POST and DELETE, so it never hangs.
             if (HangOnCommit)
-                Thread.Sleep(TimeSpan.FromSeconds(30));
+                // Longer than the API client timeout (10 s) but short enough for
+                // the test HTTP client to receive the final answer.
+                await Task.Delay(TimeSpan.FromSeconds(12));
             if (!AcceptWrites)
                 return (HttpStatusCode.InternalServerError,
                     """{"message":"commit rifiutato"}""");
@@ -151,8 +206,10 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             {
                 _version++;
                 _failRuntime = _breakRuntimeAfterWrite;
+                _raw = $"global\n    daemon\n    # version {_version}\n";
                 _writes.Add((method, path));
             }
+            _committed.TrySetResult();
             return (HttpStatusCode.Accepted, "");
         }
         // A restore goes through the raw endpoint and carries the pre-apply text.
@@ -161,11 +218,10 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
             if (RefuseRestore)
                 return (HttpStatusCode.InternalServerError,
                     """{"message":"restore rifiutato"}""");
-            if (HangOnCommit)
-                Thread.Sleep(TimeSpan.FromSeconds(30));
             lock (_gate)
             {
                 _version++;
+                _raw = body;
                 _writes.Add((method, path));
             }
             return (HttpStatusCode.Accepted, "");
@@ -194,7 +250,7 @@ internal sealed class FakeClusterNodeApi : IAsyncDisposable
         {
             if (HangForever)
                 // Longer than the client timeout: the request never completes.
-                Thread.Sleep(TimeSpan.FromSeconds(30));
+                await Task.Delay(TimeSpan.FromSeconds(30));
             lock (_gate)
             {
                 if (_failRuntime)
