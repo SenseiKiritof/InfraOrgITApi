@@ -85,6 +85,10 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapPut("/instances/{id:int}/backends/{backend}", UpdateBackendAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/backends", CreateBackendAsync)
+            .RequireRateLimiting("haproxy-apply");
+        group.MapDelete("/instances/{id:int}/backends/{backend}", DeleteBackendAsync)
+            .RequireRateLimiting("haproxy-apply");
         group.MapPost("/instances/{id:int}/backends/{backend}/servers",
                 CreateServerAsync)
             .RequireRateLimiting("haproxy-apply");
@@ -1900,6 +1904,72 @@ public static class HaproxyEndpoints
         }
     }
 
+    private static async Task<IResult> CreateBackendAsync(
+        int id,
+        HaproxyBackendCreateInput input,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.CreateBackendAsync(
+                input, ct, expectedVersion);
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.backend.create", "HaproxyInstance", id,
+                detail: new
+                {
+                    Backend = input.Name,
+                    input.Mode,
+                    input.Balance,
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.backend.create", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.backend.create", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
     private static async Task<IResult> UpdateBackendAsync(
         int id,
         string backend,
@@ -2110,6 +2180,38 @@ public static class HaproxyEndpoints
         }
     }
 
+    /// <summary>
+    /// The pre-delete snapshot is mandatory: a delete without a snapshot could
+    /// not be rolled back, so a configuration that cannot be read refuses the
+    /// delete with the same 502 the rest of the write path gives.
+    /// </summary>
+    private static async Task SnapshotBeforeDeleteAsync(
+        HaproxyClient client,
+        InfraOrgItDbContext db,
+        CredentialCipher cipher,
+        int instanceId,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var current = await client.GetRawConfigurationAsync(ct);
+        RequireSnapshotSource(current.ConfigurationVersion, current.Raw);
+        await SnapshotAsync(db, cipher, instanceId, user,
+            current.ConfigurationVersion, current.Raw, "Pre-delete", null, ct);
+    }
+
+    /// <summary>
+    /// A snapshot needs both a version and a body; without them the delete would
+    /// look done but have no way back.
+    /// </summary>
+    internal static void RequireSnapshotSource(
+        int? configurationVersion, string raw)
+    {
+        if (configurationVersion is null || string.IsNullOrEmpty(raw))
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Snapshot pre-eliminazione non disponibile: eliminazione annullata.");
+    }
+
     private static async Task<IResult> DeleteServerAsync(
         int id,
         string backend,
@@ -2120,6 +2222,7 @@ public static class HaproxyEndpoints
         InfraOrgItDbContext db,
         HaproxyClientFactory clients,
         HaproxyClientCache clientCache,
+        CredentialCipher cipher,
         IAuditService audit,
         CancellationToken ct)
     {
@@ -2143,7 +2246,9 @@ public static class HaproxyEndpoints
             await using var client = await clients.CreateAsync(
                 instance, instance.Server, ct);
             var result = await client.DeleteServerAsync(
-                backend, server, ct, expectedVersion);
+                backend, server, ct, expectedVersion,
+                token => SnapshotBeforeDeleteAsync(
+                    client, db, cipher, instance.Id, user, token));
             await clientCache.InvalidateAsync(id);
             await audit.RecordAsync(AuditEntries.Change(
                 user, "haproxy.server.delete", "HaproxyInstance", id,
@@ -2164,6 +2269,81 @@ public static class HaproxyEndpoints
         {
             LogInvalidConfig(http, "haproxy.server.delete", id, exception);
             await AuditConfigErrorAsync(audit, user, "haproxy.server.delete", id,
+                exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
+    private static async Task<IResult> DeleteBackendAsync(
+        int id,
+        string backend,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.DeleteBackendAsync(
+                backend, ct, expectedVersion,
+                token => SnapshotBeforeDeleteAsync(
+                    client, db, cipher, instance.Id, user, token));
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.backend.delete", "HaproxyInstance", id,
+                detail: new
+                {
+                    Backend = backend,
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException exception) when
+            (exception.Code == "backend_in_use")
+        {
+            await audit.RecordAsync(AuditEntries.Failure(
+                user, "haproxy.backend.delete", "HaproxyInstance", id,
+                "backend_in_use", detail: new { Backend = backend }), ct);
+            throw;
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.backend.delete", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.backend.delete", id,
                 exception, ct);
             throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
@@ -3265,7 +3445,7 @@ public static class HaproxyEndpoints
         int? configurationVersion,
         string raw,
         string reason,
-        int planId,
+        int? planId,
         CancellationToken ct)
     {
         var encrypted = cipher.Encrypt(raw);
