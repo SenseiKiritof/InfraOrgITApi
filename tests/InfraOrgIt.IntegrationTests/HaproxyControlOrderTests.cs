@@ -259,6 +259,35 @@ public sealed class HaproxyControlOrderTests : IAsyncLifetime
             x => x.Method == HttpMethod.Delete);
     }
 
+    /// <summary>
+    /// The snapshot is mandatory and the real read path enforces it: a
+    /// configuration whose version is missing refuses the delete with 502, and
+    /// nothing is sent to the Data Plane API to delete.
+    /// The empty-body case cannot be reached from here: without a version to
+    /// compare, the reference guard already refuses the delete with 409, which
+    /// is the behaviour of the same read path.
+    /// </summary>
+    [Fact]
+    public async Task Delete_backend_refuses_when_the_snapshot_cannot_be_taken()
+    {
+        await using var api = FakeDataPlaneApi.Start("fe_main",
+            versionBody: "");
+        var seeded = await SeedInstanceAsync("nosnap", api.BaseUrl);
+        using var admin = await ClientForAsync("nosnap.admin",
+            seeded.ProviderEnvironmentId, serverAdmin: true);
+
+        using var response = await SendWithMatchAsync(
+            admin, HttpMethod.Delete,
+            $"/api/haproxy/instances/{seeded.InstanceId}/backends/be_main",
+            null, "7");
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("haproxy_config_failed", body);
+
+        Assert.DoesNotContain(api.Requests,
+            x => x.Method == HttpMethod.Delete);
+    }
+
     private sealed record Seeded(int ProviderEnvironmentId, int InstanceId);
 
     private async Task<Seeded> SeedInstanceAsync(

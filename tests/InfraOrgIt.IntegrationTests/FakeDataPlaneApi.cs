@@ -17,7 +17,18 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
     private readonly List<(HttpMethod Method, string Path)> _requests = [];
 
     public string BaseUrl { get; }
-    public IReadOnlyList<(HttpMethod Method, string Path)> Requests => _requests;
+    public IReadOnlyList<(HttpMethod Method, string Path)> Requests =>
+        _requests;
+    /// <summary>
+    /// Answers the configuration version with this body instead of the number:
+    /// an empty body exercises "version not available" on the read path.
+    /// </summary>
+    public string? VersionBody { get; init; }
+    /// <summary>
+    /// Answers the raw configuration with this body instead of a global block:
+    /// an empty body exercises "raw not available" on the read path.
+    /// </summary>
+    public string? RawBody { get; init; }
 
     private FakeDataPlaneApi(string owningFrontend)
     {
@@ -28,8 +39,11 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
         _loop = Task.Run(() => LoopAsync(owningFrontend, _stop.Token));
     }
 
-    public static FakeDataPlaneApi Start(string owningFrontend) =>
-        new(owningFrontend);
+    public static FakeDataPlaneApi Start(
+        string owningFrontend,
+        string? versionBody = null,
+        string? rawBody = null) =>
+        new(owningFrontend) { VersionBody = versionBody, RawBody = rawBody };
 
     private async Task LoopAsync(string owningFrontend, CancellationToken ct)
     {
@@ -50,7 +64,8 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
                 var method = new HttpMethod(context.Request.HttpMethod);
                 var path = context.Request.Url?.AbsolutePath ?? "";
                 lock (_requests) _requests.Add((method, path));
-                var (status, body) = Route(method, path, owningFrontend);
+                var (status, body) = Route(method, path, owningFrontend,
+                    VersionBody, RawBody);
                 context.Response.StatusCode = (int)status;
                 if (body.Length > 0)
                 {
@@ -68,13 +83,17 @@ internal sealed class FakeDataPlaneApi : IAsyncDisposable
     }
 
     private static (HttpStatusCode Status, string Body) Route(
-        HttpMethod method, string path, string owningFrontend)
+        HttpMethod method, string path, string owningFrontend,
+        string? versionBody, string? rawBody)
     {
         const string prefix = "/v3/services/haproxy/configuration";
         if (method == HttpMethod.Get && path == "/v3/info")
             return (HttpStatusCode.OK, """{"api":{"version":"v3.0"}}""");
         if (method == HttpMethod.Get && path == prefix + "/version")
-            return (HttpStatusCode.OK, "7");
+            return (HttpStatusCode.OK, versionBody ?? "7");
+        if (method == HttpMethod.Get && path == prefix + "/raw")
+            return (HttpStatusCode.OK,
+                rawBody ?? "global\n    daemon\n");
         if (method == HttpMethod.Get && path == prefix + "/backends")
             return (HttpStatusCode.OK,
                 """[{"name":"be_main","mode":"http"}]""");
