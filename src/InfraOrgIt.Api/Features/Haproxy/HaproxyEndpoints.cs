@@ -4189,8 +4189,8 @@ public static class HaproxyEndpoints
         List<HaproxyInstance> nodes,
         CancellationToken ct)
     {
-        var gate = clusterLocks.For(clusterId);
-        if (!await gate.WaitAsync(TimeSpan.FromMilliseconds(1), ct))
+        var gate = await clusterLocks.TryAcquireAsync(clusterId, ct);
+        if (gate is null)
             throw new ApiException(StatusCodes.Status409Conflict,
                 "cluster_apply_in_progress",
                 "Un apply su questo cluster è già in corso.");
@@ -4382,7 +4382,7 @@ public static class HaproxyEndpoints
         }
         finally
         {
-            gate.Release();
+            if (gate is not null) await gate.DisposeAsync();
         }
     }
 
