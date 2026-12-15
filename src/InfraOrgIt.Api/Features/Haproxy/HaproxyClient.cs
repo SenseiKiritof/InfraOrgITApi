@@ -186,18 +186,27 @@ public sealed record HaproxyRawConfigInput(string? Raw);
 public sealed record HaproxyBindInput(
     string? Address, int Port, bool Ssl, string? SslCertificate, string? Alpn);
 
+public sealed record HaproxyServerDeleteTarget(string Backend, string Server);
+
 public sealed record HaproxyFrontendUpdateInput(
     string Mode, string? DefaultBackend);
 
 public sealed record HaproxyBackendCreateInput(
-    string? Name, string? Mode, string? Balance);
+    string? Name, string? Mode, string? Balance,
+    int? ConnectTimeoutMs = null, int? ServerTimeoutMs = null,
+    int? TunnelTimeoutMs = null, bool? ForwardFor = null);
 
 public sealed record HaproxyBackendUpdateInput(
-    string Mode, string? Balance = null);
+    string Mode, string? Balance = null,
+    int? ConnectTimeoutMs = null, int? ServerTimeoutMs = null,
+    int? TunnelTimeoutMs = null, bool? ForwardFor = null);
+
+public sealed record HaproxyBackendRenameInput(string? Name);
 
 public sealed record HaproxyServerInput(
     string Name, string Address, int Port,
-    bool CheckEnabled, int? Weight, bool Backup);
+    bool CheckEnabled, int? Weight, bool Backup,
+    bool? Ssl = null, string? Verify = null, string? Sni = null);
 
 public sealed record HaproxyHealthCheckInput(
     string Type, string? Method, string? Uri, string? Host,
@@ -210,6 +219,30 @@ public sealed record HaproxyHealthCheckInput(
 public sealed class HaproxyClient : IAsyncDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// Copies the backend child sections from the full_section read: maps are
+    /// posted item by item, arrays replace the collection in one PUT.
+    /// </summary>
+    private static readonly (string Field, string Endpoint, bool IsMap)[]
+        BackendSections =
+        [
+            ("servers", "servers", true),
+            ("server_templates", "server_templates", true),
+            ("acl_list", "acls", false),
+            ("filter_list", "filters", false),
+            ("http_after_response_rule_list", "http_after_response_rules", false),
+            ("http_check_list", "http_checks", false),
+            ("http_error_rule_list", "http_error_rules", false),
+            ("http_request_rule_list", "http_request_rules", false),
+            ("http_response_rule_list", "http_response_rules", false),
+            ("log_target_list", "log_targets", false),
+            ("server_switching_rule_list", "server_switching_rules", false),
+            ("stick_rule_list", "stick_rules", false),
+            ("tcp_check_rule_list", "tcp_checks", false),
+            ("tcp_request_rule_list", "tcp_request_rules", false),
+            ("tcp_response_rule_list", "tcp_response_rules", false)
+        ];
+
     private static readonly Regex NamePattern = new(
         @"^[A-Za-z0-9_.-]{1,60}$", RegexOptions.CultureInvariant);
     private static readonly Regex HostPattern = new(
@@ -1298,6 +1331,9 @@ public sealed class HaproxyClient : IAsyncDisposable
             {
                 ["algorithm"] = balance
             };
+        ApplyBackendAdvanced(body, input.ConnectTimeoutMs,
+            input.ServerTimeoutMs, input.TunnelTimeoutMs, input.ForwardFor,
+            mode);
 
         string? transactionId = null;
         try
@@ -1356,6 +1392,9 @@ public sealed class HaproxyClient : IAsyncDisposable
             {
                 ["algorithm"] = balance
             };
+        ApplyBackendAdvanced(payload, input.ConnectTimeoutMs,
+            input.ServerTimeoutMs, input.TunnelTimeoutMs, input.ForwardFor,
+            mode);
 
         string? transactionId = null;
         try
@@ -1382,6 +1421,120 @@ public sealed class HaproxyClient : IAsyncDisposable
                 await TryDeleteTransactionAsync(version, transactionId);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Renames a backend without a PUT: clones it with its child sections, points
+    /// every frontend reference (default_backend and backend switching rules) to
+    /// the new name, deletes the old backend, all in one Data Plane transaction.
+    /// A name already taken answers 409; a missing backend 404. The optional
+    /// callback runs once after the guards, before the transaction opens.
+    /// </summary>
+    public async Task<HaproxyConfigResult> RenameBackendAsync(
+        string backendName, HaproxyBackendRenameInput input,
+        CancellationToken ct, int expectedVersion,
+        Func<CancellationToken, Task>? beforeRename = null)
+    {
+        var backend = Name(backendName, "BackendName");
+        var newBackend = Name(input.Name, "BackendName");
+        if (string.Equals(backend, newBackend, StringComparison.Ordinal))
+            throw Guard.Unprocessable(
+                "Il nome nuovo coincide con quello attuale.");
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
+
+        var configurationRoot = "services/haproxy/configuration";
+        var existing = await GetJsonAsync(version,
+            $"{configurationRoot}/backends/{Uri.EscapeDataString(backend)}?full_section=true",
+            ct)
+            ?? throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il backend {backend} non esiste.");
+        var backends = await GetArrayAsync(version,
+            $"{configurationRoot}/backends", ct);
+        if (backends.Any(x => string.Equals(Text(x, "name"), newBackend,
+                StringComparison.Ordinal)))
+            throw Guard.Conflict($"Il backend {newBackend} esiste già.");
+
+        var operations = new List<(HttpMethod Method, string Path, object? Body)>();
+        var sectionFields = BackendSections
+            .Select(x => x.Field)
+            .ToHashSet(StringComparer.Ordinal);
+        var clone = new Dictionary<string, object?>();
+        foreach (var property in existing.EnumerateObject())
+        {
+            if (sectionFields.Contains(property.Name)) continue;
+            clone[property.Name] = property.Value.Clone();
+        }
+        clone["name"] = newBackend;
+        operations.Add((HttpMethod.Post,
+            $"{configurationRoot}/backends", clone));
+
+        var newPath =
+            $"{configurationRoot}/backends/{Uri.EscapeDataString(newBackend)}";
+        foreach (var (field, endpoint, isMap) in BackendSections)
+        {
+            if (!existing.TryGetProperty(field, out var section)) continue;
+            if (isMap)
+            {
+                if (section.ValueKind != JsonValueKind.Object) continue;
+                foreach (var item in section.EnumerateObject())
+                    operations.Add((HttpMethod.Post, $"{newPath}/{endpoint}",
+                        item.Value.Clone()));
+                continue;
+            }
+            if (section.ValueKind != JsonValueKind.Array) continue;
+            var list = section.EnumerateArray().Select(x => x.Clone()).ToList();
+            if (list.Count == 0) continue;
+            operations.Add((HttpMethod.Put, $"{newPath}/{endpoint}", list));
+        }
+
+        var frontends = await GetArrayAsync(version,
+            $"{configurationRoot}/frontends", ct);
+        foreach (var frontend in frontends)
+        {
+            var frontendName = Text(frontend, "name");
+            if (frontendName.Length == 0) continue;
+            var encodedFrontend = Uri.EscapeDataString(frontendName);
+            if (string.Equals(Text(frontend, "default_backend"), backend,
+                    StringComparison.Ordinal))
+            {
+                var current = await GetJsonAsync(version,
+                    $"{configurationRoot}/frontends/{encodedFrontend}", ct);
+                if (current is not null)
+                {
+                    var frontendPayload = CloneObject(current.Value);
+                    frontendPayload["default_backend"] = newBackend;
+                    operations.Add((HttpMethod.Put,
+                        $"{configurationRoot}/frontends/{encodedFrontend}",
+                        frontendPayload));
+                }
+            }
+            var rulesPath =
+                $"{configurationRoot}/frontends/{encodedFrontend}/backend_switching_rules";
+            var rules = await GetArrayAsync(version, rulesPath, ct);
+            for (var index = 0; index < rules.Count; index++)
+            {
+                if (!string.Equals(Text(rules[index], "name"), backend,
+                        StringComparison.Ordinal))
+                    continue;
+                var rewritten = CloneObject(rules[index]);
+                rewritten["name"] = newBackend;
+                operations.Add((HttpMethod.Put, $"{rulesPath}/{index}",
+                    rewritten));
+            }
+        }
+
+        operations.Add((HttpMethod.Delete,
+            $"{configurationRoot}/backends/{Uri.EscapeDataString(backend)}",
+            null));
+
+        if (beforeRename is not null) await beforeRename(ct);
+        return await RunTransactionAsync(version, configVersion, operations, ct);
     }
 
     /// <summary>
@@ -1417,6 +1570,7 @@ public sealed class HaproxyClient : IAsyncDisposable
             ["backup"] = Enabled(input.Backup)
         };
         if (input.Weight is int weight) body["weight"] = weight;
+        ApplyServerAdvanced(body, input);
 
         string? transactionId = null;
         try
@@ -1489,6 +1643,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         body["backup"] = Enabled(input.Backup);
         if (input.Weight is int weight) body["weight"] = weight;
         else body.Remove("weight");
+        ApplyServerAdvanced(body, input);
 
         string? transactionId = null;
         try
@@ -1546,31 +1701,68 @@ public sealed class HaproxyClient : IAsyncDisposable
 
         if (beforeDelete is not null) await beforeDelete(ct);
 
-        string? transactionId = null;
-        try
-        {
-            var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/transactions?version={configVersion}",
-                new { }, ct);
-            transactionId = created is null ? "" : Text(created.Value, "id");
-            if (transactionId.Length == 0)
-                throw new InvalidOperationException(
-                    "La Data Plane API non ha aperto la transazione.");
-            var transaction = transactionId;
+        return await RunTransactionAsync(version, configVersion,
+            [(HttpMethod.Delete,
+                $"{path}/{Uri.EscapeDataString(server)}", (object?)null)], ct);
+    }
 
-            await SendJsonAsync(version, HttpMethod.Delete,
-                OperationTarget(version,
-                    $"{path}/{Uri.EscapeDataString(server)}",
-                    configVersion, transaction), null, ct);
-
-            return await CommitAsync(version, configVersion, transaction, ct);
-        }
-        catch
+    /// <summary>
+    /// Deletes several servers in one Data Plane API transaction: a single
+    /// If-Match, one commit and one reload. Every target is checked against the
+    /// running configuration first; a missing server refuses the whole list
+    /// with 404 and nothing is written. <paramref name="beforeDelete"/> runs
+    /// once, after all guards passed, right before the transaction opens.
+    /// </summary>
+    public async Task<HaproxyConfigResult> DeleteServersAsync(
+        IReadOnlyList<HaproxyServerDeleteTarget> targets, CancellationToken ct,
+        int expectedVersion, Func<CancellationToken, Task>? beforeDelete = null)
+    {
+        if (targets.Count == 0)
+            throw Guard.Unprocessable("Elenco server vuoto.");
+        if (targets.Count > 200)
+            throw Guard.Unprocessable(
+                "Troppi server in un solo elenco (max 200).");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var normalized = new List<(string Backend, string Server)>(targets.Count);
+        foreach (var target in targets)
         {
-            if (!string.IsNullOrEmpty(transactionId))
-                await TryDeleteTransactionAsync(version, transactionId);
-            throw;
+            var backend = Name(target.Backend, "BackendName");
+            var server = Name(target.Server, "ServerName");
+            if (!seen.Add(backend + "\n" + server))
+                throw Guard.Unprocessable(
+                    $"Il server {server} del backend {backend} è ripetuto nell'elenco.");
+            normalized.Add((backend, server));
         }
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
+
+        var operations =
+            new List<(HttpMethod Method, string Path, object? Body)>(normalized.Count);
+        foreach (var group in normalized.GroupBy(x => x.Backend,
+                     StringComparer.Ordinal))
+        {
+            var path =
+                $"services/haproxy/configuration/backends/{Uri.EscapeDataString(group.Key)}/servers";
+            var servers = await GetArrayAsync(version, path, ct);
+            var existing = servers.Select(item => Text(item, "name"))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var entry in group)
+            {
+                if (!existing.Contains(entry.Server))
+                    throw new ApiException(
+                        StatusCodes.Status404NotFound, "not_found",
+                        $"Il server {entry.Server} non esiste nel backend {entry.Backend}.");
+                operations.Add((HttpMethod.Delete,
+                    $"{path}/{Uri.EscapeDataString(entry.Server)}", null));
+            }
+        }
+
+        if (beforeDelete is not null) await beforeDelete(ct);
+        return await RunTransactionAsync(version, configVersion, operations, ct);
     }
 
     /// <summary>
@@ -1614,31 +1806,10 @@ public sealed class HaproxyClient : IAsyncDisposable
 
         if (beforeDelete is not null) await beforeDelete(ct);
 
-        string? transactionId = null;
-        try
-        {
-            var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/transactions?version={configVersion}",
-                new { }, ct);
-            transactionId = created is null ? "" : Text(created.Value, "id");
-            if (transactionId.Length == 0)
-                throw new InvalidOperationException(
-                    "La Data Plane API non ha aperto la transazione.");
-            var transaction = transactionId;
-
-            await SendJsonAsync(version, HttpMethod.Delete,
-                OperationTarget(version,
-                    $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
-                    configVersion, transaction), null, ct);
-
-            return await CommitAsync(version, configVersion, transaction, ct);
-        }
-        catch
-        {
-            if (!string.IsNullOrEmpty(transactionId))
-                await TryDeleteTransactionAsync(version, transactionId);
-            throw;
-        }
+        return await RunTransactionAsync(version, configVersion,
+            [(HttpMethod.Delete,
+                $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
+                (object?)null)], ct);
     }
 
     /// <summary>
@@ -1877,6 +2048,102 @@ public sealed class HaproxyClient : IAsyncDisposable
         foreach (var property in element.EnumerateObject())
             payload[property.Name] = property.Value.Clone();
         return payload;
+    }
+
+    private static readonly Regex SniPattern =
+        new(@"^[^\s]+$", RegexOptions.CultureInvariant);
+
+    private const int MaxTimeoutMs = 86_400_000;
+
+    private static bool SslEnabled(Dictionary<string, object?> body) =>
+        body.TryGetValue("ssl", out var value) &&
+        (value is string text
+            ? string.Equals(text, "enabled", StringComparison.Ordinal)
+            : value is JsonElement element &&
+              element.ValueKind == JsonValueKind.String &&
+              string.Equals(element.GetString(), "enabled",
+                  StringComparison.Ordinal));
+
+    /// <summary>
+    /// Adds the server TLS fields the operator sees in the "Avanzate" section:
+    /// null leaves the existing field alone, false (ssl) clears ssl/verify/sni,
+    /// an empty verify/sni clears the single field. verify and sni need ssl
+    /// enabled on the resulting server.
+    /// </summary>
+    private static void ApplyServerAdvanced(
+        Dictionary<string, object?> body, HaproxyServerInput input)
+    {
+        if (input.Ssl is false)
+        {
+            if (!string.IsNullOrWhiteSpace(input.Verify) ||
+                !string.IsNullOrWhiteSpace(input.Sni))
+                throw Guard.Unprocessable(
+                    "Verify e SNI richiedono SSL abilitato.");
+            body.Remove("ssl");
+            body.Remove("verify");
+            body.Remove("sni");
+            return;
+        }
+        if (input.Ssl is true) body["ssl"] = "enabled";
+        var verify = (input.Verify ?? "").Trim().ToLowerInvariant();
+        if (verify.Length > 0 && verify is not ("none" or "required"))
+            throw Guard.Unprocessable("Verify non valido (none o required).");
+        var sni = (input.Sni ?? "").Trim();
+        if (sni.Length > 0 && (sni.Length > 255 || !SniPattern.IsMatch(sni)))
+            throw Guard.Unprocessable("SNI non valido.");
+        if (verify.Length > 0 || input.Verify is "")
+        {
+            if (verify.Length > 0 && !SslEnabled(body))
+                throw Guard.Unprocessable("Verify richiede SSL abilitato.");
+            if (verify.Length == 0) body.Remove("verify");
+            else body["verify"] = verify;
+        }
+        if (sni.Length > 0 || input.Sni is "")
+        {
+            if (sni.Length > 0 && !SslEnabled(body))
+                throw Guard.Unprocessable("SNI richiede SSL abilitato.");
+            if (sni.Length == 0) body.Remove("sni");
+            else body["sni"] = sni;
+        }
+    }
+
+    /// <summary>
+    /// Adds the backend advanced fields chosen from the real configuration
+    /// census: timeouts in ms (null untouched, 0 clears) and forwardfor
+    /// (true enables, false clears, null untouched; http only).
+    /// </summary>
+    private static void ApplyBackendAdvanced(
+        Dictionary<string, object?> body, int? connectTimeoutMs,
+        int? serverTimeoutMs, int? tunnelTimeoutMs, bool? forwardFor,
+        string mode)
+    {
+        void Apply(string key, int? value)
+        {
+            if (value is null) return;
+            if (value < 0 || value > MaxTimeoutMs)
+                throw Guard.Unprocessable(
+                    $"{key} non valido (ms, 1-{MaxTimeoutMs}; 0 rimuove).");
+            if (value == 0) body.Remove(key);
+            else body[key] = value.Value;
+        }
+        Apply("connect_timeout", connectTimeoutMs);
+        Apply("server_timeout", serverTimeoutMs);
+        Apply("tunnel_timeout", tunnelTimeoutMs);
+        if (forwardFor is bool enabled)
+        {
+            if (enabled && !string.Equals(mode, "http", StringComparison.Ordinal))
+                throw Guard.Unprocessable("forwardfor richiede mode http.");
+            if (!enabled) body.Remove("forwardfor");
+            else if (!body.ContainsKey("forwardfor") ||
+                     body["forwardfor"] is not Dictionary<string, object?>
+                         { Count: > 0 } &&
+                     body["forwardfor"] is not JsonElement
+                         { ValueKind: JsonValueKind.Object })
+                body["forwardfor"] = new Dictionary<string, object?>
+                {
+                    ["enabled"] = "enabled"
+                };
+        }
     }
 
     private sealed record RouteLocation(
@@ -2849,6 +3116,37 @@ public sealed class HaproxyClient : IAsyncDisposable
             // body non JSON: si usa il testo grezzo
         }
         return Trim(text, 500);
+    }
+
+    private async Task<HaproxyConfigResult> RunTransactionAsync(
+        string version,
+        int configVersion,
+        IReadOnlyList<(HttpMethod Method, string Path, object? Body)> operations,
+        CancellationToken ct)
+    {
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+            foreach (var (method, path, body) in operations)
+                await SendJsonAsync(version, method,
+                    OperationTarget(version, path, configVersion, transaction),
+                    body, ct);
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
     }
 
     private async Task<HaproxyConfigResult> CommitAsync(

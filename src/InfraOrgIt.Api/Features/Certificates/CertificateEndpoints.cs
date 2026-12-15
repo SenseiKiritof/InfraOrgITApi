@@ -39,6 +39,8 @@ public static class CertificateEndpoints
         group.MapPost("/acme/orders/{id:int}/cancel", AcmeCancelAsync)
             .RequireRateLimiting("certificates");
         group.MapGet("/{id:int}", DetailAsync);
+        group.MapPut("/{id:int}", UpdateMetadataAsync)
+            .RequireRateLimiting("certificates");
         group.MapPost("/inspect", InspectAsync).RequireRateLimiting("certificates");
         group.MapPost("/import", ImportAsync).RequireRateLimiting("certificates");
         group.MapPost("/generate", GenerateAsync).RequireRateLimiting("certificates");
@@ -638,6 +640,51 @@ public static class CertificateEndpoints
             target.CertificateId, target.ServedCertificateId,
             certificate, target.ServedNotAfter, target.LastCheckedAt,
             target.LastError, target.HaproxyInstanceId, now));
+    }
+
+    private static async Task<IResult> UpdateMetadataAsync(
+        int id,
+        CertificateMetadataInput input,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        await access.RequireSystemAdminAsync(user, ct);
+
+        var certificate = await db.Certificates
+            .FirstOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Certificato", id);
+
+        var owner = input.Owner is null
+            ? certificate.Owner
+            : Guard.OptionalText(input.Owner, "owner", 200);
+        var notes = input.Notes is null
+            ? certificate.Notes
+            : Guard.OptionalText(input.Notes, "notes", 1000);
+        var autoRenew = input.AutoRenew ?? certificate.AutoRenew;
+        var renewalDays = input.RenewalDays is int days
+            ? Guard.OptionalPositive(days, "renewalDays") ?? certificate.RenewalDays
+            : certificate.RenewalDays;
+
+        var changed = new List<string>();
+        if (owner != certificate.Owner) { certificate.Owner = owner; changed.Add("owner"); }
+        if (notes != certificate.Notes) { certificate.Notes = notes; changed.Add("notes"); }
+        if (autoRenew != certificate.AutoRenew) { certificate.AutoRenew = autoRenew; changed.Add("autoRenew"); }
+        if (renewalDays != certificate.RenewalDays) { certificate.RenewalDays = renewalDays; changed.Add("renewalDays"); }
+
+        if (changed.Count > 0)
+        {
+            await audit.RecordAsync(
+                AuditEntries.Change(user, "certificate.update", "Certificate", id,
+                    detail: new { changed }),
+                ct);
+            await db.SaveChangesAsync(ct);
+        }
+
+        var detail = await BuildDetailAsync(db, id, ct);
+        return detail is null ? throw Guard.NotFound("Certificato", id) : Results.Ok(detail);
     }
 
     private static IResult RefreshAsync(CertificateRefreshRunner runner) =>
@@ -1377,6 +1424,12 @@ public sealed record CertificateGenerateInput(
     int? RenewalDays);
 
 public sealed record CertificateAdoptInput(
+    string? Owner,
+    string? Notes,
+    bool? AutoRenew,
+    int? RenewalDays);
+
+public sealed record CertificateMetadataInput(
     string? Owner,
     string? Notes,
     bool? AutoRenew,

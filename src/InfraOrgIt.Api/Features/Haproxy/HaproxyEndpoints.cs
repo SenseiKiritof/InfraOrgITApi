@@ -35,6 +35,8 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/clusters/{id:int}", DeleteClusterAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapGet("/clusters/{id:int}/consistency", ClusterConsistencyAsync)
+            .RequireRateLimiting("haproxy-read");
         group.MapPost("/clusters/{id:int}/status", ClusterStatusAsync)
             .RequireRateLimiting("haproxy-action");
         group.MapGet("/bindings", ListBindingsAsync)
@@ -89,6 +91,9 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/instances/{id:int}/backends/{backend}", DeleteBackendAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/backends/{backend}/rename",
+                RenameBackendAsync)
+            .RequireRateLimiting("haproxy-apply");
         group.MapPost("/instances/{id:int}/backends/{backend}/servers",
                 CreateServerAsync)
             .RequireRateLimiting("haproxy-apply");
@@ -97,6 +102,9 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/instances/{id:int}/backends/{backend}/servers/{server}",
                 DeleteServerAsync)
+            .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/servers/delete",
+                DeleteServersAsync)
             .RequireRateLimiting("haproxy-apply");
         group.MapPut("/instances/{id:int}/backends/{backend}/health-check",
                 UpdateHealthCheckAsync)
@@ -231,6 +239,84 @@ public static class HaproxyEndpoints
 
     private static DateTime? AsUtc(DateTime? value) =>
         value is null ? null : DateTime.SpecifyKind(value.Value, DateTimeKind.Utc);
+
+    /// <summary>
+    /// Compares the running raw configuration of every node in the cluster by
+    /// hashing it. A node whose configuration cannot be read is reported as
+    /// unavailable and makes the overall result unknown.
+    /// </summary>
+    private static async Task<IResult> ClusterConsistencyAsync(
+        int id,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        CancellationToken ct)
+    {
+        var cluster = await db.HaproxyClusters.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Cluster HAProxy", id);
+        await access.RequireOperatorAsync(
+            user, [cluster.ProviderEnvironmentId], ct);
+
+        var instances = await db.HaproxyInstances.AsNoTracking()
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .Where(x => x.ClusterId == id)
+            .OrderBy(x => x.Name).ThenBy(x => x.Id)
+            .ToListAsync(ct);
+
+        var nodes = new List<HaproxyClusterConsistencyNodeDto>(instances.Count);
+        foreach (var instance in instances)
+        {
+            if (instance.ApiVersion == "stats")
+            {
+                nodes.Add(new HaproxyClusterConsistencyNodeDto(instance.Id,
+                    instance.Name, null,
+                    "La configurazione raw richiede la Data Plane API."));
+                continue;
+            }
+            if (string.IsNullOrEmpty(instance.Username) ||
+                string.IsNullOrEmpty(instance.EncryptedPassword))
+            {
+                nodes.Add(new HaproxyClusterConsistencyNodeDto(instance.Id,
+                    instance.Name, null,
+                    "Credenziali Data Plane API non configurate."));
+                continue;
+            }
+            try
+            {
+                await using var client = await clients.CreateAsync(
+                    instance, instance.Server!, ct);
+                var result = await client.GetRawConfigurationAsync(ct);
+                var hash = Convert.ToHexString(SHA256.HashData(
+                        Encoding.UTF8.GetBytes(result.Raw)))
+                    .ToLowerInvariant();
+                nodes.Add(new HaproxyClusterConsistencyNodeDto(
+                    instance.Id, instance.Name, hash, null));
+            }
+            catch (Exception exception)
+                when (exception is ApiException or HttpRequestException
+                    or InvalidOperationException or ArgumentException
+                    or TaskCanceledException)
+            {
+                nodes.Add(new HaproxyClusterConsistencyNodeDto(instance.Id,
+                    instance.Name, null, Trim(exception.Message, 200)));
+            }
+        }
+
+        var hashes = nodes
+            .Where(x => x.ConfigHash is not null)
+            .Select(x => x.ConfigHash!)
+            .Distinct()
+            .Count();
+        bool? consistent = nodes.Count == 0
+            ? true
+            : nodes.Any(x => x.ConfigHash is null)
+                ? null
+                : hashes <= 1;
+        return Results.Ok(new HaproxyClusterConsistencyDto(
+            cluster.Id, consistent, nodes));
+    }
 
     private static async Task<IResult> ListClustersAsync(
         ClaimsPrincipal user,
@@ -1454,6 +1540,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1566,6 +1653,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1649,6 +1737,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1716,6 +1805,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1787,6 +1877,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1858,6 +1949,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1904,6 +1996,119 @@ public static class HaproxyEndpoints
         }
     }
 
+    /// <summary>
+    /// Renames a backend: the Data Plane rename runs in one transaction, then
+    /// the route and server snapshots of the instance move to the new name in
+    /// place so the manual bindings keep pointing at the same rows. Rows already
+    /// carrying the new name are stale (the configuration had no backend with
+    /// that name, otherwise the rename answers 409) and are dropped first, so
+    /// the unique indexes cannot collide.
+    /// </summary>
+    private static async Task<IResult> RenameBackendAsync(
+        int id,
+        string backend,
+        HaproxyBackendRenameInput input,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        var newBackend = (input.Name ?? "").Trim();
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.RenameBackendAsync(
+                backend, input, ct, expectedVersion,
+                token => SnapshotBeforeRenameAsync(
+                    client, db, cipher, instance.Id, user, token));
+            await clientCache.InvalidateAsync(id);
+            await RenameSnapshotBackendAsync(db, id, backend, newBackend, ct);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.backend.rename", "HaproxyInstance", id,
+                detail: new
+                {
+                    From = backend,
+                    To = newBackend,
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.backend.rename", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.backend.rename",
+                id, exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
+    /// <summary>
+    /// Moves the route and server snapshots of an instance to the renamed
+    /// backend in one database transaction, preserving row ids and with them the
+    /// manual bindings. Stale rows already carrying the new name are dropped
+    /// first so the unique indexes cannot collide.
+    /// </summary>
+    private static async Task RenameSnapshotBackendAsync(
+        InfraOrgItDbContext db, int instanceId, string oldBackend,
+        string newBackend, CancellationToken ct)
+    {
+        await using var transaction =
+            await db.Database.BeginTransactionAsync(ct);
+        await db.HaproxyRouteSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == newBackend)
+            .ExecuteDeleteAsync(ct);
+        await db.HaproxyServerSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == newBackend)
+            .ExecuteDeleteAsync(ct);
+        await db.HaproxyRouteSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == oldBackend)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Backend, newBackend),
+                ct);
+        await db.HaproxyServerSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == oldBackend)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Backend, newBackend),
+                ct);
+        await transaction.CommitAsync(ct);
+    }
+
     private static async Task<IResult> CreateBackendAsync(
         int id,
         HaproxyBackendCreateInput input,
@@ -1923,6 +2128,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -1990,6 +2196,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2056,6 +2263,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2128,6 +2336,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2199,6 +2408,20 @@ public static class HaproxyEndpoints
             current.ConfigurationVersion, current.Raw, "Pre-delete", null, ct);
     }
 
+    private static async Task SnapshotBeforeRenameAsync(
+        HaproxyClient client,
+        InfraOrgItDbContext db,
+        CredentialCipher cipher,
+        int instanceId,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var current = await client.GetRawConfigurationAsync(ct);
+        RequireSnapshotSource(current.ConfigurationVersion, current.Raw);
+        await SnapshotAsync(db, cipher, instanceId, user,
+            current.ConfigurationVersion, current.Raw, "Pre-rename", null, ct);
+    }
+
     /// <summary>
     /// A snapshot needs both a version and a body; without them the delete would
     /// look done but have no way back.
@@ -2233,6 +2456,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2281,6 +2505,82 @@ public static class HaproxyEndpoints
         }
     }
 
+    /// <summary>
+    /// Deletes several servers in one Data Plane transaction: a single commit
+    /// and reload for the whole list. The snapshot is taken once, after every
+    /// target has been checked, so a refused list leaves no snapshot behind.
+    /// </summary>
+    private static async Task<IResult> DeleteServersAsync(
+        int id,
+        [FromBody] IReadOnlyList<HaproxyServerDeleteTarget>? targets,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+        if (targets is null || targets.Count == 0)
+            throw Guard.Unprocessable("Elenco server vuoto.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.DeleteServersAsync(
+                targets, ct, expectedVersion,
+                token => SnapshotBeforeDeleteAsync(
+                    client, db, cipher, instance.Id, user, token));
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.server.delete.bulk", "HaproxyInstance", id,
+                detail: new
+                {
+                    Servers = targets.Select(x => new { x.Backend, x.Server })
+                        .ToArray(),
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.server.delete.bulk", id, exception);
+            await AuditConfigErrorAsync(audit, user,
+                "haproxy.server.delete.bulk", id, exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
     private static async Task<IResult> DeleteBackendAsync(
         int id,
         string backend,
@@ -2301,6 +2601,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -2376,6 +2677,7 @@ public static class HaproxyEndpoints
         await access.RequireAdminAsync(
             user, [instance.Server!.ProviderEnvironmentId], ct);
         var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
         if (instance.ApiVersion == "stats")
             throw Guard.Unprocessable(
                 "La scrittura della configurazione richiede la Data Plane API.");
@@ -3887,8 +4189,8 @@ public static class HaproxyEndpoints
         List<HaproxyInstance> nodes,
         CancellationToken ct)
     {
-        var gate = clusterLocks.For(clusterId);
-        if (!await gate.WaitAsync(TimeSpan.FromMilliseconds(1), ct))
+        var gate = await clusterLocks.TryAcquireAsync(clusterId, ct);
+        if (gate is null)
             throw new ApiException(StatusCodes.Status409Conflict,
                 "cluster_apply_in_progress",
                 "Un apply su questo cluster è già in corso.");
@@ -4080,7 +4382,7 @@ public static class HaproxyEndpoints
         }
         finally
         {
-            gate.Release();
+            if (gate is not null) await gate.DisposeAsync();
         }
     }
 
@@ -4931,6 +5233,25 @@ public static class HaproxyEndpoints
         return version;
     }
 
+    /// <summary>
+    /// A structured write on an instance that belongs to a cluster would diverge
+    /// it silently: refuse unless the caller confirms it explicitly with
+    /// <c>allowClusterDivergence=true</c>.
+    /// </summary>
+    private static void RequireClusterWriteConfirmation(
+        HttpContext http, HaproxyInstance instance)
+    {
+        if (instance.ClusterId is null) return;
+        var confirmed = http.Request.Query["allowClusterDivergence"]
+            .Any(value => string.Equals(
+                value, "true", StringComparison.OrdinalIgnoreCase));
+        if (!confirmed)
+            throw new ApiException(
+                StatusCodes.Status409Conflict, "cluster_member",
+                "L'istanza fa parte di un cluster: confermare la scrittura " +
+                "strutturata con allowClusterDivergence=true.");
+    }
+
     private static HaproxyInstanceDto ToDto(HaproxyInstance instance) =>
         new(
             instance.Id,
@@ -5332,6 +5653,17 @@ public sealed record HaproxyClusterDto(
     int InstanceCount,
     bool Divergent,
     int? LastPlanId);
+
+public sealed record HaproxyClusterConsistencyDto(
+    int ClusterId,
+    bool? Consistent,
+    IReadOnlyList<HaproxyClusterConsistencyNodeDto> Nodes);
+
+public sealed record HaproxyClusterConsistencyNodeDto(
+    int InstanceId,
+    string Name,
+    string? ConfigHash,
+    string? Reason);
 
 public sealed record HaproxyProtocolDto(
     string Proxy,
