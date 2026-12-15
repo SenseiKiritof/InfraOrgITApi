@@ -3810,6 +3810,44 @@
           }
         ]
       },
+      "put": {
+        "tags": [
+          "CertificateEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CertificateMetadataInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ],
+            "csrf": [ ]
+          }
+        ]
+      },
       "delete": {
         "tags": [
           "CertificateEndpoints"
@@ -10635,6 +10673,44 @@
               "null",
               "string"
             ]
+          }
+        }
+      },
+      "CertificateMetadataInput": {
+        "required": [
+          "owner",
+          "notes",
+          "autoRenew",
+          "renewalDays"
+        ],
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "notes": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "autoRenew": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "renewalDays": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
           }
         }
       },
