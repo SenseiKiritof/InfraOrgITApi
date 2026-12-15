@@ -91,6 +91,9 @@ public static class HaproxyEndpoints
             .RequireRateLimiting("haproxy-apply");
         group.MapDelete("/instances/{id:int}/backends/{backend}", DeleteBackendAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/backends/{backend}/rename",
+                RenameBackendAsync)
+            .RequireRateLimiting("haproxy-apply");
         group.MapPost("/instances/{id:int}/backends/{backend}/servers",
                 CreateServerAsync)
             .RequireRateLimiting("haproxy-apply");
@@ -1993,6 +1996,119 @@ public static class HaproxyEndpoints
         }
     }
 
+    /// <summary>
+    /// Renames a backend: the Data Plane rename runs in one transaction, then
+    /// the route and server snapshots of the instance move to the new name in
+    /// place so the manual bindings keep pointing at the same rows. Rows already
+    /// carrying the new name are stale (the configuration had no backend with
+    /// that name, otherwise the rename answers 409) and are dropped first, so
+    /// the unique indexes cannot collide.
+    /// </summary>
+    private static async Task<IResult> RenameBackendAsync(
+        int id,
+        string backend,
+        HaproxyBackendRenameInput input,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+
+        var newBackend = (input.Name ?? "").Trim();
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.RenameBackendAsync(
+                backend, input, ct, expectedVersion,
+                token => SnapshotBeforeRenameAsync(
+                    client, db, cipher, instance.Id, user, token));
+            await clientCache.InvalidateAsync(id);
+            await RenameSnapshotBackendAsync(db, id, backend, newBackend, ct);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.backend.rename", "HaproxyInstance", id,
+                detail: new
+                {
+                    From = backend,
+                    To = newBackend,
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.backend.rename", id, exception);
+            await AuditConfigErrorAsync(audit, user, "haproxy.backend.rename",
+                id, exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
+    /// <summary>
+    /// Moves the route and server snapshots of an instance to the renamed
+    /// backend in one database transaction, preserving row ids and with them the
+    /// manual bindings. Stale rows already carrying the new name are dropped
+    /// first so the unique indexes cannot collide.
+    /// </summary>
+    private static async Task RenameSnapshotBackendAsync(
+        InfraOrgItDbContext db, int instanceId, string oldBackend,
+        string newBackend, CancellationToken ct)
+    {
+        await using var transaction =
+            await db.Database.BeginTransactionAsync(ct);
+        await db.HaproxyRouteSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == newBackend)
+            .ExecuteDeleteAsync(ct);
+        await db.HaproxyServerSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == newBackend)
+            .ExecuteDeleteAsync(ct);
+        await db.HaproxyRouteSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == oldBackend)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Backend, newBackend),
+                ct);
+        await db.HaproxyServerSnapshots
+            .Where(x => x.HaproxyInstanceId == instanceId &&
+                        x.Backend == oldBackend)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Backend, newBackend),
+                ct);
+        await transaction.CommitAsync(ct);
+    }
+
     private static async Task<IResult> CreateBackendAsync(
         int id,
         HaproxyBackendCreateInput input,
@@ -2290,6 +2406,20 @@ public static class HaproxyEndpoints
         RequireSnapshotSource(current.ConfigurationVersion, current.Raw);
         await SnapshotAsync(db, cipher, instanceId, user,
             current.ConfigurationVersion, current.Raw, "Pre-delete", null, ct);
+    }
+
+    private static async Task SnapshotBeforeRenameAsync(
+        HaproxyClient client,
+        InfraOrgItDbContext db,
+        CredentialCipher cipher,
+        int instanceId,
+        ClaimsPrincipal user,
+        CancellationToken ct)
+    {
+        var current = await client.GetRawConfigurationAsync(ct);
+        RequireSnapshotSource(current.ConfigurationVersion, current.Raw);
+        await SnapshotAsync(db, cipher, instanceId, user,
+            current.ConfigurationVersion, current.Raw, "Pre-rename", null, ct);
     }
 
     /// <summary>

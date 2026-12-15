@@ -379,6 +379,140 @@ public sealed class HaproxyDataPlaneTests
         await WaitHealthyAsync(http);
     }
 
+    [HaproxyLiveFact]
+    public async Task Client_renames_a_server_in_place()
+    {
+        var (client, http) = await CreateClientAsync();
+        var before = await client.GetRawConfigurationAsync(CancellationToken.None);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var frontend = $"fe_srvrename_{suffix}";
+        var backend = $"be_srvrename_{suffix}";
+        var server = $"srv_old_{suffix}";
+        var renamed = $"srv_new_{suffix}";
+        var port = Random.Shared.Next(30000, 40000);
+        var bodyCompleted = false;
+        try
+        {
+            var applied = await client.ApplyConfigAsync(new HaproxyConfigInput(
+                frontend, true, "http", $":{port}",
+                backend, true, "http",
+                server, "127.0.0.1", port,
+                "rename-server.example", "/"),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Equal("succeeded", applied.Status);
+
+            var updated = await client.UpdateServerAsync(
+                backend, server,
+                new HaproxyServerInput(
+                    renamed, "127.0.0.1", port + 1, true, null, false),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Equal("succeeded", updated.Status);
+
+            var raw = await http.GetStringAsync(
+                "/v3/services/haproxy/configuration/raw");
+            Assert.Contains($"server {renamed} 127.0.0.1:{port + 1}", raw);
+            Assert.DoesNotContain($"server {server} ", raw);
+            var servers = await http.GetFromJsonAsync<JsonElement>(
+                $"/v3/services/haproxy/configuration/backends/{backend}/servers");
+            var names = servers.EnumerateArray()
+                .Select(x => x.GetProperty("name").GetString()).ToList();
+            Assert.Equal([renamed], names);
+            bodyCompleted = true;
+        }
+        finally
+        {
+            try
+            {
+                var current = await client.GetRawConfigurationAsync(
+                    CancellationToken.None);
+                await client.ApplyRawConfigurationAsync(before.Raw,
+                    CancellationToken.None, current.ConfigurationVersion ?? 0);
+                await WaitHealthyAsync(http);
+            }
+            catch (Exception exception) when (!bodyCompleted)
+            {
+                _output.WriteLine(
+                    $"Cleanup del test fallito su {backend}: {exception.Message}");
+            }
+        }
+    }
+
+    [HaproxyLiveFact]
+    public async Task Client_renames_a_backend_preserving_servers_checks_and_references()
+    {
+        var (client, http) = await CreateClientAsync();
+        var before = await client.GetRawConfigurationAsync(CancellationToken.None);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var frontend = $"fe_brename_{suffix}";
+        var backend = $"be_brename_old_{suffix}";
+        var renamed = $"be_brename_new_{suffix}";
+        var server = $"srv_brename_{suffix}";
+        var port = Random.Shared.Next(30000, 40000);
+        var bodyCompleted = false;
+        try
+        {
+            var applied = await client.ApplyConfigAsync(new HaproxyConfigInput(
+                frontend, true, "http", $":{port}",
+                backend, true, "http",
+                server, "127.0.0.1", port,
+                $"brename-a-{suffix}.example", "/"),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Equal("succeeded", applied.Status);
+            var rule = await client.ApplyConfigAsync(new HaproxyConfigInput(
+                frontend, false, null, null,
+                backend, false, null,
+                null, null, null,
+                $"brename-b-{suffix}.example", "/"),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Equal("succeeded", rule.Status);
+            var check = await client.UpdateHealthCheckAsync(backend,
+                new HaproxyHealthCheckInput("http", "GET", "/health",
+                    $"brename-a-{suffix}.example", "200"),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Equal("succeeded", check.Status);
+            var rawBeforeRename = await http.GetStringAsync(
+                "/v3/services/haproxy/configuration/raw");
+            Assert.Contains($"use_backend {backend}", rawBeforeRename);
+
+            var result = await client.RenameBackendAsync(
+                backend, new HaproxyBackendRenameInput(renamed),
+                CancellationToken.None, await CurrentVersionAsync(client));
+            Assert.Equal("succeeded", result.Status);
+
+            var raw = await http.GetStringAsync(
+                "/v3/services/haproxy/configuration/raw");
+            Assert.DoesNotContain(backend, raw);
+            Assert.Contains($"backend {renamed}", raw);
+            Assert.Contains($"default_backend {renamed}", raw);
+            Assert.Contains($"use_backend {renamed}", raw);
+            Assert.Contains($"server {server} 127.0.0.1:{port}", raw);
+            Assert.Contains("http-check send", raw);
+            var backends = await http.GetFromJsonAsync<JsonElement>(
+                "/v3/services/haproxy/configuration/backends");
+            var names = backends.EnumerateArray()
+                .Select(x => x.GetProperty("name").GetString()).ToList();
+            Assert.Contains(renamed, names);
+            Assert.DoesNotContain(backend, names);
+            bodyCompleted = true;
+        }
+        finally
+        {
+            try
+            {
+                var current = await client.GetRawConfigurationAsync(
+                    CancellationToken.None);
+                await client.ApplyRawConfigurationAsync(before.Raw,
+                    CancellationToken.None, current.ConfigurationVersion ?? 0);
+                await WaitHealthyAsync(http);
+            }
+            catch (Exception exception) when (!bodyCompleted)
+            {
+                _output.WriteLine(
+                    $"Cleanup del test fallito su {backend}: {exception.Message}");
+            }
+        }
+    }
+
     private static async Task WaitHealthyAsync(HttpClient http)
     {
         var deadline = DateTime.UtcNow.AddSeconds(30);

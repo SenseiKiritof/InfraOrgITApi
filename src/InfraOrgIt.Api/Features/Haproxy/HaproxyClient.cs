@@ -197,6 +197,8 @@ public sealed record HaproxyBackendCreateInput(
 public sealed record HaproxyBackendUpdateInput(
     string Mode, string? Balance = null);
 
+public sealed record HaproxyBackendRenameInput(string? Name);
+
 public sealed record HaproxyServerInput(
     string Name, string Address, int Port,
     bool CheckEnabled, int? Weight, bool Backup);
@@ -212,6 +214,30 @@ public sealed record HaproxyHealthCheckInput(
 public sealed class HaproxyClient : IAsyncDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// Copies the backend child sections from the full_section read: maps are
+    /// posted item by item, arrays replace the collection in one PUT.
+    /// </summary>
+    private static readonly (string Field, string Endpoint, bool IsMap)[]
+        BackendSections =
+        [
+            ("servers", "servers", true),
+            ("server_templates", "server_templates", true),
+            ("acl_list", "acls", false),
+            ("filter_list", "filters", false),
+            ("http_after_response_rule_list", "http_after_response_rules", false),
+            ("http_check_list", "http_checks", false),
+            ("http_error_rule_list", "http_error_rules", false),
+            ("http_request_rule_list", "http_request_rules", false),
+            ("http_response_rule_list", "http_response_rules", false),
+            ("log_target_list", "log_targets", false),
+            ("server_switching_rule_list", "server_switching_rules", false),
+            ("stick_rule_list", "stick_rules", false),
+            ("tcp_check_rule_list", "tcp_checks", false),
+            ("tcp_request_rule_list", "tcp_request_rules", false),
+            ("tcp_response_rule_list", "tcp_response_rules", false)
+        ];
+
     private static readonly Regex NamePattern = new(
         @"^[A-Za-z0-9_.-]{1,60}$", RegexOptions.CultureInvariant);
     private static readonly Regex HostPattern = new(
@@ -1384,6 +1410,120 @@ public sealed class HaproxyClient : IAsyncDisposable
                 await TryDeleteTransactionAsync(version, transactionId);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Renames a backend without a PUT: clones it with its child sections, points
+    /// every frontend reference (default_backend and backend switching rules) to
+    /// the new name, deletes the old backend, all in one Data Plane transaction.
+    /// A name already taken answers 409; a missing backend 404. The optional
+    /// callback runs once after the guards, before the transaction opens.
+    /// </summary>
+    public async Task<HaproxyConfigResult> RenameBackendAsync(
+        string backendName, HaproxyBackendRenameInput input,
+        CancellationToken ct, int expectedVersion,
+        Func<CancellationToken, Task>? beforeRename = null)
+    {
+        var backend = Name(backendName, "BackendName");
+        var newBackend = Name(input.Name, "BackendName");
+        if (string.Equals(backend, newBackend, StringComparison.Ordinal))
+            throw Guard.Unprocessable(
+                "Il nome nuovo coincide con quello attuale.");
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
+
+        var configurationRoot = "services/haproxy/configuration";
+        var existing = await GetJsonAsync(version,
+            $"{configurationRoot}/backends/{Uri.EscapeDataString(backend)}?full_section=true",
+            ct)
+            ?? throw new ApiException(
+                StatusCodes.Status404NotFound, "not_found",
+                $"Il backend {backend} non esiste.");
+        var backends = await GetArrayAsync(version,
+            $"{configurationRoot}/backends", ct);
+        if (backends.Any(x => string.Equals(Text(x, "name"), newBackend,
+                StringComparison.Ordinal)))
+            throw Guard.Conflict($"Il backend {newBackend} esiste già.");
+
+        var operations = new List<(HttpMethod Method, string Path, object? Body)>();
+        var sectionFields = BackendSections
+            .Select(x => x.Field)
+            .ToHashSet(StringComparer.Ordinal);
+        var clone = new Dictionary<string, object?>();
+        foreach (var property in existing.EnumerateObject())
+        {
+            if (sectionFields.Contains(property.Name)) continue;
+            clone[property.Name] = property.Value.Clone();
+        }
+        clone["name"] = newBackend;
+        operations.Add((HttpMethod.Post,
+            $"{configurationRoot}/backends", clone));
+
+        var newPath =
+            $"{configurationRoot}/backends/{Uri.EscapeDataString(newBackend)}";
+        foreach (var (field, endpoint, isMap) in BackendSections)
+        {
+            if (!existing.TryGetProperty(field, out var section)) continue;
+            if (isMap)
+            {
+                if (section.ValueKind != JsonValueKind.Object) continue;
+                foreach (var item in section.EnumerateObject())
+                    operations.Add((HttpMethod.Post, $"{newPath}/{endpoint}",
+                        item.Value.Clone()));
+                continue;
+            }
+            if (section.ValueKind != JsonValueKind.Array) continue;
+            var list = section.EnumerateArray().Select(x => x.Clone()).ToList();
+            if (list.Count == 0) continue;
+            operations.Add((HttpMethod.Put, $"{newPath}/{endpoint}", list));
+        }
+
+        var frontends = await GetArrayAsync(version,
+            $"{configurationRoot}/frontends", ct);
+        foreach (var frontend in frontends)
+        {
+            var frontendName = Text(frontend, "name");
+            if (frontendName.Length == 0) continue;
+            var encodedFrontend = Uri.EscapeDataString(frontendName);
+            if (string.Equals(Text(frontend, "default_backend"), backend,
+                    StringComparison.Ordinal))
+            {
+                var current = await GetJsonAsync(version,
+                    $"{configurationRoot}/frontends/{encodedFrontend}", ct);
+                if (current is not null)
+                {
+                    var frontendPayload = CloneObject(current.Value);
+                    frontendPayload["default_backend"] = newBackend;
+                    operations.Add((HttpMethod.Put,
+                        $"{configurationRoot}/frontends/{encodedFrontend}",
+                        frontendPayload));
+                }
+            }
+            var rulesPath =
+                $"{configurationRoot}/frontends/{encodedFrontend}/backend_switching_rules";
+            var rules = await GetArrayAsync(version, rulesPath, ct);
+            for (var index = 0; index < rules.Count; index++)
+            {
+                if (!string.Equals(Text(rules[index], "name"), backend,
+                        StringComparison.Ordinal))
+                    continue;
+                var rewritten = CloneObject(rules[index]);
+                rewritten["name"] = newBackend;
+                operations.Add((HttpMethod.Put, $"{rulesPath}/{index}",
+                    rewritten));
+            }
+        }
+
+        operations.Add((HttpMethod.Delete,
+            $"{configurationRoot}/backends/{Uri.EscapeDataString(backend)}",
+            null));
+
+        if (beforeRename is not null) await beforeRename(ct);
+        return await RunTransactionAsync(version, configVersion, operations, ct);
     }
 
     /// <summary>
