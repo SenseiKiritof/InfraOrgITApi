@@ -1693,6 +1693,35 @@
         ]
       }
     },
+    "/api/haproxy/clusters/{id}/consistency": {
+      "get": {
+        "tags": [
+          "HaproxyEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "pattern": "^-?(?:0|[1-9]\\d*)$",
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "session": [ ]
+          }
+        ]
+      }
+    },
     "/api/haproxy/clusters/{id}/status": {
       "post": {
         "tags": [
