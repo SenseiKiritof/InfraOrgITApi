@@ -100,6 +100,9 @@ public static class HaproxyEndpoints
         group.MapDelete("/instances/{id:int}/backends/{backend}/servers/{server}",
                 DeleteServerAsync)
             .RequireRateLimiting("haproxy-apply");
+        group.MapPost("/instances/{id:int}/servers/delete",
+                DeleteServersAsync)
+            .RequireRateLimiting("haproxy-apply");
         group.MapPut("/instances/{id:int}/backends/{backend}/health-check",
                 UpdateHealthCheckAsync)
             .RequireRateLimiting("haproxy-apply");
@@ -2361,6 +2364,82 @@ public static class HaproxyEndpoints
             LogInvalidConfig(http, "haproxy.server.delete", id, exception);
             await AuditConfigErrorAsync(audit, user, "haproxy.server.delete", id,
                 exception, ct);
+            throw Guard.Unprocessable("Configurazione HAProxy non valida.");
+        }
+        catch (Exception exception)
+            when (exception is HttpRequestException or InvalidOperationException)
+        {
+            throw new ApiException(
+                StatusCodes.Status502BadGateway, "haproxy_config_failed",
+                "Errore nella comunicazione con la Data Plane API.", exception);
+        }
+    }
+
+    /// <summary>
+    /// Deletes several servers in one Data Plane transaction: a single commit
+    /// and reload for the whole list. The snapshot is taken once, after every
+    /// target has been checked, so a refused list leaves no snapshot behind.
+    /// </summary>
+    private static async Task<IResult> DeleteServersAsync(
+        int id,
+        [FromBody] IReadOnlyList<HaproxyServerDeleteTarget>? targets,
+        HttpContext http,
+        ClaimsPrincipal user,
+        EnvironmentAccessService access,
+        InfraOrgItDbContext db,
+        HaproxyClientFactory clients,
+        HaproxyClientCache clientCache,
+        CredentialCipher cipher,
+        IAuditService audit,
+        CancellationToken ct)
+    {
+        var instance = await db.HaproxyInstances
+            .Include(x => x.Server).ThenInclude(x => x!.Credential)
+            .SingleOrDefaultAsync(x => x.Id == id, ct)
+            ?? throw Guard.NotFound("Istanza HAProxy", id);
+        await access.RequireAdminAsync(
+            user, [instance.Server!.ProviderEnvironmentId], ct);
+        var expectedVersion = RequireConfigurationVersion(http);
+        RequireClusterWriteConfirmation(http, instance);
+        if (instance.ApiVersion == "stats")
+            throw Guard.Unprocessable(
+                "La scrittura della configurazione richiede la Data Plane API.");
+        if (string.IsNullOrEmpty(instance.Username) ||
+            string.IsNullOrEmpty(instance.EncryptedPassword))
+            throw Guard.Unprocessable(
+                "Credenziali Data Plane API non configurate.");
+        if (targets is null || targets.Count == 0)
+            throw Guard.Unprocessable("Elenco server vuoto.");
+
+        try
+        {
+            await using var client = await clients.CreateAsync(
+                instance, instance.Server, ct);
+            var result = await client.DeleteServersAsync(
+                targets, ct, expectedVersion,
+                token => SnapshotBeforeDeleteAsync(
+                    client, db, cipher, instance.Id, user, token));
+            await clientCache.InvalidateAsync(id);
+            await audit.RecordAsync(AuditEntries.Change(
+                user, "haproxy.server.delete.bulk", "HaproxyInstance", id,
+                detail: new
+                {
+                    Servers = targets.Select(x => new { x.Backend, x.Server })
+                        .ToArray(),
+                    result.ReloadId,
+                    result.Status
+                }), ct);
+            return Results.Ok(result);
+        }
+        catch (ApiException)
+        {
+            throw;
+        }
+        catch (ArgumentException exception)
+        {
+            LogInvalidConfig(http, "haproxy.server.delete.bulk", id, exception);
+            await AuditConfigErrorAsync(audit, user,
+                "haproxy.server.delete.bulk", id, exception, ct);
             throw Guard.Unprocessable("Configurazione HAProxy non valida.");
         }
         catch (Exception exception)

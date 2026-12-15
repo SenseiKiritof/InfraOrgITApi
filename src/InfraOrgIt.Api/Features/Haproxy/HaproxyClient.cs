@@ -186,6 +186,8 @@ public sealed record HaproxyRawConfigInput(string? Raw);
 public sealed record HaproxyBindInput(
     string? Address, int Port, bool Ssl, string? SslCertificate, string? Alpn);
 
+public sealed record HaproxyServerDeleteTarget(string Backend, string Server);
+
 public sealed record HaproxyFrontendUpdateInput(
     string Mode, string? DefaultBackend);
 
@@ -1546,31 +1548,68 @@ public sealed class HaproxyClient : IAsyncDisposable
 
         if (beforeDelete is not null) await beforeDelete(ct);
 
-        string? transactionId = null;
-        try
-        {
-            var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/transactions?version={configVersion}",
-                new { }, ct);
-            transactionId = created is null ? "" : Text(created.Value, "id");
-            if (transactionId.Length == 0)
-                throw new InvalidOperationException(
-                    "La Data Plane API non ha aperto la transazione.");
-            var transaction = transactionId;
+        return await RunTransactionAsync(version, configVersion,
+            [(HttpMethod.Delete,
+                $"{path}/{Uri.EscapeDataString(server)}", (object?)null)], ct);
+    }
 
-            await SendJsonAsync(version, HttpMethod.Delete,
-                OperationTarget(version,
-                    $"{path}/{Uri.EscapeDataString(server)}",
-                    configVersion, transaction), null, ct);
-
-            return await CommitAsync(version, configVersion, transaction, ct);
-        }
-        catch
+    /// <summary>
+    /// Deletes several servers in one Data Plane API transaction: a single
+    /// If-Match, one commit and one reload. Every target is checked against the
+    /// running configuration first; a missing server refuses the whole list
+    /// with 404 and nothing is written. <paramref name="beforeDelete"/> runs
+    /// once, after all guards passed, right before the transaction opens.
+    /// </summary>
+    public async Task<HaproxyConfigResult> DeleteServersAsync(
+        IReadOnlyList<HaproxyServerDeleteTarget> targets, CancellationToken ct,
+        int expectedVersion, Func<CancellationToken, Task>? beforeDelete = null)
+    {
+        if (targets.Count == 0)
+            throw Guard.Unprocessable("Elenco server vuoto.");
+        if (targets.Count > 200)
+            throw Guard.Unprocessable(
+                "Troppi server in un solo elenco (max 200).");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var normalized = new List<(string Backend, string Server)>(targets.Count);
+        foreach (var target in targets)
         {
-            if (!string.IsNullOrEmpty(transactionId))
-                await TryDeleteTransactionAsync(version, transactionId);
-            throw;
+            var backend = Name(target.Backend, "BackendName");
+            var server = Name(target.Server, "ServerName");
+            if (!seen.Add(backend + "\n" + server))
+                throw Guard.Unprocessable(
+                    $"Il server {server} del backend {backend} è ripetuto nell'elenco.");
+            normalized.Add((backend, server));
         }
+
+        var version = await DetectVersionAsync(ct);
+        var configVersion = await ConfigurationVersionAsync(version, ct)
+                            ?? throw new InvalidOperationException(
+                                "Configuration-Version non disponibile.");
+        EnsureExpectedVersion(configVersion, expectedVersion);
+
+        var operations =
+            new List<(HttpMethod Method, string Path, object? Body)>(normalized.Count);
+        foreach (var group in normalized.GroupBy(x => x.Backend,
+                     StringComparer.Ordinal))
+        {
+            var path =
+                $"services/haproxy/configuration/backends/{Uri.EscapeDataString(group.Key)}/servers";
+            var servers = await GetArrayAsync(version, path, ct);
+            var existing = servers.Select(item => Text(item, "name"))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var entry in group)
+            {
+                if (!existing.Contains(entry.Server))
+                    throw new ApiException(
+                        StatusCodes.Status404NotFound, "not_found",
+                        $"Il server {entry.Server} non esiste nel backend {entry.Backend}.");
+                operations.Add((HttpMethod.Delete,
+                    $"{path}/{Uri.EscapeDataString(entry.Server)}", null));
+            }
+        }
+
+        if (beforeDelete is not null) await beforeDelete(ct);
+        return await RunTransactionAsync(version, configVersion, operations, ct);
     }
 
     /// <summary>
@@ -1614,31 +1653,10 @@ public sealed class HaproxyClient : IAsyncDisposable
 
         if (beforeDelete is not null) await beforeDelete(ct);
 
-        string? transactionId = null;
-        try
-        {
-            var created = await SendJsonAsync(version, HttpMethod.Post,
-                $"services/haproxy/transactions?version={configVersion}",
-                new { }, ct);
-            transactionId = created is null ? "" : Text(created.Value, "id");
-            if (transactionId.Length == 0)
-                throw new InvalidOperationException(
-                    "La Data Plane API non ha aperto la transazione.");
-            var transaction = transactionId;
-
-            await SendJsonAsync(version, HttpMethod.Delete,
-                OperationTarget(version,
-                    $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
-                    configVersion, transaction), null, ct);
-
-            return await CommitAsync(version, configVersion, transaction, ct);
-        }
-        catch
-        {
-            if (!string.IsNullOrEmpty(transactionId))
-                await TryDeleteTransactionAsync(version, transactionId);
-            throw;
-        }
+        return await RunTransactionAsync(version, configVersion,
+            [(HttpMethod.Delete,
+                $"services/haproxy/configuration/backends/{Uri.EscapeDataString(backend)}",
+                (object?)null)], ct);
     }
 
     /// <summary>
@@ -2849,6 +2867,37 @@ public sealed class HaproxyClient : IAsyncDisposable
             // body non JSON: si usa il testo grezzo
         }
         return Trim(text, 500);
+    }
+
+    private async Task<HaproxyConfigResult> RunTransactionAsync(
+        string version,
+        int configVersion,
+        IReadOnlyList<(HttpMethod Method, string Path, object? Body)> operations,
+        CancellationToken ct)
+    {
+        string? transactionId = null;
+        try
+        {
+            var created = await SendJsonAsync(version, HttpMethod.Post,
+                $"services/haproxy/transactions?version={configVersion}",
+                new { }, ct);
+            transactionId = created is null ? "" : Text(created.Value, "id");
+            if (transactionId.Length == 0)
+                throw new InvalidOperationException(
+                    "La Data Plane API non ha aperto la transazione.");
+            var transaction = transactionId;
+            foreach (var (method, path, body) in operations)
+                await SendJsonAsync(version, method,
+                    OperationTarget(version, path, configVersion, transaction),
+                    body, ct);
+            return await CommitAsync(version, configVersion, transaction, ct);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(transactionId))
+                await TryDeleteTransactionAsync(version, transactionId);
+            throw;
+        }
     }
 
     private async Task<HaproxyConfigResult> CommitAsync(
