@@ -192,16 +192,21 @@ public sealed record HaproxyFrontendUpdateInput(
     string Mode, string? DefaultBackend);
 
 public sealed record HaproxyBackendCreateInput(
-    string? Name, string? Mode, string? Balance);
+    string? Name, string? Mode, string? Balance,
+    int? ConnectTimeoutMs = null, int? ServerTimeoutMs = null,
+    int? TunnelTimeoutMs = null, bool? ForwardFor = null);
 
 public sealed record HaproxyBackendUpdateInput(
-    string Mode, string? Balance = null);
+    string Mode, string? Balance = null,
+    int? ConnectTimeoutMs = null, int? ServerTimeoutMs = null,
+    int? TunnelTimeoutMs = null, bool? ForwardFor = null);
 
 public sealed record HaproxyBackendRenameInput(string? Name);
 
 public sealed record HaproxyServerInput(
     string Name, string Address, int Port,
-    bool CheckEnabled, int? Weight, bool Backup);
+    bool CheckEnabled, int? Weight, bool Backup,
+    bool? Ssl = null, string? Verify = null, string? Sni = null);
 
 public sealed record HaproxyHealthCheckInput(
     string Type, string? Method, string? Uri, string? Host,
@@ -1326,6 +1331,9 @@ public sealed class HaproxyClient : IAsyncDisposable
             {
                 ["algorithm"] = balance
             };
+        ApplyBackendAdvanced(body, input.ConnectTimeoutMs,
+            input.ServerTimeoutMs, input.TunnelTimeoutMs, input.ForwardFor,
+            mode);
 
         string? transactionId = null;
         try
@@ -1384,6 +1392,9 @@ public sealed class HaproxyClient : IAsyncDisposable
             {
                 ["algorithm"] = balance
             };
+        ApplyBackendAdvanced(payload, input.ConnectTimeoutMs,
+            input.ServerTimeoutMs, input.TunnelTimeoutMs, input.ForwardFor,
+            mode);
 
         string? transactionId = null;
         try
@@ -1559,6 +1570,7 @@ public sealed class HaproxyClient : IAsyncDisposable
             ["backup"] = Enabled(input.Backup)
         };
         if (input.Weight is int weight) body["weight"] = weight;
+        ApplyServerAdvanced(body, input);
 
         string? transactionId = null;
         try
@@ -1631,6 +1643,7 @@ public sealed class HaproxyClient : IAsyncDisposable
         body["backup"] = Enabled(input.Backup);
         if (input.Weight is int weight) body["weight"] = weight;
         else body.Remove("weight");
+        ApplyServerAdvanced(body, input);
 
         string? transactionId = null;
         try
@@ -2035,6 +2048,102 @@ public sealed class HaproxyClient : IAsyncDisposable
         foreach (var property in element.EnumerateObject())
             payload[property.Name] = property.Value.Clone();
         return payload;
+    }
+
+    private static readonly Regex SniPattern =
+        new(@"^[^\s]+$", RegexOptions.CultureInvariant);
+
+    private const int MaxTimeoutMs = 86_400_000;
+
+    private static bool SslEnabled(Dictionary<string, object?> body) =>
+        body.TryGetValue("ssl", out var value) &&
+        (value is string text
+            ? string.Equals(text, "enabled", StringComparison.Ordinal)
+            : value is JsonElement element &&
+              element.ValueKind == JsonValueKind.String &&
+              string.Equals(element.GetString(), "enabled",
+                  StringComparison.Ordinal));
+
+    /// <summary>
+    /// Adds the server TLS fields the operator sees in the "Avanzate" section:
+    /// null leaves the existing field alone, false (ssl) clears ssl/verify/sni,
+    /// an empty verify/sni clears the single field. verify and sni need ssl
+    /// enabled on the resulting server.
+    /// </summary>
+    private static void ApplyServerAdvanced(
+        Dictionary<string, object?> body, HaproxyServerInput input)
+    {
+        if (input.Ssl is false)
+        {
+            if (!string.IsNullOrWhiteSpace(input.Verify) ||
+                !string.IsNullOrWhiteSpace(input.Sni))
+                throw Guard.Unprocessable(
+                    "Verify e SNI richiedono SSL abilitato.");
+            body.Remove("ssl");
+            body.Remove("verify");
+            body.Remove("sni");
+            return;
+        }
+        if (input.Ssl is true) body["ssl"] = "enabled";
+        var verify = (input.Verify ?? "").Trim().ToLowerInvariant();
+        if (verify.Length > 0 && verify is not ("none" or "required"))
+            throw Guard.Unprocessable("Verify non valido (none o required).");
+        var sni = (input.Sni ?? "").Trim();
+        if (sni.Length > 0 && (sni.Length > 255 || !SniPattern.IsMatch(sni)))
+            throw Guard.Unprocessable("SNI non valido.");
+        if (verify.Length > 0 || input.Verify is "")
+        {
+            if (verify.Length > 0 && !SslEnabled(body))
+                throw Guard.Unprocessable("Verify richiede SSL abilitato.");
+            if (verify.Length == 0) body.Remove("verify");
+            else body["verify"] = verify;
+        }
+        if (sni.Length > 0 || input.Sni is "")
+        {
+            if (sni.Length > 0 && !SslEnabled(body))
+                throw Guard.Unprocessable("SNI richiede SSL abilitato.");
+            if (sni.Length == 0) body.Remove("sni");
+            else body["sni"] = sni;
+        }
+    }
+
+    /// <summary>
+    /// Adds the backend advanced fields chosen from the real configuration
+    /// census: timeouts in ms (null untouched, 0 clears) and forwardfor
+    /// (true enables, false clears, null untouched; http only).
+    /// </summary>
+    private static void ApplyBackendAdvanced(
+        Dictionary<string, object?> body, int? connectTimeoutMs,
+        int? serverTimeoutMs, int? tunnelTimeoutMs, bool? forwardFor,
+        string mode)
+    {
+        void Apply(string key, int? value)
+        {
+            if (value is null) return;
+            if (value < 0 || value > MaxTimeoutMs)
+                throw Guard.Unprocessable(
+                    $"{key} non valido (ms, 1-{MaxTimeoutMs}; 0 rimuove).");
+            if (value == 0) body.Remove(key);
+            else body[key] = value.Value;
+        }
+        Apply("connect_timeout", connectTimeoutMs);
+        Apply("server_timeout", serverTimeoutMs);
+        Apply("tunnel_timeout", tunnelTimeoutMs);
+        if (forwardFor is bool enabled)
+        {
+            if (enabled && !string.Equals(mode, "http", StringComparison.Ordinal))
+                throw Guard.Unprocessable("forwardfor richiede mode http.");
+            if (!enabled) body.Remove("forwardfor");
+            else if (!body.ContainsKey("forwardfor") ||
+                     body["forwardfor"] is not Dictionary<string, object?>
+                         { Count: > 0 } &&
+                     body["forwardfor"] is not JsonElement
+                         { ValueKind: JsonValueKind.Object })
+                body["forwardfor"] = new Dictionary<string, object?>
+                {
+                    ["enabled"] = "enabled"
+                };
+        }
     }
 
     private sealed record RouteLocation(

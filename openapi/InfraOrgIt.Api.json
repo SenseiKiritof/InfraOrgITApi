@@ -11475,6 +11475,39 @@
               "null",
               "string"
             ]
+          },
+          "connectTimeoutMs": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "serverTimeoutMs": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "tunnelTimeoutMs": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "forwardFor": {
+            "type": [
+              "null",
+              "boolean"
+            ]
           }
         }
       },
@@ -11505,6 +11538,39 @@
             "type": [
               "null",
               "string"
+            ]
+          },
+          "connectTimeoutMs": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "serverTimeoutMs": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "tunnelTimeoutMs": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "forwardFor": {
+            "type": [
+              "null",
+              "boolean"
             ]
           }
         }
@@ -12165,6 +12231,24 @@
           },
           "backup": {
             "type": "boolean"
+          },
+          "ssl": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          },
+          "verify": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "sni": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
