@@ -5099,6 +5099,9 @@ public static class HaproxyEndpoints
             throw Guard.Unprocessable("Kind ammesso: frontend, backend, server.");
         var resolution = minutes > 10_080 ? 5 : 1;
         var since = DateTime.UtcNow.AddMinutes(-minutes);
+        var summary = http.Request.Query["summary"]
+            .Any(value => string.Equals(
+                value, "true", StringComparison.OrdinalIgnoreCase));
         var rows = await db.HaproxyMetricSamples.AsNoTracking()
             .Where(x => x.HaproxyInstanceId == id &&
                         x.ResolutionMinutes == resolution &&
@@ -5108,10 +5111,36 @@ public static class HaproxyEndpoints
             .ThenBy(x => x.Proxy)
             .ThenBy(x => x.Server)
             .ToListAsync(ct);
+        var snapshotServers = await db.HaproxyServerSnapshots.AsNoTracking()
+            .Where(x => x.HaproxyInstanceId == id)
+            .Select(x => new { x.Backend, x.Server })
+            .ToListAsync(ct);
+        var snapshotRoutes = await db.HaproxyRouteSnapshots.AsNoTracking()
+            .Where(x => x.HaproxyInstanceId == id)
+            .Select(x => new { x.Frontend, x.Backend })
+            .ToListAsync(ct);
+        var configuredServers = snapshotServers
+            .Select(x => $"{x.Backend}\u0000{x.Server}")
+            .ToHashSet(StringComparer.Ordinal);
+        var configuredBackends = snapshotServers.Select(x => x.Backend)
+            .Concat(snapshotRoutes.Select(x => x.Backend))
+            .ToHashSet(StringComparer.Ordinal);
+        var configuredFrontends = snapshotRoutes.Select(x => x.Frontend)
+            .ToHashSet(StringComparer.Ordinal);
+        bool IsInConfiguration(string proxy, string server) => kind switch
+        {
+            "server" => snapshotServers.Count == 0 ||
+                configuredServers.Contains($"{proxy}\u0000{server}"),
+            "backend" => (snapshotServers.Count == 0 &&
+                snapshotRoutes.Count == 0) ||
+                configuredBackends.Contains(proxy),
+            _ => snapshotRoutes.Count == 0 ||
+                configuredFrontends.Contains(proxy)
+        };
 
         var previous = new Dictionary<string, HaproxyMetricSample>();
         var series = new Dictionary<string, (string Proxy, string Server,
-            List<HaproxyMetricPointDto> Points)>();
+            bool InConfiguration, List<HaproxyMetricPointDto> Points)>();
         foreach (var row in rows)
         {
             var key = $"{row.Proxy}|{row.Server}";
@@ -5119,9 +5148,11 @@ public static class HaproxyEndpoints
             previous[key] = row;
             if (!series.TryGetValue(key, out var item))
             {
-                item = (row.Proxy, row.Server, []);
+                item = (row.Proxy, row.Server,
+                    IsInConfiguration(row.Proxy, row.Server), []);
                 series[key] = item;
             }
+            if (summary) continue;
             var accumulator = new MetricAccumulator();
             accumulator.Add(row, before);
             item.Points.Add(accumulator.ToDto(row.Bucket));
@@ -5130,7 +5161,7 @@ public static class HaproxyEndpoints
         return Results.Ok(series.Values
             .OrderBy(x => x.Proxy).ThenBy(x => x.Server)
             .Select(x => new HaproxyMetricSeriesDto(
-                x.Proxy, x.Server, x.Points))
+                x.Proxy, x.Server, x.Points, x.InConfiguration))
             .ToList());
     }
 
@@ -5524,7 +5555,8 @@ public sealed record HaproxyMetricPointDto(
 public sealed record HaproxyMetricSeriesDto(
     string Proxy,
     string Server,
-    IReadOnlyList<HaproxyMetricPointDto> Points);
+    IReadOnlyList<HaproxyMetricPointDto> Points,
+    bool InConfiguration);
 
 public sealed record HaproxyDiffLineDto(string Type, string Text);
 
