@@ -1332,6 +1332,94 @@ public sealed class InventoryApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Haproxy_metric_series_marks_backends_no_longer_in_configuration()
+    {
+        using var system = await ClientForAsync(
+            "hap.series.system", systemAdmin: true);
+        using var manager = await ClientForAsync("hap.series.manager");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var seeded = await SeedEnvironmentAsync(suffix);
+        await AssignEnvironmentRoleAsync(system, seeded.ProviderEnvironmentId,
+            "hap.series.manager", "ServerAdmin", manager);
+
+        var now = DateTime.UtcNow;
+        var bucket = new DateTime(now.Year, now.Month, now.Day, now.Hour,
+            now.Minute, 0, DateTimeKind.Utc);
+        int instanceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<InfraOrgItDbContext>();
+            var instance = new HaproxyInstance
+            {
+                ServerId = seeded.ServerId,
+                Name = "haproxy-series-" + suffix,
+                BaseUrl = "http://127.0.0.1:5555",
+                Transport = "SshForward",
+                ApiHost = "127.0.0.1",
+                ApiPort = 5555,
+                ApiVersion = "auto",
+                MonitoringChoice = "Enabled",
+                DiscoverySource = "Auto",
+                DiscoveryStatus = "Found",
+                LastSeenAt = bucket,
+                LastTestAt = bucket,
+                LastRefreshAt = bucket
+            };
+            db.HaproxyInstances.Add(instance);
+            await db.SaveChangesAsync();
+            instanceId = instance.Id;
+            foreach (var backend in new[] { "be_active", "be_deleted" })
+            {
+                db.HaproxyMetricSamples.Add(new HaproxyMetricSample
+                {
+                    HaproxyInstanceId = instanceId,
+                    ResolutionMinutes = 1,
+                    Bucket = bucket,
+                    Kind = "backend",
+                    Proxy = backend,
+                    Req = 10
+                });
+            }
+            db.HaproxyRouteSnapshots.Add(new HaproxyRouteSnapshot
+            {
+                HaproxyInstanceId = instanceId,
+                Frontend = "fe_main",
+                Bind = "127.0.0.1:80",
+                Host = "example.test",
+                Path = "/",
+                Backend = "be_active",
+                CollectedAt = bucket
+            });
+            db.HaproxyServerSnapshots.Add(new HaproxyServerSnapshot
+            {
+                HaproxyInstanceId = instanceId,
+                Backend = "be_active",
+                Server = "node1",
+                Address = "10.0.0.1:8080",
+                Status = "UP",
+                CollectedAt = bucket
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var series = await ReadAsync(await manager.GetAsync(
+            $"/api/haproxy/instances/{instanceId}/metrics/series?minutes=60&kind=backend"));
+        var rows = series.EnumerateArray()
+            .ToDictionary(x => x.GetProperty("proxy").GetString()!);
+        Assert.True(rows["be_active"].GetProperty("inConfiguration").GetBoolean());
+        Assert.False(rows["be_deleted"].GetProperty("inConfiguration").GetBoolean());
+        Assert.NotEmpty(rows["be_deleted"].GetProperty("points").EnumerateArray());
+
+        var summary = await ReadAsync(await manager.GetAsync(
+            $"/api/haproxy/instances/{instanceId}/metrics/series?minutes=60&kind=backend&summary=true"));
+        var summaryRows = summary.EnumerateArray()
+            .ToDictionary(x => x.GetProperty("proxy").GetString()!);
+        Assert.False(summaryRows["be_deleted"].GetProperty("inConfiguration").GetBoolean());
+        Assert.All(summary.EnumerateArray(), row =>
+            Assert.Empty(row.GetProperty("points").EnumerateArray()));
+    }
+
+    [Fact]
     public async Task Haproxy_servers_report_reconciled_application_names()
     {
         using var system = await ClientForAsync("hap.app.system", systemAdmin: true);

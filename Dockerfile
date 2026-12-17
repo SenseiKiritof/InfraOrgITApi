@@ -12,7 +12,7 @@ RUN dotnet publish src/InfraOrgIt.Api/InfraOrgIt.Api.csproj \
     -c Release -o /app --no-restore /p:UseAppHost=false \
     /p:Version=${APP_VERSION#v} /p:InformationalVersion=${APP_VERSION#v}
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:70aed2775011f119f2f2cca25a498b252db7bd67e6a683fd2b76ac729c21e784 AS final
 
 ARG APP_VERSION=0.1.0
 LABEL org.opencontainers.image.title="InfraOrgIT API" \
