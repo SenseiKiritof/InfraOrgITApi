@@ -19,13 +19,31 @@ use fictitious demo data.
 - **Remote operations**: SSH console, SFTP/FTPS file transfer, command
   templates, application actions and network reachability tests executed from
   the server.
+- **Host monitoring**: read-only SSH probes for CPU, RAM, swap, disk and load;
+  overview and history series (one-minute samples for 7 days, five-minute
+  samples for 90 days) with configurable warning and critical thresholds.
 - **HAProxy monitoring**: read-only discovery over SSH, opt-in per instance,
-  Data Plane API or stats endpoint, one- and five-minute metrics with 90-day
-  retention, routes, servers, protocol counters, certificate metadata and
-  backend-to-application reconciliation.
+  Data Plane API or stats endpoint, one-minute metrics for 7 days and
+  five-minute metrics for 90 days, routes, servers, protocol counters,
+  certificate metadata and backend-to-application reconciliation.
+- **Certificates**: `/api/certificates` inventory with host TLS probes and opt-in
+  SSH fallback, import and RSA/ECDSA self-signed generation, encrypted private
+  keys with audited exports, deployment to HAProxy storage, HAProxy files or
+  nginx with backup/reload verification/rollback, and ACME DNS-01 orders with
+  manual or webhook TXT publishing and automatic renewal orders.
+- **OS lifecycle**: hourly read-only OS release checks with endoflife.date
+  target/EOL data, per-server LTS policy and manual checks.
+- **Database queries**: read-only queries through the server's local client
+  over SSH, 20-second timeout, write/transaction-escape blocking and execution
+  log entries.
+- **Inventory transfer**: `/api/data` export as versioned `.infraorgit.json`
+  with checksum, import preview and replace only into an empty local SQLite
+  instance with a pre-import backup.
 - **MCP**: inventory and HAProxy read tools with structured content, the
-  HAProxy runtime-state action, resources and prompts over `/mcp` (Streamable
-  HTTP), for IDE assistants and agents.
+  action tools (`run_application_action`, `run_server_action`,
+  `set_haproxy_server_state`, `run_reachability_tests`), the agent approval
+  tools (`get_mcp_agent`, `request_mcp_permission`), resources and prompts over
+  `/mcp` (Streamable HTTP), for IDE assistants and agents.
 - **Desktop tunnels**: the tunnel API accepts the authenticated BFF session as
   well as a personal token with `tunnels:operate`, so the desktop reuses the
   Web login.
@@ -56,16 +74,20 @@ use fictitious demo data.
 
 `/api/haproxy` exposes discovered instances, clusters, runtime actions, routes,
 servers, live and historical metrics, certificate metadata and protocol
-counters. Discovery uses SSH in read-only mode; monitoring must be enabled
-explicitly and never changes the HAProxy configuration. The client reaches the
+counters. Discovery uses SSH in read-only mode and monitoring must be enabled
+explicitly: monitoring never changes the HAProxy configuration. Configuration
+changes are separate explicit operations: raw configuration and structured
+route edits go through change plans with diff preview, snapshots and rollback,
+clusters check consistency and apply node by node with a canary, and
+certificates accept PEM upload, replace and delete. The client reaches the
 Data Plane API directly over HTTPS or through an SSH forward, and supports a
 stats-only mode for older versions. Metrics keep one-minute samples for 7 days
 and five-minute samples for 90 days. Every server in `/servers` reports the
 inventory applications reconciled by `IP:port`, with the applications of the
 reconciled backend routes as fallback. Metric, protocol, route, server,
-certificate and instance timestamps are serialized as UTC. Certificate writes
-accept PEM upload, replace and delete, but the API stores metadata only and
-never keeps private keys. See
+certificate and instance timestamps are serialized as UTC. HAProxy instance certificate writes
+store metadata only and never keep private keys; the separate `/api/certificates`
+inventory keeps private keys encrypted for deployment. See
 [HAProxy management](https://github.com/SenseiKiritof/AllInfraOrgIT/blob/main/docs/architecture/haproxy-management.md)
 for the transport and permission model.
 
