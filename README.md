@@ -19,10 +19,26 @@ use fictitious demo data.
 - **Remote operations**: SSH console, SFTP/FTPS file transfer, command
   templates, application actions and network reachability tests executed from
   the server.
+- **Host monitoring**: read-only SSH probes for CPU, RAM, swap, disk and load;
+  overview and history series (one-minute samples for 7 days, five-minute
+  samples for 90 days) with configurable warning and critical thresholds.
 - **HAProxy monitoring**: read-only discovery over SSH, opt-in per instance,
-  Data Plane API or stats endpoint, one- and five-minute metrics with 90-day
-  retention, routes, servers, protocol counters, certificate metadata and
-  backend-to-application reconciliation.
+  Data Plane API or stats endpoint, one-minute metrics for 7 days and
+  five-minute metrics for 90 days, routes, servers, protocol counters,
+  certificate metadata and backend-to-application reconciliation.
+- **Certificates**: `/api/certificates` inventory with host TLS probes and opt-in
+  SSH fallback, import and RSA/ECDSA self-signed generation, encrypted private
+  keys with audited exports, deployment to HAProxy storage, HAProxy files or
+  nginx with backup/reload verification/rollback, and ACME DNS-01 orders with
+  manual or webhook TXT publishing and automatic renewal orders.
+- **OS lifecycle**: hourly read-only OS release checks with endoflife.date
+  target/EOL data, per-server LTS policy and manual checks.
+- **Database queries**: read-only queries through the server's local client
+  over SSH, 20-second timeout, write/transaction-escape blocking and execution
+  log entries.
+- **Inventory transfer**: `/api/data` export as versioned `.infraorgit.json`
+  with checksum, import preview and replace only into an empty local SQLite
+  instance with a pre-import backup.
 - **MCP**: inventory and HAProxy read tools with structured content, the
   action tools (`run_application_action`, `run_server_action`,
   `set_haproxy_server_state`, `run_reachability_tests`), the agent approval
@@ -69,8 +85,9 @@ stats-only mode for older versions. Metrics keep one-minute samples for 7 days
 and five-minute samples for 90 days. Every server in `/servers` reports the
 inventory applications reconciled by `IP:port`, with the applications of the
 reconciled backend routes as fallback. Metric, protocol, route, server,
-certificate and instance timestamps are serialized as UTC. Certificate writes
-store metadata only and never keep private keys. See
+certificate and instance timestamps are serialized as UTC. HAProxy instance certificate writes
+store metadata only and never keep private keys; the separate `/api/certificates`
+inventory keeps private keys encrypted for deployment. See
 [HAProxy management](https://github.com/SenseiKiritof/AllInfraOrgIT/blob/main/docs/architecture/haproxy-management.md)
 for the transport and permission model.
 

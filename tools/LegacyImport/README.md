@@ -2,7 +2,7 @@
 
 Standalone importer from the legacy source (legacy MySQL or sanitized JSON) to the new MySQL database. It does not depend on the API or its migrations: the target must already have the migrated schema (`make migrate`).
 
-The MySQL source is read from `LEGACY_SOURCE_CONNECTION`; alternatively `--input` reads a JSON fixture.
+The MySQL source is read from `LEGACY_SOURCE_CONNECTION`; alternatively `--input` reads a JSON fixture. Run the `dotnet` commands from this repository (`InfraOrgITApi`); the `make` targets run from the `AllInfraOrgIT` meta repository.
 
 ## Commands
 
